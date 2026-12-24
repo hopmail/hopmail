@@ -416,7 +416,9 @@ async fn offer_loop(
         .retry_interval
         .get()
         .clamp(Duration::from_millis(100), TICK);
+    let retry = i64::try_from(cfg.retry_interval.get().as_millis()).unwrap_or(i64::MAX / 2);
     let mut inflight = tokio::task::JoinSet::new();
+    let mut in_hand = std::collections::HashSet::new();
     loop {
         if *shutdown.borrow() {
             break;
@@ -424,23 +426,32 @@ async fn offer_loop(
         let current = conn.borrow().clone();
         if let Some(c) = current {
             while inflight.len() < IN_FLIGHT {
+                let now = now_ms();
+                let latest = now.saturating_add(ttl.max(retry));
+                let busy = in_hand.clone();
+                let new_id = hopmail_core::id::random_token;
                 let got = spool
                     .store()
-                    .run(move |s| s.lease(1, now_ms(), ttl, hopmail_core::id::random_token))
+                    .run(move |s| s.lease(1, (now, latest), &busy, ttl, new_id))
                     .await;
                 match got.map(|v| v.into_iter().next()) {
                     Ok(Some((id, q))) => {
                         let span = tracing::info_span!("offer", msg = %id, attempt = q.attempts);
+                        in_hand.insert(id);
+                        let offer = offer(
+                            c.clone(),
+                            spool.clone(),
+                            metrics.clone(),
+                            Arc::clone(&cfg),
+                            id,
+                            q.seq,
+                            q.size,
+                        );
                         inflight.spawn(
-                            offer(
-                                c.clone(),
-                                spool.clone(),
-                                metrics.clone(),
-                                Arc::clone(&cfg),
-                                id,
-                                q.seq,
-                                q.size,
-                            )
+                            async move {
+                                offer.await;
+                                id
+                            }
                             .instrument(span),
                         );
                     }
@@ -454,7 +465,11 @@ async fn offer_loop(
             }
         }
         tokio::select! {
-            Some(_) = inflight.join_next(), if !inflight.is_empty() => {}
+            Some(done) = inflight.join_next(), if !inflight.is_empty() => {
+                if let Ok(id) = done {
+                    in_hand.remove(&id);
+                }
+            }
             () = spool.added() => {}
             r = conn.changed() => if r.is_err() { break },
             () = tokio::time::sleep(tick) => {}
