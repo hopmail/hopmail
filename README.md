@@ -137,7 +137,7 @@ Each check runs at the earliest stage that has its information.
 | RCPT | Directory, class, state, alias limits; `max_recipients`; repeated unknown recipients slow, then cut off the source ([`max_unknown_recipients`](#configuration)) | `250`, `450`, `452`, `550`, `421` |
 | DATA | Line endings (bare CR or LF refused and the session closed, against [SMTP smuggling](https://www.postfix.org/smtp-smuggling.html)); size; SPF, DKIM, DMARC and ARC; handoff authentication; spool limits | `250`, `451`, `452`, `550`, `552` |
 
-DMARC failures under `p=reject` are refused (`auth.enforce_dmarc_reject`); every other result goes inside the seal for downstream, in the `Authentication-Results` header: SPF, DKIM, DMARC, ARC, `iprev` (forward-confirmed reverse DNS), and whether the EHLO name resolves to the client. hopmail doesn't score content, run Sieve or query blocklists: content filtering belongs to the mail server, which can read the message. Reply texts don't say why an address was refused, so addresses can't be probed for their state.
+DMARC failures under `p=reject` are refused (`auth.enforce_dmarc_reject`). Every From line before the body counts, and From must name exactly one valid author domain ([RFC 9989](https://www.rfc-editor.org/rfc/rfc9989.html)): several authors of one domain are fine, and a bounce may have no address there. A From that mail programs could read differently is refused: with a control character, two addresses run together, or something that looks like an address beside a real one. Every other result goes inside the seal for downstream, in the `Authentication-Results` header: SPF, DKIM, DMARC, ARC, `iprev` (forward-confirmed reverse DNS), and whether the EHLO name resolves to the client. hopmail doesn't score content, run Sieve or query blocklists: content filtering belongs to the mail server, which can read the message. Reply texts don't say why an address was refused, so addresses can't be probed for their state.
 
 ## Queue limits
 
@@ -303,7 +303,7 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | `seal.recipients` | required | `age1pq1…` keys, or files of them |
 | `seal.none` | `false` | Store plaintext instead |
 | `auth.resolver` | `system` | DNS for SPF/DKIM/DMARC/ARC: `system`, `cloudflare`, `google`, `quad9` |
-| `auth.enforce_dmarc_reject` | `true` | `550` for DMARC `fail` under `p=reject` |
+| `auth.enforce_dmarc_reject` | `true` | `550` for DMARC `fail` under `p=reject`, and for a From without exactly one valid author domain |
 
 **`[relay.limits]`**
 
@@ -367,7 +367,7 @@ One TOML file per binary, `/etc/hopmail/relay.toml` or `/etc/hopmail/drain.toml`
 | `seal_recipients` | unset | The relay's `seal.recipients` (`age1pq1…` or files), which the drain seals stored targets and notes to again when the relay's keys change. Unset, it refuses; see [stored fields](#sealing-and-keys) |
 | `concurrency` | `4` | Deliveries at once, and offers taken from the relay at once. Places are shared between new mail and retries: from 2 up, retries always leave one free |
 | `max_message_size` | `25MiB` | Set it to the relay's `limits.max_message_size`. A larger sealed message is rejected, and memory is sized from it |
-| `retry_interval` | `1m` | Wait after downstream defers a message, doubling per attempt up to an hour. Refused or unopenable messages are retried hourly |
+| `retry_interval` | `1m` | Wait after downstream defers a message, doubling per attempt up to an hour. While it can't be reached at all, one message asks at this interval, no attempt counts, and all that waited go out once it answers. Refused or unopenable messages are retried hourly |
 | `deferred_max` | `1d` | With a `deliver.fallback`: how long the server may defer one message (`4xx`) before that counts as refusing it, so it goes to the fallback mailbox. Only time in which the same mailbox took other mail counts, and a reply that the mailbox or the server is full (`452`, `x.2.2`, `x.3.1`) doesn't, so an outage never does |
 | `deferred_room` | `256MiB` | With a `deliver.fallback`: once messages the server itself deferred three times or more take more than this together, the next deferral of one of them counts as a refusal, whatever the reason. A full fallback mailbox counts as a deferral too. A server that answers every delivery with `4xx` for long can reach it; one that is down can't. Whoever reads the fallback mailbox then sees other people's mail, so choose about a fifth of the volume, and well above the size at which you're alerted |
 | `refused_max` | unset | How much mail the server and the fallback mailbox both refuse in every form may stay in custody. The next such message is deleted, if every reply to it was `5xx` and none said a mailbox or the server is full (`x.2.2`, `x.3.1`, or `552` alone), once the fallback mailbox has taken a notice with its sender, recipients, time and size (without the addresses, if it refuses them); while it takes none, nothing is deleted. Needs `deliver.fallback`. Unset, there is no limit |

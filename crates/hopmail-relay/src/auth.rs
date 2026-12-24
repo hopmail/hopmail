@@ -14,6 +14,8 @@ use mail_auth::{
     AuthenticationResults, DkimResult, DmarcResult, DnsCache, MessageAuthenticator, SpfResult,
 };
 
+use crate::author::{self, Authors};
+
 /// SPF's verdict on a session's MAIL FROM, or its HELO for the null sender.
 #[derive(Clone, Debug)]
 pub struct Spf {
@@ -41,6 +43,11 @@ pub struct Verdict {
     pub dkim_pass: Vec<String>,
     /// DMARC failed under `p=reject`.
     pub dmarc_reject: bool,
+    /// From doesn't name exactly one valid author domain, as RFC 9989 needs. A bounce whose From is
+    /// only a name is let through: refused, it would be lost for good.
+    pub from_unusable: bool,
+    /// The header section has more or fewer From lines than were judged.
+    pub from_lines_differ: bool,
     /// The `Authentication-Results` header value (without the field name).
     pub header: String,
     /// Per-method results for metrics: (`dkim`|`dmarc`|`arc`, result).
@@ -64,7 +71,7 @@ pub fn domain_within(d: &str, parent: &str) -> bool {
 }
 
 /// Accumulates a message for verification as it streams.
-pub struct Accumulator(MessageStream);
+pub struct Accumulator(MessageStream, FromLines);
 
 impl std::fmt::Debug for Accumulator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -75,13 +82,101 @@ impl std::fmt::Debug for Accumulator {
 impl Accumulator {
     /// A fresh accumulator.
     pub fn new() -> Self {
-        Self(MessageStream::new())
+        Self(MessageStream::new(), FromLines::default())
     }
 
     /// Feeds message bytes.
     pub fn write(&mut self, chunk: &[u8]) {
         self.0.write(chunk);
+        self.1.write(chunk);
     }
+}
+
+/// Counts the lines before the first empty one that start a From field. mail-auth ends the header
+/// section at a line that is no header, other parsers skip it: a different count means that they
+/// may show an author nobody checked.
+#[derive(Default)]
+struct FromLines {
+    count: usize,
+    /// One of them has a control character in its name. Some programs skip it; mail-auth doesn't
+    /// take the line for From.
+    controls: bool,
+    /// The line so far: its first byte and its length.
+    first: Option<u8>,
+    len: usize,
+    /// The line up to its colon, without the blanks before it. Cut at `NAME_MAX` bytes: of a longer
+    /// name only From and blanks can still read as From, and that counts.
+    name: Vec<u8>,
+    /// Whether anything before the colon is a control character other than a tab.
+    odd: bool,
+    colon: bool,
+    /// Whether the last line that wasn't indented was a field, which an indented one continues.
+    field: bool,
+    ended: bool,
+}
+
+impl FromLines {
+    const NAME_MAX: usize = 1024;
+
+    fn write(&mut self, chunk: &[u8]) {
+        for &b in chunk {
+            if self.ended {
+                return;
+            }
+            let indented = matches!(self.first, Some(b' ' | b'\t'));
+            if b == b'\n' {
+                self.ended = self.len == 0 || self.len == 1 && self.first == Some(b'\r');
+                if !self.colon && !indented {
+                    self.field = false;
+                }
+                self.first = None;
+                self.len = 0;
+                self.name.clear();
+                self.odd = false;
+                self.colon = false;
+                continue;
+            }
+            self.first.get_or_insert(b);
+            self.len = self.len.saturating_add(1);
+            if self.colon {
+                continue;
+            }
+            if b == b':' {
+                self.colon = true;
+                if !(self.field && matches!(self.first, Some(b' ' | b'\t'))) {
+                    // Without a name it is no field either.
+                    self.field = !self.name.is_empty();
+                    if is_from(&self.name) {
+                        self.count += 1;
+                        self.controls |= self.odd;
+                    }
+                }
+                continue;
+            }
+            self.odd |= is_blank(b) && !matches!(b, b' ' | b'\t');
+            if self.name.len() < Self::NAME_MAX && !(self.name.is_empty() && is_blank(b)) {
+                self.name.push(b);
+            }
+        }
+    }
+}
+
+/// What mail programs skip around a field name: blanks and control characters.
+fn is_blank(b: u8) -> bool {
+    b <= b' ' || b == 0x7f
+}
+
+/// Whether a field name, as written, is From: any case, with blanks or controls around it.
+fn is_from(name: &[u8]) -> bool {
+    let start = name
+        .iter()
+        .position(|b| !is_blank(*b))
+        .unwrap_or(name.len());
+    let end = name
+        .iter()
+        .rposition(|b| !is_blank(*b))
+        .map_or(start, |i| i + 1);
+    name[start..end].eq_ignore_ascii_case(b"from")
 }
 
 impl Default for Accumulator {
@@ -349,12 +444,15 @@ impl Verify for Dns {
         message: Accumulator,
     ) -> std::pin::Pin<Box<dyn Future<Output = Verdict> + Send + 'a>> {
         Box::pin(async move {
+            let (from_lines, from_controls) = (message.1.count, message.1.controls);
             let Ok(streamed) = message.0.finish() else {
                 return Verdict {
                     header: format!(
                         "{}; dkim=none; dmarc=none (no header section)",
                         self.hostname
                     ),
+                    from_unusable: true,
+                    from_lines_differ: false,
                     ..Verdict::default()
                 };
             };
@@ -420,14 +518,46 @@ impl Verify for Dns {
             results.push(("iprev", iprev_name(&iprev.result)));
             let dmarc_reject = matches!(dmarc.result(), DmarcResult::Fail(_))
                 && dmarc.policy() == mail_auth::dmarc::Policy::Reject;
+            let judged: Vec<&[u8]> = msg
+                .headers()
+                .iter()
+                .filter(|(name, _)| is_from(name))
+                .map(|(_, value)| *value)
+                .collect();
+            let from_lines_differ = from_controls || judged.len() != from_lines;
+            // A bounce may have no author domain: DMARC doesn't apply to it then, and its result
+            // stays `none`. Nobody else may.
+            let from_unusable = match author::read(&judged, msg.from_addresses()) {
+                Authors::Addresses => !usable_domain(dmarc.domain()),
+                Authors::Names => !env.mail_from.is_empty(),
+                Authors::Unclear => true,
+            };
             Verdict {
                 dkim_pass,
                 dmarc_reject,
+                from_unusable,
+                from_lines_differ,
                 header,
                 results,
             }
         })
     }
+}
+
+/// Whether `domain`, the author domain mail-auth took from From, is one valid domain (RFC 9989,
+/// 5.3.1). It's empty when From gives none or several.
+fn usable_domain(domain: &str) -> bool {
+    let literal = domain
+        .strip_prefix('[')
+        .and_then(|d| d.strip_suffix(']'))
+        .map(|d| d.strip_prefix("ipv6:").unwrap_or(d));
+    literal.is_some_and(|ip| ip.parse::<IpAddr>().is_ok())
+        || domain.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
 }
 
 fn mail_from_dmarc_params<'x>(
@@ -449,6 +579,10 @@ pub struct Offline {
     pub dkim_pass: Vec<String>,
     /// Report a DMARC reject.
     pub dmarc_reject: bool,
+    /// Report a From without exactly one usable domain.
+    pub from_unusable: bool,
+    /// The header section has more or fewer From lines than were judged.
+    pub from_lines_differ: bool,
 }
 
 impl Verify for Offline {
@@ -479,6 +613,8 @@ impl Verify for Offline {
         let v = Verdict {
             dkim_pass: self.dkim_pass.clone(),
             dmarc_reject: self.dmarc_reject,
+            from_unusable: self.from_unusable,
+            from_lines_differ: self.from_lines_differ,
             header: format!("offline; {}", spf.clause),
             results: vec![(
                 "dkim",
@@ -651,6 +787,16 @@ Joe.\r
 
     #[cfg(feature = "fuzzing")]
     async fn fixed_verdict(message: &str) -> Verdict {
+        fixed_verdict_from("joe@football.example.com", message).await
+    }
+
+    #[cfg(feature = "fuzzing")]
+    async fn fixed_verdict_from(mail_from: &str, message: &str) -> Verdict {
+        fixed_verdict_of(mail_from, message.as_bytes()).await
+    }
+
+    #[cfg(feature = "fuzzing")]
+    async fn fixed_verdict_of(mail_from: &str, message: &[u8]) -> Verdict {
         let dns = Dns::fixed(
             "mx.example.org",
             &[
@@ -661,15 +807,33 @@ Joe.\r
                 ("_dmarc.football.example.com", "v=DMARC1; p=reject"),
             ],
         );
+        verdict_by(&dns, mail_from, message).await
+    }
+
+    #[cfg(feature = "fuzzing")]
+    async fn verdict_by(dns: &Dns, mail_from: &str, message: impl AsRef<[u8]>) -> Verdict {
+        let message = message.as_ref();
         let env = Envelope {
             ip: "192.0.2.1".parse().unwrap(),
             helo: "mail.football.example.com",
-            mail_from: "joe@football.example.com",
+            mail_from,
         };
         let spf = dns.spf(env.clone()).await;
-        let mut acc = Accumulator::new();
-        acc.write(message.as_bytes());
-        dns.verify(env, &spf, acc).await
+        let (mut acc, mut bytewise) = (Accumulator::new(), Accumulator::new());
+        acc.write(message);
+        for b in message {
+            bytewise.write(&[*b]);
+        }
+        let (v, b) = (
+            dns.verify(env.clone(), &spf, acc).await,
+            dns.verify(env, &spf, bytewise).await,
+        );
+        assert_eq!(
+            format!("{v:?}"),
+            format!("{b:?}"),
+            "in one piece and byte by byte"
+        );
+        v
     }
 
     #[cfg(feature = "fuzzing")]
@@ -683,6 +847,714 @@ Joe.\r
         let v = fixed_verdict(&forged).await;
         assert_eq!(v.dkim_pass, Vec::<String>::new());
         assert!(v.dmarc_reject, "{}", v.header);
+    }
+
+    /// `football.example.com` publishes `p=reject`; nothing here is signed or passes SPF.
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn from_needs_exactly_one_valid_domain() {
+        let joe = "<joe@football.example.com>";
+        for from in [
+            format!("From: {joe}\r\n"),
+            format!("From: {joe}, <ann@football.example.com>\r\n"),
+            format!("From: {joe}\r\nFrom: {joe}\r\n"),
+            format!("From: team: {joe};\r\n"),
+        ] {
+            let v = fixed_verdict(&headers(&from)).await;
+            assert!(v.dmarc_reject && !v.from_unusable, "{from:?}: {v:?}");
+        }
+        for from in [
+            format!("From: {joe}, <x@other.example>\r\n"),
+            format!("From: <x@other.example>, {joe}\r\n"),
+            format!("From: {joe}, <x@a.football.example.com>\r\n"),
+            format!("From: {joe}, <x@[192.0.2.9]>\r\n"),
+            format!("From: {joe}\r\nFrom: <x@other.example>\r\n"),
+            format!("From: <x@other.example>\r\nFrom: {joe}\r\n"),
+            "From: <x@other.example>, <root>\r\n".to_owned(),
+            "From: <joe@[football.example.com]>\r\n".to_owned(),
+            "From: <x@other.example>, <joe@>\r\n".to_owned(),
+            "From: <joe@football.example.com.>\r\n".to_owned(),
+            "From: \"joe@football.example.com\"\r\n".to_owned(),
+            "From: joe at football.example.com\r\n".to_owned(),
+            "From: undisclosed:;\r\n".to_owned(),
+            "From: \r\n".to_owned(),
+            String::new(),
+        ] {
+            let v = fixed_verdict(&headers(&from)).await;
+            assert!(v.from_unusable && !v.dmarc_reject, "{from:?}: {v:?}");
+        }
+    }
+
+    /// Several authors of one domain, and a domain without a policy, are judged as before.
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn a_from_with_one_domain_is_usable() {
+        for from in [
+            "From: <x@other.example>\r\n",
+            "From: Ann <ann@other.example>, Bo <bo@OTHER.example>\r\n",
+            "From: \"joe@football.example.com\" <x@other.example>\r\n",
+            "From: <x@b\u{fc}cher.example>, <y@xn--bcher-kva.example>\r\n",
+            "From: <x@[192.0.2.9]>\r\n",
+            "From: <x@[IPv6:2001:db8::9]>\r\n",
+        ] {
+            let v = fixed_verdict(&headers(from)).await;
+            assert!(!v.from_unusable && !v.dmarc_reject, "{from:?}: {v:?}");
+        }
+        assert!(!fixed_verdict(RFC8463).await.from_unusable);
+    }
+
+    /// Every way of writing the header name counts, and a folded value is read whole.
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn from_is_found_however_it_is_written() {
+        let joe = "<joe@football.example.com>";
+        let other = "From: <x@other.example>\r\n";
+        for name in ["From", "FROM", "from", "From ", "From\t", "fRoM  "] {
+            for value in [
+                joe.to_owned(),
+                format!("\r\n {joe}"),
+                format!("Joe\r\n\t{joe}"),
+            ] {
+                let from = format!("{name}: {value}\r\n");
+                let v = fixed_verdict(&headers(&from)).await;
+                assert!(v.dmarc_reject && !v.from_unusable, "{from:?}: {v:?}");
+                for both in [format!("{from}{other}"), format!("{other}{from}")] {
+                    let v = fixed_verdict(&headers(&both)).await;
+                    assert!(v.from_unusable, "{both:?}: {v:?}");
+                }
+            }
+        }
+        for from in [
+            format!("From: <x@other.example>,\r\n {joe}\r\n"),
+            format!("From\r\n : {joe}\r\n{other}"),
+            format!("not a header\r\nFrom: {joe}\r\n"),
+        ] {
+            let v = fixed_verdict(&headers(&from)).await;
+            assert!(v.from_unusable, "{from:?}: {v:?}");
+        }
+        // A comment inside the domain is no part of it.
+        for forged in [
+            "joe@football(c).example.com",
+            "joe@(c)football.example.com",
+            "<joe@football(c).example.com>",
+        ] {
+            let v = fixed_verdict(&headers(&format!("From: {forged}\r\n"))).await;
+            assert!(v.from_unusable || v.dmarc_reject, "{forged}: {v:?}");
+        }
+    }
+
+    /// mail-auth ends the header section at a line that is no header; others read on.
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn every_from_line_before_the_body_counts() {
+        let headers = |from: &str| format!("{from}To: a@b.example\r\nSubject: x\r\n\r\nhi\r\n");
+        let (joe, other) = ("<joe@football.example.com>", "From: <x@other.example>\r\n");
+        for (env, from) in [
+            (
+                "x@other.example",
+                format!("{other}not a header\r\nFrom: {joe}\r\n"),
+            ),
+            (
+                "x@other.example",
+                format!("{other}not a header\r\n From: {joe}\r\n"),
+            ),
+            (
+                "x@other.example",
+                format!("From: {joe}\r\nnot a header\r\n{other}"),
+            ),
+            ("", format!("From: Mail\r\nnot a header\r\nFrom: {joe}\r\n")),
+        ] {
+            let v = fixed_verdict_from(env, &headers(&from)).await;
+            assert!(v.from_lines_differ, "{from:?}: {v:?}");
+        }
+        // However far the name is padded, on either side of the counter's limit.
+        for n in [
+            1,
+            FromLines::NAME_MAX - 5,
+            FromLines::NAME_MAX - 4,
+            FromLines::NAME_MAX,
+            5000,
+        ] {
+            for blank in [" ", "\t", "\0", "\u{7f}"] {
+                let pad = blank.repeat(n);
+                for name in [
+                    format!("{pad}From"),
+                    format!("From{pad}"),
+                    format!("{pad}From{pad}"),
+                ] {
+                    let from = format!("{other}not a header\r\n{name}: {joe}\r\n");
+                    let v = fixed_verdict_from("x@other.example", &headers(&from)).await;
+                    assert!(v.from_lines_differ, "{n} of {blank:?}: {v:?}");
+                }
+            }
+        }
+        // Such a line alone is no reason to refuse; nor is a From in a folded field, in the body
+        // or in a message the body quotes, nor the separator line of an mbox file.
+        for (env, message) in [
+            (
+                "x@other.example",
+                headers(&format!("{other}not a header\r\n")),
+            ),
+            (
+                "x@other.example",
+                headers(&format!("X-Signed: h=to:\r\n\tfrom:subject\r\n{other}")),
+            ),
+            (
+                "x@other.example",
+                headers(other) + &format!("From: {joe}\r\n"),
+            ),
+            (
+                "",
+                format!(
+                    "{other}Content-Type: multipart/report; boundary=b\r\n\r\n--b\r\nContent-Type: message/rfc822\r\n\r\nFrom: {joe}\r\nSubject: x\r\n\r\nhi\r\n--b--\r\n"
+                ),
+            ),
+            (
+                "x@other.example",
+                headers(&format!(
+                    "From x@other.example Thu Jan  1 00:00:00 2026\r\n{other}"
+                )),
+            ),
+            (
+                "x@other.example",
+                headers(&format!(
+                    ">From x@other.example Thu Jan  1 00:00:00 2026\r\n{other}"
+                )),
+            ),
+        ] {
+            let v = fixed_verdict_from(env, &message).await;
+            assert!(
+                !v.from_lines_differ && !v.from_unusable && !v.dmarc_reject,
+                "{message:?}: {v:?}"
+            );
+        }
+    }
+
+    /// The relay and mail-parser agree on From: a message the relay lets through shows no author
+    /// of a domain whose policy it failed.
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn from_agrees_with_mail_parser() {
+        const LINES: &[&str] = &[
+            "From: <joe@football.example.com>\r\n",
+            "From: <x@other.example>\r\n",
+            "not a header\r\n",
+            " cont\r\n",
+            " From: <joe@football.example.com>\r\n",
+            "\tfrom:to\r\n",
+            "From : <joe@football.example.com>\r\n",
+            "From\0: <joe@football.example.com>\r\n",
+            "\0From: <joe@football.example.com>\r\n",
+            "\u{b}From: <joe@football.example.com>\r\n",
+            "From\r\n : <joe@football.example.com>\r\n",
+            "From\r\n: <joe@football.example.com>\r\n",
+            ":\r\n",
+            ": x\r\n",
+            " \r\n",
+            "\t\r\n",
+            "Subject: s\r\n",
+            "From:\r\n",
+            "From: Mail\r\n",
+            "From: \"\r\n",
+            "From: (\r\n",
+            "From: <x@other.example\r\n",
+            "From: x@other.example (<joe@football.example.com>)\r\n",
+            "From: \"a\" <x@other.example> <joe@football.example.com>\r\n",
+            "From: joe@football.example.com <x@other.example>\r\n",
+            "From: <joe@football.example.com\0>\r\n",
+            "From: <joe @ football.example.com>\r\n",
+            "From: <@other.example:joe@football.example.com>\r\n",
+            "From: <joe@football.example.com>;<x@other.example>\r\n",
+            "From: joe@football(c).example.com\r\n",
+            "From: =?utf-8?Q?=3Cjoe=40football.example.com=3E?=\r\n",
+            "From: =?utf-8?Q?joe=40football.example.com?= <x@other.example>\r\n",
+            "From: <\"joe@football.example.com\"@other.example>\r\n",
+            "From: g: <x@other.example>, <joe@football.example.com>;\r\n",
+            "Fr om: <joe@football.example.com>\r\n",
+            "Reply-To: <joe@football.example.com>\r\n",
+            "From-: <joe@football.example.com>\r\n",
+            "\r",
+            "From\u{a0}: <joe@football.example.com>\r\n",
+            "From;: <joe@football.example.com>\r\n",
+            "From <joe@football.example.com>\r\n",
+            ">From: <joe@football.example.com>\r\n",
+            "\r\n",
+        ];
+        let pad = " ".repeat(1100);
+        let padded = [
+            format!("{pad}From: <joe@football.example.com>\r\n"),
+            format!("From{pad}: <joe@football.example.com>\r\n"),
+        ];
+        let lines: Vec<&str> = LINES
+            .iter()
+            .copied()
+            .chain(padded.iter().map(String::as_str))
+            .collect();
+        let count = std::env::var("HOPMAIL_FROM_CASES")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(1500);
+        let mut seed = 7u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed >> 33).unwrap()
+        };
+        let mut cases: Vec<Vec<usize>> = (0..lines.len()).map(|a| vec![a]).collect();
+        cases.extend((0..lines.len()).flat_map(|b| (0..3).map(move |c| vec![1, c, b])));
+        cases.extend(
+            (0..count).map(|_| (0..2 + next() % 5).map(|_| next() % lines.len()).collect()),
+        );
+        let mut accepted = 0;
+        for case in cases {
+            let from: String = case.iter().map(|&i| lines[i]).collect();
+            let message = format!("{from}To: a@b.example\r\nSubject: x\r\n\r\nhi\r\n");
+            for env in ["joe@football.example.com", ""] {
+                let v = fixed_verdict_from(env, &message).await;
+                if v.from_lines_differ || v.from_unusable || v.dmarc_reject {
+                    continue;
+                }
+                accepted += 1;
+                let parsed = mail_parser::MessageParser::default()
+                    .parse(message.as_bytes())
+                    .unwrap();
+                for author in parsed.all_from().flat_map(|list| list.mailboxes()) {
+                    let domain = author
+                        .address()
+                        .and_then(|a| a.rsplit_once('@'))
+                        .map_or("", |(_, d)| d);
+                    assert!(
+                        !domain.eq_ignore_ascii_case("football.example.com"),
+                        "{message:?}: {v:?}"
+                    );
+                }
+            }
+        }
+        assert!(accepted > 100, "{accepted}");
+    }
+
+    /// From values that show `football.example.com`, whose policy the message fails, to some reader.
+    const FORGED: &[&str] = &[
+        "<joe@football.example.com\u{1}>, <x@other.example>",
+        "<joe@football.example.com\0>, <x@other.example>",
+        "<joe\u{1}@football.example.com>, <x@other.example>",
+        "Joe <\u{1}joe@football.example.com>, <x@other.example>",
+        "joe@football.example.com\u{7f}, x@other.example",
+        "<joe@football.example.com> <x@other.example>",
+        "joe@football.example.com x@other.example",
+        "<joe@football.example.com>, x@other.example <y@other.example> z",
+        "<joe@football.example.com,x@other.example>",
+        "<joe@football.example.com;x@other.example>",
+        "<joe@football.example.com@other.example>",
+        "joe@football.example.com\\@other.example",
+        "<joe@football.example.com>@other.example",
+        "<@other.example:joe@football.example.com>",
+        "<joe\u{ff20}football.example.com>, <x@other.example>",
+        "joe\u{ff20}football.example.com, <x@other.example>",
+        "<joe\u{fe6b}football.example.com>, <x@other.example>",
+        "<joe\u{ff20}football.example.com@other.example>",
+        "\"joe@football.example.com\", <x@other.example>",
+        "=?utf-8?Q?joe=40football.example.com?=, <x@other.example>",
+        "<=?utf-8?Q?joe=40football.example.com?=>, <x@other.example>",
+        "=?utf-8?B?am9lQGZvb3RiYWxsLmV4YW1wbGUuY29t?=, <x@other.example>",
+        "=?utf-7?Q?joe+AEA-football.example.com?=, <x@other.example>",
+        "joe@football.example.com:;, <x@other.example>",
+        "<joe@football.example.com>, <x@other.example",
+    ];
+
+    /// Real ways of writing From, each with `other.example` as its one domain.
+    const HONEST: &[&str] = &[
+        "x@other.example",
+        "<x@other.example>, Bo <bo@other.example>",
+        "Smith, John <john@other.example>",
+        "Foo, Inc. <x@other.example>",
+        "=?utf-8?Q?M=C3=BCller?=, Hans <x@other.example>",
+        "=?gb2312?B?1cXI/Q==?=, Inc <x@other.example>",
+        "joe@football.example.com via List <list@other.example>",
+        "\"joe@football.example.com via List\" <list@other.example>",
+        "\"Joe <joe@football.example.com>\" <list@other.example>",
+        "joe@football.example.com <list@other.example>",
+        "=?iso-8859-1?Q?J=FCrgen=2C_x=40y?= <x@other.example>",
+        "Joe\u{ff20}Work <x@other.example>",
+        "Team: <x@other.example>, Bo <bo@other.example>;",
+        "Joe : Smith <x@other.example>",
+        "Re: x; y <x@other.example>",
+        "\"List\" <x@other.example>;",
+        "x@other.example,",
+        "(sales) x@other.example (John)",
+        "x <x@other.example> (y@z.example)",
+        "\"a b\"@other.example",
+        "\"x@y\"@other.example",
+        "<mailto:x@other.example>",
+        "< x@other.example >",
+        "Joe <x@other.example",
+        "Team <3 <x@other.example>",
+        "Alerts :) <x@other.example>",
+        "Dr. O'Neil [Sales] <x@other.example>",
+        "\\\"Joe\\\" <x@other.example>",
+        "\r\n =?utf-8?B?SsO8?=\r\n\t<x@other.example>",
+        "J\u{fc}rgen <j\u{fc}rgen@other.example>",
+    ];
+
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn from_shows_no_author_that_wasnt_judged() {
+        for env in ["x@other.example", ""] {
+            for from in FORGED {
+                let v = fixed_verdict_from(env, &headers(&format!("From: {from}\r\n"))).await;
+                assert!(v.from_unusable || v.dmarc_reject, "{from:?}: {v:?}");
+            }
+            for from in HONEST {
+                let v = fixed_verdict_from(env, &headers(&format!("From: {from}\r\n"))).await;
+                assert!(!v.from_unusable && !v.dmarc_reject, "{from:?}: {v:?}");
+                assert!(v.header.contains("header.from=other.example"), "{v:?}");
+            }
+        }
+        // Raw Latin-1, which is no UTF-8.
+        for (from, good) in [
+            (&b"From: J\xfcrgen <x@other.example>\r\n"[..], true),
+            (b"From: J\xfcrgen, Bo\xdf <x@other.example>\r\n", true),
+            (
+                b"From: J\xfcrgen <joe@football.example.com\x01>, <x@other.example>\r\n",
+                false,
+            ),
+        ] {
+            let message = [from, b"To: a@b.example\r\n\r\nhi\r\n"].concat();
+            let v = fixed_verdict_of("x@other.example", &message).await;
+            assert_eq!(!v.from_unusable && !v.dmarc_reject, good, "{v:?}");
+        }
+    }
+
+    /// Mail programs may skip a control character around the name; the checks here don't.
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn a_from_line_with_controls_in_its_name_is_refused() {
+        let joe = "<joe@football.example.com>";
+        for name in [
+            "From\0",
+            "\u{b}From",
+            "From\u{7f}",
+            "\u{1}From",
+            "From \u{c}",
+            "\0 From",
+            "From\r",
+        ] {
+            for from in [
+                format!("From: <x@other.example>\r\n{name}: {joe}\r\n"),
+                format!("{name}: {joe}\r\nFrom: <x@other.example>\r\n"),
+                format!("{name}: {joe}\r\n"),
+                format!("From: Mail\r\n{name}: {joe}\r\n"),
+            ] {
+                for env in ["x@other.example", ""] {
+                    let v = fixed_verdict_from(env, &headers(&from)).await;
+                    assert!(v.from_lines_differ, "{from:?}: {v:?}");
+                }
+            }
+        }
+        let v = fixed_verdict(&headers(&format!("From \t: {joe}\r\n"))).await;
+        assert!(!v.from_lines_differ, "blanks are fine: {v:?}");
+    }
+
+    /// What servers really put in a bounce's From without an address. No policy applies to it, and
+    /// the results say so.
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn a_bounce_without_an_author_domain_is_taken() {
+        for from in [
+            "MAILER-DAEMON",
+            "<>",
+            "",
+            "Mail Delivery System <MAILER-DAEMON>",
+            "\"Mail Delivery System\" <>",
+            "=?utf-8?B?U3lzdGVt?= <>",
+            "=?utf-8?Q?Syst=C3=A8me?= =?iso-8859-1?Q?_=E9?= <>",
+            "=?koi8-r?B?88nT1MXNwSDEz9PUwdfLyQ==?= <>",
+            "=?gb2312?B?z7XNs7ncwO3UsQ==?= <>",
+            "=?gb18030?B?z7XNs7ncwO3UsQ==?= <>",
+            "=?big5?B?tmyl86h0ss4=?= <>",
+            "=?iso-2022-jp?B?GyRCJWEhPCVrR1s/LhsoQg==?= <>",
+            "=?euc-kr?B?uN7AzyC9w726xds=?= <>",
+            "=?Shift_JIS?B?g1aDWINlg4A=?= <>",
+            "=?euc-jp?B?peGhvKXrx9u/rg==?= <>",
+            "=?iso-2022-jp?B?GyRAJWEhPBsoQg==?= <>",
+            "Syst\u{e8}me",
+            "Mail Delivery <MAILER-DAEMON@>",
+            "MAILER-DAEMON@",
+        ] {
+            let message = headers(&format!("From: {from}\r\n"));
+            let v = fixed_verdict_from("", &message).await;
+            assert!(
+                !v.from_unusable && !v.from_lines_differ && !v.dmarc_reject,
+                "{from:?}: {v:?}"
+            );
+            assert!(v.results.contains(&("dmarc", "none")), "{v:?}");
+            assert!(!v.header.contains("pass"), "{v:?}");
+            assert!(fixed_verdict(&message).await.from_unusable, "{from:?}");
+        }
+        let v = fixed_verdict_of("", b"From: Syst\xe8me\r\nTo: a@b.example\r\n\r\nhi\r\n").await;
+        assert!(!v.from_unusable, "{v:?}");
+        for from in [
+            "=?utf-8?B?am9lQGZvb3RiYWxsLmV4YW1wbGUuY29t?= <>",
+            "=?utf-8?Q?joe?= =?utf-8?Q?=EF=BC?= =?utf-8?Q?=A0football.example.com?= <>",
+            "=?utf-7?Q?joe+AEA-football.example.com?= <>",
+            "=?iso-2022-jp?B?am9lGyRCIXcbKEJmb290YmFsbC5leGFtcGxlLmNvbQ==?= <>",
+            "=?gb2312?B?am9lo8Bmb290YmFsbC5leGFtcGxlLmNvbQ==?= <>",
+            "=?big5?B?am9loklmb290YmFsbC5leGFtcGxlLmNvbQ==?= <>",
+            "=?euc-kr?B?am9lo8Bmb290YmFsbC5leGFtcGxlLmNvbQ==?= <>",
+            "=?shift_jis?B?am9lgZdmb290YmFsbC5leGFtcGxlLmNvbQ==?= <>",
+            "=?euc-jp?B?am9lofdmb290YmFsbC5leGFtcGxlLmNvbQ==?= <>",
+            "=?koi8-r?B?am9lQGZvb3RiYWxsLmV4YW1wbGUuY29t?= <>",
+            "=?gb2312?B?am9lQGZvb3RiYWxsLmV4YW1wbGUuY29t?= <>",
+            "=?big5?B?am9lQGZvb3RiYWxsLmV4YW1wbGUuY29t?= <>",
+            "=?iso-2022-jp?B?am9lQGZvb3RiYWxsLmV4YW1wbGUuY29t?= <>",
+            "=?euc-kr?B?am9lQGZvb3RiYWxsLmV4YW1wbGUuY29t?= <>",
+            "=?hz-gb-2312?B?am9lQGZvb3RiYWxsLmV4YW1wbGUuY29t?= <>",
+            "=?gb2312?Q?joe=A3?= =?gb2312?Q?=C0football.example.com?= <>",
+            "=?gbk?Q?joe=A9=88football.example.com?= <>",
+            "\"joe@football.example.com\" <>",
+            "joe@football.example.com <MAILER-DAEMON@>",
+            "<joe@football.example.com@>",
+            "<joe\u{ff20}football.example.com>",
+            "System (joe@football.example.com)",
+            "Mail\u{1} <>",
+            "Mail\r\nFrom: Mail",
+        ] {
+            let v = fixed_verdict_from("", &headers(&format!("From: {from}\r\n"))).await;
+            assert!(v.from_unusable, "{from:?}: {v:?}");
+        }
+    }
+
+    /// The domains a careless reader may show for a From value: it knows quotes, comments and lists, but
+    /// takes any address it can make out, skips controls and blanks, and reads either end of a run of `@`.
+    /// Written for this test, with none of the parsers the relay uses.
+    fn shown(value: &str) -> std::collections::BTreeSet<String> {
+        let decoded = value
+            .replace("=40", "@")
+            .replace("=?utf-8?Q?", "")
+            .replace("?=", "");
+        let mut members = vec![String::new()];
+        let mut rest = decoded.chars().peekable();
+        while let Some(c) = rest.next() {
+            let member = members.last_mut().unwrap();
+            match c {
+                '"' => {
+                    let mut quoted = String::new();
+                    while let Some(q) = rest.next() {
+                        match q {
+                            '\\' => quoted.extend(rest.next()),
+                            '"' => break,
+                            _ => quoted.push(q),
+                        }
+                    }
+                    // A quoted local part, or the member's name, unless it's all there is.
+                    if rest.peek() != Some(&'@') {
+                        member.push('\u{e000}');
+                        member.push_str(&quoted.replace(['<', '>'], ""));
+                        member.push('\u{e001}');
+                    }
+                }
+                ',' | ';' => members.push(String::new()),
+                _ => member.push(c),
+            }
+        }
+        let mut out = std::collections::BTreeSet::new();
+        for member in members {
+            let mut addresses: Vec<String> = member
+                .split('<')
+                .skip(1)
+                .map(|a| a.split('>').next().unwrap().to_owned())
+                .collect();
+            if addresses.is_empty() {
+                addresses.push(member.clone());
+            }
+            // A blank ends the domain for some readers, and is skipped by others.
+            for (address, spaces) in addresses.iter().flat_map(|a| [(a, false), (a, true)]) {
+                let mut plain = String::new();
+                let mut depth = 0;
+                for c in address.chars() {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth = (depth - 1).max(0),
+                        '\u{ff20}' | '\u{fe6b}' if depth == 0 => plain.push('@'),
+                        _ if depth > 0 || c.is_control() || c == ' ' && !spaces => {}
+                        _ => plain.push(c),
+                    }
+                }
+                for part in plain.split('@').skip(1) {
+                    let domain: String = part
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || ".-_".contains(*c))
+                        .collect();
+                    out.insert(domain.trim_matches('.').to_lowercase());
+                }
+            }
+        }
+        out
+    }
+
+    /// No accepted message shows that reader the domain whose policy it failed.
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn from_agrees_with_a_careless_reader() {
+        const PIECES: &[&str] = &[
+            "joe@football.example.com",
+            "x@other.example",
+            "<joe@football.example.com>",
+            "<x@other.example>",
+            "<",
+            ">",
+            ",",
+            ";",
+            ":",
+            "\"",
+            "\\",
+            " ",
+            "\t",
+            "\r\n ",
+            "\0",
+            "\u{1}",
+            "\u{7f}",
+            "@",
+            ".",
+            "[",
+            "]",
+            "a",
+            "Joe",
+            "=?utf-8?Q?joe=40football.example.com?=",
+            "\u{e9}",
+            "@football.example.com",
+            "joe@football",
+            ".example.com",
+            "other.example",
+            "\u{ff20}",
+            "g:",
+            "(c)",
+        ];
+        for from in FORGED
+            .iter()
+            .filter(|f| !f.contains("utf-7") && !f.contains("?B?"))
+        {
+            assert!(
+                shown(from).contains("football.example.com"),
+                "the reader itself: {from:?}: {:?}",
+                shown(from)
+            );
+        }
+        let count = std::env::var("HOPMAIL_FROM_CASES")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(20_000);
+        let mut seed = 11u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed >> 33).unwrap() % n
+        };
+        let mut accepted = 0;
+        for _ in 0..count {
+            let n = 2 + next(8);
+            let from: String = (0..n).map(|_| PIECES[next(PIECES.len())]).collect();
+            let env = if next(5) == 0 { "" } else { "x@other.example" };
+            let v = fixed_verdict_from(env, &headers(&format!("From: {from}\r\n"))).await;
+            if v.from_lines_differ || v.from_unusable || v.dmarc_reject {
+                continue;
+            }
+            accepted += 1;
+            assert!(
+                !shown(&from).contains("football.example.com"),
+                "{from:?} from {env:?}: {v:?}"
+            );
+        }
+        assert!(accepted > count / 50, "{accepted} of {count}");
+    }
+
+    /// A name server on loopback that answers SERVFAIL, or nothing at all.
+    #[cfg(feature = "fuzzing")]
+    async fn failing_dns(answers: bool) -> Dns {
+        use mail_auth::hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut server = NameServerConfig::udp("127.0.0.1".parse().unwrap());
+        server.connections[0].port = socket.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut query = [0u8; 1500];
+            while let Ok((n, peer)) = socket.recv_from(&mut query).await {
+                if answers {
+                    query[2] |= 0x80; // a response
+                    query[3] = 0x82; // recursion available, SERVFAIL
+                    let _ = socket.send_to(&query[..n], peer).await;
+                }
+            }
+        });
+        let mut opts = ResolverOpts::default();
+        opts.timeout = std::time::Duration::from_millis(100);
+        opts.attempts = 1;
+        Dns {
+            auth: Arc::new(
+                MessageAuthenticator::new(ResolverConfig::from_name_servers(vec![server]), opts)
+                    .unwrap(),
+            ),
+            hostname: "mx.example.org".to_owned(),
+            records: None,
+        }
+    }
+
+    /// An outage of DNS, or a broken policy record, is no reason to refuse a good From.
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn a_failed_policy_lookup_leaves_from_usable() {
+        let one = headers("From: <joe@football.example.com>\r\n");
+        for answers in [true, false] {
+            let dns = failing_dns(answers).await;
+            let v = verdict_by(&dns, "joe@football.example.com", &one).await;
+            assert!(v.results.contains(&("dmarc", "temperror")), "{v:?}");
+            assert!(!v.from_unusable && !v.dmarc_reject, "{v:?}");
+            let v = verdict_by(&dns, "", &headers("From: <a@x.example>, <b@y.example>\r\n")).await;
+            assert!(v.from_unusable, "{v:?}");
+        }
+        for record in [
+            "v=DMARC1; p=banana",
+            "v=DMARC1",
+            "v=DMARC1; p=",
+            "p=reject",
+            "\u{fffd}",
+        ] {
+            let dns = Dns::fixed("mx.example.org", &[("_dmarc.football.example.com", record)]);
+            let v = verdict_by(&dns, "joe@football.example.com", &one).await;
+            assert!(!v.from_unusable && !v.dmarc_reject, "{record:?}: {v:?}");
+        }
+    }
+
+    /// A null sender alone, and only while From holds no address.
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn a_bounce_may_have_only_a_name_in_from() {
+        let name = headers("From: Mail Delivery Subsystem\r\n");
+        let v = fixed_verdict_from("", &name).await;
+        assert!(!v.from_unusable && !v.dmarc_reject, "{v:?}");
+        assert!(v.results.contains(&("dmarc", "none")), "{v:?}");
+        assert!(fixed_verdict(&name).await.from_unusable);
+        for from in [
+            "",
+            "From: \"joe@football.example.com\"\r\n",
+            "From: Mail Delivery Subsystem\r\nFrom: joe@\r\n",
+            "From: =?utf-8?B?am9lQGZvb3RiYWxsLmV4YW1wbGUuY29t?=\r\n",
+            "From: =?utf-8?Q?joe=40football.example.com?=\r\n",
+            "From: Mail\r\n =?utf-8?Q?joe=40football.example.com?=\r\n",
+            "From: joe\u{ff20}football.example.com\r\n",
+            "From: <joe@football.example.com>, <x@other.example>\r\n",
+        ] {
+            let v = fixed_verdict_from("", &headers(from)).await;
+            assert!(v.from_unusable, "{from:?}: {v:?}");
+        }
+        let v = fixed_verdict_from("", &headers("From: <joe@football.example.com>\r\n")).await;
+        assert!(v.dmarc_reject, "{v:?}");
+    }
+
+    #[cfg(feature = "fuzzing")]
+    fn headers(from: &str) -> String {
+        format!("{from}To: <suzie@shopping.example.net>\r\nSubject: x\r\n\r\nHi.\r\n")
     }
 
     #[cfg(feature = "fuzzing")]

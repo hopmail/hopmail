@@ -31,6 +31,7 @@ Web packages install through pnpm, which refuses releases younger than a week
 | kynos | Every HTTP server and its OpenAPI 3.1 document; conformance tests | The owner's framework: one place for routes, schemas and the spec, which CI diffs | trusted |
 | landlock | The Landlock sandbox each binary puts itself in at startup (Linux) | By Landlock's own maintainers; best-effort across kernel versions, safe API | exempt |
 | mail-auth | SPF, DKIM, DMARC, ARC | The only complete Rust implementation; Stalwart's, in production there | trusted |
+| mail-parser | Tests only: what a mail program reads in From | Already in the graph through mail-auth | trusted |
 | opentelemetry | Traces, behind the `otlp` feature | The reference API | exempt |
 | opentelemetry-otlp | OTLP export | The reference exporter | exempt |
 | opentelemetry_sdk | Span processing and sampling | The reference SDK | exempt |

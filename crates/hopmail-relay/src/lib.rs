@@ -5,6 +5,7 @@
 pub mod aliases;
 pub mod api;
 pub mod auth;
+mod author;
 pub mod control;
 pub mod dane;
 pub mod history;

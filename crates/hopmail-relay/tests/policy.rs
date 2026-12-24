@@ -639,6 +639,90 @@ async fn dmarc_reject_is_enforced() {
 }
 
 #[tokio::test]
+async fn a_from_without_one_domain_is_refused() {
+    let q = start(
+        "",
+        Offline {
+            from_unusable: true,
+            ..Offline::default()
+        },
+    )
+    .await;
+    let mut c = Client::connect(&q).await;
+    let r = c.send("a@shop.test", "shop@example.org", MSG).await;
+    assert!(r.starts_with("550 5.7.1"), "{r}");
+    assert_eq!(q.spool.usage().messages, 0);
+}
+
+/// The real checks, through a whole session: what another reader could show as the protected domain
+/// is refused, from a null sender too; the bounces and names that real servers write are taken.
+#[cfg(feature = "fuzzing")]
+#[tokio::test]
+async fn a_forged_author_is_refused_in_a_session() {
+    let dns = hopmail_relay::auth::Dns::fixed(
+        "mx.example.org",
+        &[
+            ("other.example", "v=spf1 ip4:127.0.0.1 -all"),
+            ("_dmarc.football.example.com", "v=DMARC1; p=reject"),
+        ],
+    );
+    let q = start("", dns).await;
+    let message = |from: &str| format!("From: {from}\r\nSubject: x\r\n\r\nhi");
+    let joe = "joe@football.example.com";
+    for from in [
+        format!("<{joe}\u{1}>, <x@other.example>"),
+        format!("<{joe}\0>, <x@other.example>"),
+        format!("<{joe}> <x@other.example>"),
+        format!("<{joe},x@other.example>"),
+        "<joe\u{ff20}football.example.com>, <x@other.example>".to_owned(),
+        format!("<x@other.example>\r\nFrom\0: <{joe}>"),
+        format!("<x@other.example>\r\n\u{b}From: <{joe}>"),
+    ] {
+        for sender in ["x@other.example", ""] {
+            let mut c = Client::connect(&q).await;
+            let r = c
+                .send(sender, "shop@example.org", message(&from).as_bytes())
+                .await;
+            assert!(r.starts_with("550 5.7.1"), "{from:?} from {sender:?}: {r}");
+        }
+    }
+    assert_eq!(q.spool.usage().messages, 0);
+    for (sender, from) in [
+        ("x@other.example", "Smith, John <john@other.example>"),
+        ("", "=?utf-8?B?U3lzdGVt?= <>"),
+        ("", "Mail Delivery <MAILER-DAEMON@>"),
+    ] {
+        let mut c = Client::connect(&q).await;
+        let r = c
+            .send(sender, "shop@example.org", message(from).as_bytes())
+            .await;
+        assert!(r.starts_with("250"), "{from:?} from {sender:?}: {r}");
+    }
+}
+
+#[tokio::test]
+async fn a_from_line_nobody_judged_is_refused() {
+    let q = start(
+        "",
+        Offline {
+            from_lines_differ: true,
+            ..Offline::default()
+        },
+    )
+    .await;
+    let mut c = Client::connect(&q).await;
+    let r = c.send("a@shop.test", "shop@example.org", MSG).await;
+    assert!(r.starts_with("550 5.7.1"), "{r}");
+    assert_eq!(q.spool.usage().messages, 0);
+    let labels = vec![
+        ("stage", "data".to_owned()),
+        ("code", "550".to_owned()),
+        ("reason", "from_lines".to_owned()),
+    ];
+    assert_eq!(q.metrics.refusals.get(&labels).map_or(0, |c| c.get()), 1);
+}
+
+#[tokio::test]
 async fn full_queue_says_try_later() {
     let q = start(
         "[relay.limits]\nmax_messages = 2\nhigh_water = 0.5\nlow_water = 0.25",
