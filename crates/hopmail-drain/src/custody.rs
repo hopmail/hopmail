@@ -47,6 +47,7 @@ pub fn now_ms() -> Millis {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .saturating_add(hopmail_core::crash::clock_step_ms())
 }
 
 /// Where a message in custody stands.
@@ -82,6 +83,11 @@ pub struct Entry {
     pub deferrals: u32,
     /// For how long, by recipient key, while the same mailbox took other mail. An outage adds nothing.
     pub alone_ms: BTreeMap<String, Millis>,
+    /// For how long downstream has answered it with `4xx`, in all. An outage adds nothing.
+    pub deferred_ms: Millis,
+    /// The last attempt didn't reach downstream at all, so it isn't counted, and the message is due
+    /// as soon as another one does.
+    pub unreached: bool,
 }
 
 /// Why custody failed.
@@ -654,6 +660,32 @@ mod tests {
         std::fs::rename(&away, &db).unwrap();
         let c = Custody::open(dir.path()).unwrap();
         assert_eq!(c.read("01A").await.unwrap(), b"sealed");
+    }
+
+    /// A message an earlier version (0.1.0-alpha.5) left in custody: its time starts with this one, and is kept.
+    #[tokio::test]
+    async fn a_row_from_before_the_deferral_limit_counts_from_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Custody::open(dir.path()).unwrap();
+        c.receive("01A", None, b"sealed").await.unwrap();
+        drop(c);
+        let row = br#"{"size":6,"received_at":1000,"attempts":7,"next_attempt":9000,"state":"pending","last_attempt":5000,"deferrals":7,"alone_ms":{"k":3}}"#;
+        let db = Database::create(dir.path().join("custody.redb")).unwrap();
+        let tx = db.begin_write().unwrap();
+        tx.open_table(MESSAGES)
+            .unwrap()
+            .insert("01A", row.as_slice())
+            .unwrap();
+        tx.commit().unwrap();
+        drop(db);
+        let c = Custody::open(dir.path()).unwrap();
+        let mut e = c.all().unwrap().pop().unwrap().1;
+        assert_eq!((e.deferrals, e.deferred_ms, e.attempts), (7, 0, 7));
+        e.deferred_ms = 4000;
+        c.update("01A", &e).unwrap();
+        drop(c);
+        let c = Custody::open(dir.path()).unwrap();
+        assert_eq!(c.all().unwrap().pop().unwrap().1, e);
     }
 
     #[tokio::test]

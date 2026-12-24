@@ -34,6 +34,9 @@ impl Outcome {
     }
 }
 
+/// RFC 3463: no answer from host.
+const UNREACHED: &str = "4.4.1";
+
 /// An SMTP reply, or a synthetic one for local failures (code 0 is never sent on the wire).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Reply {
@@ -52,6 +55,13 @@ impl Reply {
             enhanced: enhanced.into(),
             text: text.into(),
         }
+    }
+
+    /// Whether downstream wasn't reached at all: refused, or no greeting in time. So it says nothing
+    /// about the message. Once it has greeted, a lost connection is `4.4.2` and may be the message's
+    /// doing.
+    pub fn unreached(&self) -> bool {
+        self.code == 0 && self.enhanced == UNREACHED
     }
 
     fn from_proto(r: &Response<String>) -> Self {
@@ -157,9 +167,17 @@ impl Downstream {
         message: &[u8],
     ) -> Outcome {
         let mut answered = None;
+        let mut greeted = false;
         let result = tokio::time::timeout(
             self.timeout * 4,
-            self.session(mail_from, rcpt, headers, message, &mut answered),
+            self.session(
+                mail_from,
+                rcpt,
+                headers,
+                message,
+                &mut greeted,
+                &mut answered,
+            ),
         )
         .await;
         // The answer stands, however long the goodbye takes.
@@ -172,12 +190,12 @@ impl Downstream {
             Ok(Ok(o)) => o,
             Ok(Err(e)) => Outcome::TempFail(Reply::local(
                 0,
-                "4.4.1",
+                if greeted { "4.4.2" } else { UNREACHED },
                 format!("downstream {}: {e}", self.addr),
             )),
             Err(_) => Outcome::TempFail(Reply::local(
                 0,
-                "4.4.2",
+                if greeted { "4.4.2" } else { UNREACHED },
                 format!("downstream {} timed out", self.addr),
             )),
         }
@@ -193,13 +211,15 @@ impl Downstream {
         ))
     }
 
-    /// Leaves the connection in `answered` once the message has its answer.
+    /// Sets `greeted` once downstream has said anything, and leaves the connection in `answered` once
+    /// the message has its answer.
     async fn session(
         &self,
         mail_from: &str,
         rcpt: &str,
         headers: &[u8],
         message: &[u8],
+        greeted: &mut bool,
         answered: &mut Option<Conn>,
     ) -> std::io::Result<Outcome> {
         let tcp = TcpStream::connect(&self.addr).await?;
@@ -210,6 +230,7 @@ impl Downstream {
             timeout: self.timeout,
         };
         let greet = c.read_reply().await?;
+        *greeted = true;
         if greet.code != 220 {
             return Ok(self.unavailable(&greet));
         }

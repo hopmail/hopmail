@@ -896,6 +896,12 @@ pub struct DrainConfig {
     /// times or more take more than `deferred_room` together, one more deferral is enough.
     #[serde(default = "default_deferred_max")]
     pub deferred_max: Span,
+    /// How long downstream may answer one message with `4xx` in all, whatever else it takes and
+    /// whatever the reason, before one more counts as refusing it. So no message is retried for
+    /// ever, also when its mailbox gets no other mail or stays full. Time in which downstream
+    /// couldn't be reached doesn't count.
+    #[serde(default = "default_deferred_limit")]
+    pub deferred_limit: Span,
     /// See `deferred_max`. Bounds the space used.
     #[serde(default = "default_deferred_room")]
     pub deferred_room: ByteSize,
@@ -914,6 +920,11 @@ pub struct DrainConfig {
 
 fn default_deferred_max() -> Span {
     Span(std::time::Duration::from_hours(24))
+}
+
+/// What ordinary mail servers take before they give up (RFC 5321, 4.5.4.1: 4 to 5 days).
+fn default_deferred_limit() -> Span {
+    Span(std::time::Duration::from_hours(5 * 24))
 }
 
 fn default_deferred_room() -> ByteSize {

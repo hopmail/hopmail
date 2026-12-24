@@ -2,14 +2,16 @@
 //! deletes it once every recipient has it.
 //!
 //! A deferral waits `retry_interval`, doubling with each attempt up to an hour. A permanent
-//! refusal or an unopenable message waits an hour each time and keeps alerting. Nothing in custody
+//! refusal or an unopenable message waits an hour each time and keeps alerting. While downstream
+//! can't be reached at all, one message asks every `retry_interval`, no attempt counts, and all
+//! that wait for it go out once it answers. Nothing in custody
 //! is ever dropped, except what `refused_max` has no room for, and then only once the fallback
 //! mailbox has a notice of it. A mail server that takes no notice either is what's broken, not
 //! the message, so everything stays.
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hopmail_core::telemetry::kind;
 use tokio::sync::watch;
@@ -35,12 +37,86 @@ pub struct Limits {
     pub refused_max: Option<u64>,
     /// `drain.deferred_max`; `None` without a fallback mailbox to send it to.
     pub deferred_max: Option<Duration>,
+    /// `drain.deferred_limit`.
+    pub deferred_limit: Duration,
     /// `drain.deferred_room`, in bytes.
     pub deferred_room: u64,
 }
 
 /// Past `deferred_room`, this many deferrals are enough.
 const ENOUGH_DEFERRALS: u32 = 3;
+
+/// What an attempt says about downstream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Contact {
+    Reached,
+    Unreached,
+    /// It never got as far as asking.
+    Unknown,
+}
+
+/// Whether downstream can be reached, as far as the attempts have shown. On the monotonic clock: the
+/// wall clock may step back, and this holds up all mail.
+#[derive(Debug, Default)]
+struct Reach {
+    /// It can't, and this is when to ask again.
+    away_until: Option<Instant>,
+    /// The message that asks for all.
+    asking: Option<String>,
+}
+
+impl Reach {
+    /// Leaves in `picked` what may go now, and says when to look again if that isn't everything.
+    fn gate<T>(
+        &mut self,
+        picked: &mut Vec<(String, T)>,
+        now: Instant,
+        retry: Duration,
+    ) -> Option<Instant> {
+        let until = self.away_until?;
+        if now < until {
+            picked.clear();
+            return Some(until);
+        }
+        picked.truncate(1);
+        let (id, _) = picked.first()?;
+        // The next one if this one gets no answer in time either.
+        self.asking = Some(id.clone());
+        self.away_until = Some(now + retry);
+        self.away_until
+    }
+
+    fn saw(&mut self, id: &str, contact: Contact, now: Instant, retry: Duration) {
+        let asked = self.asking.take_if(|a| a == id).is_some();
+        match contact {
+            Contact::Reached => {
+                if self.away_until.take().is_some() {
+                    info!("downstream answers again");
+                }
+            }
+            Contact::Unreached => self.away_until = Some(now + retry),
+            // It was the turn of one that didn't ask, so the next one's is now.
+            Contact::Unknown if asked && self.away_until.is_some() => self.away_until = Some(now),
+            Contact::Unknown => {}
+        }
+    }
+}
+
+/// When `e` is due. At once if it only waits for downstream: [`Reach`] says when to ask. And if its
+/// last attempt lies ahead, or its next one further off than any wait: the clock stepped back since.
+fn due(e: &Entry, now: Millis) -> Millis {
+    if e.unreached || e.last_attempt > now || e.next_attempt > now + HOUR_MS {
+        0
+    } else {
+        e.next_attempt
+    }
+}
+
+/// How long a message was kept waiting between two attempts. At most an hour, the longest wait, so
+/// time the drain was off doesn't count.
+fn waited(last_attempt: Millis, now: Millis) -> Millis {
+    now.saturating_sub(last_attempt).clamp(0, HOUR_MS)
+}
 
 /// Runs until `shutdown`; attempts in hand finish first. An error if custody can't be written any
 /// more: only opening it again, in a new process, helps.
@@ -59,10 +135,10 @@ pub async fn run(
     // once would otherwise each see the other as what fills it.
     let refusing = Arc::new(tokio::sync::Mutex::new(()));
     // Not before, for attempts custody couldn't record.
-    let mut hold: HashMap<String, i64> = HashMap::new();
+    let mut hold: HashMap<String, Instant> = HashMap::new();
     let mut unwritable = None;
-    let hold_ms = i64::try_from(retry.as_millis()).unwrap_or(HOUR_MS);
     let mut tasks = tokio::task::JoinSet::new();
+    let mut reach = Reach::default();
     loop {
         if *shutdown.borrow() {
             break;
@@ -84,20 +160,29 @@ pub async fn run(
         };
         metrics.observe_custody(&rows, now_ms());
         let now = now_ms();
-        let mut next_due = now + 30_000;
+        let clock = Instant::now();
+        let mut wait = Duration::from_secs(30);
         let mut ready = Vec::new();
         for (id, e) in rows {
             if inflight.contains_key(&id) {
                 continue;
             }
-            let due = e.next_attempt.max(hold.get(&id).copied().unwrap_or(0));
-            if due > now {
-                next_due = next_due.min(due);
+            let held = hold
+                .get(&id)
+                .map_or(Duration::ZERO, |h| h.saturating_duration_since(clock));
+            let left =
+                Duration::from_millis(u64::try_from(due(&e, now) - now).unwrap_or(0)).max(held);
+            if !left.is_zero() {
+                wait = wait.min(left);
                 continue;
             }
             ready.push((id, e));
         }
-        for (id, e) in pick(ready, &inflight, concurrency) {
+        let mut picked = pick(ready, &inflight, concurrency);
+        if let Some(until) = reach.gate(&mut picked, clock, retry) {
+            wait = wait.min(until.saturating_duration_since(clock));
+        }
+        for (id, e) in picked {
             inflight.insert(id.clone(), retried(&e));
             let span = tracing::info_span!("deliver", msg = %id, attempt = e.attempts + 1);
             let (c, p, m) = (custody.clone(), Arc::clone(&proc), metrics.clone());
@@ -110,15 +195,16 @@ pub async fn run(
                 .instrument(span),
             );
         }
-        let wait = Duration::from_millis(u64::try_from((next_due - now).max(50)).unwrap_or(50));
+        let wait = wait.max(Duration::from_millis(50));
         tokio::select! {
             Some(done) = tasks.join_next(), if !tasks.is_empty() => {
-                if let Ok((id, recorded)) = done {
+                if let Ok((id, (recorded, contact))) = done {
                     inflight.remove(&id);
+                    reach.saw(&id, contact, Instant::now(), retry);
                     if recorded {
                         hold.remove(&id);
                     } else {
-                        hold.insert(id, now_ms() + hold_ms);
+                        hold.insert(id, Instant::now() + retry);
                         custody.suspect();
                     }
                 }
@@ -192,7 +278,7 @@ async fn no_room(
     others.saturating_add(e.size) > max
 }
 
-/// One attempt. False if custody couldn't record what came of it.
+/// One attempt: whether custody could record what came of it, and whether downstream was reached.
 async fn attempt(
     custody: &Custody,
     proc: &Processor,
@@ -201,21 +287,26 @@ async fn attempt(
     mut e: Entry,
     (retry, limits): (Duration, Limits),
     refusing: &tokio::sync::Mutex<()>,
-) -> bool {
+) -> (bool, Contact) {
     // Recorded first: a delivery that can't be recorded afterwards isn't repeated at every start.
     let started = now_ms();
     let last_attempt = e.last_attempt;
+    let attempts_before = e.attempts;
     e.attempts += 1;
     e.next_attempt = started + backoff(retry, e.attempts);
+    // If the process ends in this attempt, the message is to blame until shown otherwise.
+    e.unreached = false;
     if !record(custody, id, &e).await {
-        return false;
+        return (false, Contact::Unknown);
     }
+    let limit = Millis::try_from(limits.deferred_limit.as_millis()).unwrap_or(Millis::MAX);
     let out = limits.deferred_max.is_some()
-        && e.deferrals >= ENOUGH_DEFERRALS
-        && no_room(custody, id, &e, limits.deferred_room, |o| {
-            o.state == State::Pending && o.deferrals >= ENOUGH_DEFERRALS
-        })
-        .await;
+        && (e.deferrals > 0 && e.deferred_ms >= limit
+            || e.deferrals >= ENOUGH_DEFERRALS
+                && no_room(custody, id, &e, limits.deferred_room, |o| {
+                    o.state == State::Pending && o.deferrals >= ENOUGH_DEFERRALS
+                })
+                .await);
     let patience = Patience {
         last_attempt,
         alone_ms: &e.alone_ms,
@@ -245,9 +336,9 @@ async fn attempt(
                 if let Err(err) = custody.remove(id).await {
                     metrics.error(kind::SPOOL_IO);
                     error!(kind = kind::SPOOL_IO, error = %err, "couldn't delete it from custody");
-                    return false;
+                    return (false, Contact::Reached);
                 }
-                return true;
+                return (true, Contact::Reached);
             }
             handled
         }
@@ -277,7 +368,11 @@ async fn attempt(
                 #[allow(clippy::cast_precision_loss)]
                 metrics.custody_seconds.observe(delay as f64 / 1000.0);
             }
-            return removed.is_ok();
+            return (removed.is_ok(), Contact::Reached);
+        }
+        Handled::Retry { reply, .. } if reply.unreached() => {
+            e.attempts = attempts_before;
+            ("retry", State::Pending, now + backoff(retry, 1))
         }
         Handled::Retry { .. } => ("retry", State::Pending, now + backoff(retry, e.attempts)),
         Handled::Refused(_) => ("refused", State::Refused, now + HOUR_MS),
@@ -285,16 +380,31 @@ async fn attempt(
     };
     inc(&metrics.messages, &[("result", label)]);
     if let Handled::Retry { reply, alone } = &handled {
-        e.deferrals += u32::from(reply.code >= 400);
+        if reply.code >= 400 {
+            // From its first `4xx` on.
+            if e.deferrals > 0 {
+                e.deferred_ms += waited(last_attempt, now);
+            }
+            e.deferrals += 1;
+        }
         for who in alone {
-            // At most an hour, the longest wait, so time the drain was off doesn't count.
-            *e.alone_ms.entry(who.clone()).or_default() += (now - last_attempt).clamp(0, HOUR_MS);
+            *e.alone_ms.entry(who.clone()).or_default() += waited(last_attempt, now);
         }
     }
+    let contact = match &handled {
+        Handled::Retry { reply, .. } if reply.unreached() => Contact::Unreached,
+        // Custody's own trouble.
+        Handled::Retry { reply, .. } if reply.code == 0 && reply.enhanced == "4.3.0" => {
+            Contact::Unknown
+        }
+        Handled::Unopenable(_) => Contact::Unknown,
+        _ => Contact::Reached,
+    };
+    e.unreached = contact == Contact::Unreached;
     e.last_attempt = now;
     e.state = state;
     e.next_attempt = next;
-    record(custody, id, &e).await
+    (record(custody, id, &e).await, contact)
 }
 
 /// Writes `e`. False if custody can't be written.
@@ -316,6 +426,63 @@ async fn record(custody: &Custody, id: &str, e: &Entry) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_asks_while_downstream_is_away() {
+        const RETRY: Duration = Duration::from_secs(60);
+        let ready = || ["a", "b", "c"].map(|id| (id.to_owned(), ())).to_vec();
+        let names = |p: &[(String, ())]| p.iter().map(|(id, ())| id.clone()).collect::<String>();
+        let start = Instant::now();
+        let mut reach = Reach::default();
+        let pick = |reach: &mut Reach, after: u64| {
+            let mut picked = ready();
+            let until = reach.gate(&mut picked, start + Duration::from_secs(after), RETRY);
+            (names(&picked), until.map(|u| (u - start).as_secs()))
+        };
+        assert_eq!(pick(&mut reach, 0), ("abc".into(), None));
+        reach.saw("a", Contact::Unreached, start, RETRY);
+        assert_eq!(pick(&mut reach, 59), (String::new(), Some(60)), "none yet");
+        assert_eq!(pick(&mut reach, 60), ("a".into(), Some(120)), "one");
+        assert_eq!(pick(&mut reach, 61), (String::new(), Some(120)));
+        // Another's trouble of its own changes nothing; that of the one asking passes the turn on.
+        let at = start + Duration::from_secs(62);
+        reach.saw("b", Contact::Unknown, at, RETRY);
+        assert_eq!(pick(&mut reach, 62), (String::new(), Some(120)));
+        reach.saw("a", Contact::Unknown, at, RETRY);
+        assert_eq!(pick(&mut reach, 62), ("a".into(), Some(122)));
+        reach.saw("a", Contact::Reached, at, RETRY);
+        assert_eq!(pick(&mut reach, 63), ("abc".into(), None));
+    }
+
+    #[test]
+    fn a_message_is_due_after_its_wait_or_at_once_if_the_clock_stepped_back() {
+        const NOW: Millis = 100 * HOUR_MS;
+        let entry = |last_attempt, next_attempt| Entry {
+            next_attempt,
+            last_attempt,
+            ..Entry::default()
+        };
+        assert_eq!(due(&entry(NOW, NOW + 5), NOW), NOW + 5);
+        assert_eq!(due(&entry(NOW, NOW + HOUR_MS), NOW), NOW + HOUR_MS);
+        assert_eq!(due(&entry(NOW + 1, NOW + 5), NOW), 0, "a second back");
+        assert_eq!(
+            due(&entry(0, NOW + HOUR_MS + 1), NOW),
+            0,
+            "cut off in an attempt"
+        );
+        let held = Entry {
+            unreached: true,
+            ..entry(NOW, NOW + 5)
+        };
+        assert_eq!(due(&held, NOW), 0, "downstream decides");
+    }
+
+    #[test]
+    fn a_wait_counts_for_an_hour_at_most() {
+        assert_eq!(waited(1_000, 61_000), 60_000);
+        assert_eq!(waited(0, 5 * HOUR_MS), HOUR_MS, "the drain was off");
+        assert_eq!(waited(61_000, 1_000), 0, "the clock stepped back");
+    }
 
     #[test]
     fn places_are_shared() {
