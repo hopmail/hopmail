@@ -654,6 +654,24 @@ async fn a_from_without_one_domain_is_refused() {
     assert_eq!(q.spool.usage().messages, 0);
 }
 
+/// The From check has a setting of its own; DMARC's stays on.
+#[tokio::test]
+async fn the_from_check_can_be_turned_off_alone() {
+    const OFF: &str = "[relay.auth]\nenforce_single_from_domain = false\n[relay.limits]";
+    for (dmarc_reject, code) in [(false, "250"), (true, "550")] {
+        let verify = Offline {
+            from_unusable: true,
+            from_lines_differ: true,
+            dmarc_reject,
+            ..Offline::default()
+        };
+        let q = start(OFF, verify).await;
+        let mut c = Client::connect(&q).await;
+        let r = c.send("a@shop.test", "shop@example.org", MSG).await;
+        assert!(r.starts_with(code), "{dmarc_reject}: {r}");
+    }
+}
+
 /// The real checks, through a whole session: what another reader could show as the protected domain
 /// is refused, from a null sender too; the bounces and names that real servers write are taken.
 #[cfg(feature = "fuzzing")]

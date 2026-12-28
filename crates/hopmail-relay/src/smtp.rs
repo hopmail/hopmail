@@ -1249,7 +1249,8 @@ impl Session {
         } else {
             verdict.from_unusable.then_some("from_domain")
         };
-        if let Some(reason) = from_refused.filter(|_| self.ctx.cfg.auth.enforce_dmarc_reject) {
+        if let Some(reason) = from_refused.filter(|_| self.ctx.cfg.auth.enforce_single_from_domain)
+        {
             draft.abort().await;
             return fail(
                 self,

@@ -29,6 +29,15 @@ pub fn read(values: &[&[u8]], judged: &[String]) -> Authors {
         seen.ats += ats(value);
         scan(value, &mut seen);
     }
+    let judged: BTreeSet<String> = judged
+        .iter()
+        .filter_map(|a| a.rsplit_once('@'))
+        .map(|(_, d)| d.trim().to_lowercase())
+        .collect();
+    // However it's taken apart, there's no other domain to show.
+    if judged.len() == 1 && one_domain(values).is_some_and(|d| judged.contains(&d)) {
+        return Authors::Addresses;
+    }
     if seen.unclear {
         return Authors::Unclear;
     }
@@ -43,16 +52,51 @@ pub fn read(values: &[&[u8]], judged: &[String]) -> Authors {
     if seen.no_address || seen.shown {
         return Authors::Unclear;
     }
-    let judged: BTreeSet<String> = judged
-        .iter()
-        .filter_map(|a| a.rsplit_once('@'))
-        .map(|(_, d)| d.trim().to_lowercase())
-        .collect();
     // With a single `@`, a stray quote or bracket leaves nothing to mistake.
     if seen.domains != judged || seen.malformed && seen.ats > 1 {
         return Authors::Unclear;
     }
     Authors::Addresses
+}
+
+/// The one domain that follows every `@` in `values`, in lowercase, if each is written plainly: right
+/// after its `@`, and with nothing behind it that a reader who skips blanks could take for more of it
+/// (`x@bank.co m@bank.co`). An author without a domain, `<root>`, is none; `<>` is nobody. An `@` in an encoded word, or one that only looks like it, is not plain.
+fn one_domain(values: &[&[u8]]) -> Option<String> {
+    let mut found: Option<String> = None;
+    for value in values {
+        let mut hidden = Seen::default();
+        let plain = value.split(|b| *b == b'@').skip(1).count();
+        if ats(value) != plain
+            || decoded(value, &mut hidden) > 0
+            || hidden.unknown_charset
+            || value.contains(&b'\\')
+        {
+            return None;
+        }
+        for angle in value.split(|b| *b == b'<').skip(1) {
+            let inner = angle.split(|b| *b == b'>').next().unwrap_or_default();
+            if !trim(inner).is_empty() && !inner.contains(&b'@') {
+                return None;
+            }
+        }
+        for part in value.split(|b| *b == b'@').skip(1) {
+            let end = part
+                .iter()
+                .position(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')))
+                .unwrap_or(part.len());
+            let (domain, rest) = part.split_at(end);
+            let after = trim(rest).first();
+            if domain.is_empty() || after.is_some_and(|b| !b"<>[]),;".contains(b)) {
+                return None;
+            }
+            let domain = String::from_utf8_lossy(domain).to_lowercase();
+            if found.get_or_insert_with(|| domain.clone()) != &domain {
+                return None;
+            }
+        }
+    }
+    found
 }
 
 #[derive(Default)]

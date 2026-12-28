@@ -589,6 +589,9 @@ pub struct AuthConfig {
     pub resolver: String,
     /// Refuse (550) mail whose DMARC result is `fail` under a `p=reject` policy.
     pub enforce_dmarc_reject: bool,
+    /// Refuse (550) mail whose From doesn't name exactly one valid author domain, or that mail
+    /// programs could read differently. Off, such mail is taken, and DMARC judges what it can.
+    pub enforce_single_from_domain: bool,
 }
 
 impl Default for AuthConfig {
@@ -596,6 +599,7 @@ impl Default for AuthConfig {
         Self {
             resolver: "system".into(),
             enforce_dmarc_reject: true,
+            enforce_single_from_domain: true,
         }
     }
 }

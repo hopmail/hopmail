@@ -1195,7 +1195,44 @@ Joe.\r
         "\\\"Joe\\\" <x@other.example>",
         "\r\n =?utf-8?B?SsO8?=\r\n\t<x@other.example>",
         "J\u{fc}rgen <j\u{fc}rgen@other.example>",
+        // Careless, but with no other domain to show.
+        "<x@other.example> <x@other.example>",
+        "Smith, x@other.example <x@other.example>",
+        "x@other.example, Smith <x@OTHER.example>",
+        "<x@other.example>, <>",
+        "x@other.example <x@other.example",
+        "=?utf-8?Q?M=C3=BCller?= <x@other.example> <x@other.example>",
     ];
+
+    /// mail-auth takes `football.example.com]` for the domain here, which has no policy to fail.
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn a_domain_that_was_misread_is_refused() {
+        let from = "From: Joe <joe@football.example.com> [mailto:joe@football.example.com]\r\n";
+        let v = fixed_verdict(&headers(from)).await;
+        assert!(v.from_unusable && !v.dmarc_reject, "{v:?}");
+    }
+
+    /// `football.example.co` is judged; a reader who skips something may show `football.example.com`.
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn a_domain_that_starts_another_is_not_read_on() {
+        for from in [
+            "x@football.example.co m@football.example.co",
+            "<x@football.example.co m@football.example.co>",
+            "<x@football.example.co m>, <x@football.example.co>",
+            "<x@football.example.co\r\n m>, <x@football.example.co>",
+            "<x@football.example.co(c)m>, <x@football.example.co>",
+            "<x@football.example.co\"\"m>, <x@football.example.co>",
+            "<x@football.example.co\\m>, <x@football.example.co>",
+            "<x@football.example.co=?utf-8?Q?m?=>, <x@football.example.co>",
+            "<x@football.example.co =?utf-8?Q?m?=>, <x@football.example.co>",
+        ] {
+            let message = headers(&format!("From: {from}\r\n"));
+            let v = fixed_verdict_from("x@other.example", &message).await;
+            assert!(v.from_unusable, "{from:?}: {v:?}");
+        }
+    }
 
     #[cfg(feature = "fuzzing")]
     #[tokio::test]
@@ -1430,6 +1467,10 @@ Joe.\r
             "\u{ff20}",
             "g:",
             "(c)",
+            "x@football.example.co",
+            "<x@football.example.co>",
+            "m",
+            "[mailto:x@other.example]",
         ];
         for from in FORGED
             .iter()
