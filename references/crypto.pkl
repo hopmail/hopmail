@@ -43,6 +43,16 @@ specs {
     file = "crypto/rfc6234.txt"
     obsoletes { "rfc4634" }
   }
+  ["rfc8610"] {
+    title = "Concise Data Definition Language (CDDL): A Notational Convention to Express Concise Binary Object Representation (CBOR) and JSON Data Structures"
+    status = "Proposed Standard"
+    date = "2019-06"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc8610.txt"
+    sha256 = "3713f2a50e23a2bea0a6147ad6c4433605a00c3d00a868bfa86a42b204997089"
+    file = "crypto/rfc8610.txt"
+    updatedBy { "rfc9682" }
+  }
   ["rfc8878"] {
     title = "Zstandard Compression and the 'application/zstd' Media Type"
     status = "Informational"
