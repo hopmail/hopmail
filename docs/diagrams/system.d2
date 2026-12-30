@@ -1,0 +1,41 @@
+# Everything that runs, and what crosses each boundary.
+...@_style
+grid-rows: 3
+grid-columns: 3
+horizontal-gap: 170
+vertical-gap: 90
+senders: "Other mail servers" {class: external}
+clients: "Clients\nmail · calendar · contacts" {class: external}
+b1: "" {style.opacity: 0}
+inbound: "Inbound edge (replaceable)" {
+  class: zone
+  grid-columns: 1
+  vertical-gap: 80
+  relay: "hopmail-relay\nholds only sealed mail" {class: edge}
+  drain: "hopmail-drain\ndials the relay" {class: trusted}
+  relay <-> drain: "QUIC, pinned keys"
+}
+server: "hopmail-server" {
+  class: zone
+  grid-rows: 2
+  grid-columns: 2
+  vertical-gap: 80
+  horizontal-gap: 130
+  fronts: "Front ends\nJMAP · IMAP · DAV\nsubmission · LMTP" {class: front}
+  parse: "parse\nreads hostile content" {class: front}
+  store: "Store\nkeys · credentials\none writer" {class: trusted}
+  egress: "egress\nthe only way out" {class: front}
+  fronts <-> store: "session for\none account"
+  store <-> parse
+  store -> egress
+}
+idp: "Identity provider" {class: external}
+b2: "" {style.opacity: 0}
+volume: "Volume\nsealed files" {class: disk}
+mta: "Outbound MTA\nqueues and retries" {class: external}
+senders -> inbound.relay: "SMTP :25"
+inbound.drain -> server.fronts: "LMTP\nmutual TLS"
+clients -> server.fronts: "TLS, ingress sees only SNI"
+server.store -> volume
+server.egress -> idp: "OIDC"
+server.egress -> mta: "signed mail\nmutual TLS"

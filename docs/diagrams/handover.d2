@@ -1,0 +1,13 @@
+...@_style
+shape: sequence_diagram
+f: Front ends {class: front}
+o: "Old store, term 41" {class: trusted}
+v: "Volume lock" {class: disk}
+n: "New store, term 42" {class: trusted}
+n -> v: "open read-only, replay journals"
+n -> o: "ready"
+o -> f: "hold new writes"
+o -> v: "finish commits, close segments, exit: lock released"
+n -> v: "take lock, write term 42"
+n -> v: "replay the last commits"
+n -> f: "resume, held requests retried"

@@ -1,0 +1,19 @@
+...@_style
+shape: sequence_diagram
+s: Sender {class: external}
+e: "Edge\n(relay + drain, or any MTA)" {class: edge}
+l: lmtp {class: front}
+p: parse {class: front}
+t: store {class: trusted}
+v: volume {class: disk}
+s -> e: "message"
+e -> s: "250, once durable at the edge" {style.stroke-dash: 3}
+e -> l: "LMTP, mutual TLS"
+l -> t: "envelope, bytes"
+t -> p: "bytes, no keys"
+p -> t: "structure, Sieve verdict" {style.stroke-dash: 3}
+t -> v: "seal object, fsync"
+t -> v: "journal commit, fsync"
+t -> l: "stored" {style.stroke-dash: 3}
+l -> e: "250 per recipient" {style.stroke-dash: 3}
+t -> t: "index · push · scheduling"
