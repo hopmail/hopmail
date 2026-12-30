@@ -1,0 +1,3 @@
+# Vendored specs are pinned by sha256: never change a byte, and don't show or count them as ours.
+references/*/** -text -diff linguist-vendored
+docs/**/*.svg linguist-generated
