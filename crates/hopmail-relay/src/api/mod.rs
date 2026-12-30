@@ -192,7 +192,10 @@ async fn mta_sts(
 macro_rules! router {
     () => {
         Router::<PublicApi>::new()
-            .info(kynos::openapi::Info::new("hopmail", hopmail_core::API_VERSION))
+            .info(kynos::openapi::Info::new(
+                "hopmail",
+                hopmail_core::API_VERSION,
+            ))
             .mount(kynos::routes![
                 mta_sts,
                 jmap_session,
@@ -215,7 +218,9 @@ macro_rules! router {
                 oidc::callback,
                 oidc::logout,
             ])
-            .intercept(kynos::middleware::limits::body_size::BodySize::new(MAX_REQUEST))
+            .intercept(kynos::middleware::limits::body_size::BodySize::new(
+                MAX_REQUEST,
+            ))
             // Bearer tokens aren't ambient, so any origin may call with one (Bitwarden's web vault
             // does). No credentials: the session cookie never crosses origins.
             .intercept(kynos::middleware::security_headers::SecurityHeaders::new().deny_framing())
