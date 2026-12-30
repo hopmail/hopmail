@@ -1,0 +1,98 @@
+# Schema
+
+> Every field inside the seal, so a stranger can write a reader.
+
+![open](../badges/open.svg) Frozen with [container](container.md) version 1. Until then fields may move; afterwards they're only added, and a number is never reused.
+
+[CDDL](../../references/crypto/rfc8610.txt), encoded as deterministic [CBOR](../../references/crypto/rfc8949.txt). An `id` is 16 random bytes, in lower-case hex wherever it names a file. A `time` is milliseconds since 1970 in UTC. The server's own account id is 16 zero bytes.
+
+```cddl
+id = bstr .size 16   hash = bstr .size 32   key = bstr .size 32   time = int   commit = 1..9223372036854775807
+```
+
+## Metadata
+
+At the start of every [container](container.md) except a journal.
+
+```cddl
+metadata = {
+  0: 1,             ; schema version
+  1: id,            ; this file
+  2: id,            ; account
+  3: type,
+  4: 0 / 1,         ; body as is / one zstd frame
+  5: uint,          ; body bytes, stored
+  6: uint,          ; body bytes, original
+  7: hash,          ; SHA-256 of the original body
+  8: time,          ; received, or made
+  ? 9: uint,        ; generation: keyring and recovery only
+  ? 10: [commit, hash, commit],  ; checkpoint: commit, chain hash, oldest complete commit
+  ? 16: tstr,       ; edge id
+  ? 17: [tstr, [+ tstr]],        ; envelope sender, recipients
+  ? 18: tstr,       ; Authentication-Results, as the edge gave it
+  ? 19: { * tstr => tstr },      ; TLS facts
+  * uint => any
+}
+type = 1 / 2 / 3 / 4 / 16 / 17 / 18
+```
+
+| Type | Body |
+| --- | --- |
+| 1 | A message, the exact bytes received or sent |
+| 2 | A calendar object, [iCalendar](../calendar/model.md) |
+| 3 | A contact, [vCard](../contacts/model.md) |
+| 4 | An attachment or photo. The text of a 2 or 3 names it as `urn:uuid:` and its id |
+| 16 · 17 · 18 | Keyring · recovery · checkpoint, below |
+
+## Keys
+
+```cddl
+keyring  = { 0: id, 1: [* [id, id, uint, key, 0 / 1, time]] }
+         ; root key id; key id, account, epoch, key, retired / current, made
+recovery = { 0: [+ [id, key]] }
+         ; root key id, root key
+```
+
+| Purpose | Opened by |
+| --- | --- |
+| Object, journal, checkpoint, index | The account key whose id is in the header |
+| Keyring | The root key |
+| Recovery | The recovery key |
+
+Root and recovery keys have as id the first 16 bytes of `SHA-256("hopmail key" ‖ key)`. Written down, they are `HOPROOT1-` or `HOPRECOVERY1-`, then the key and the first 4 bytes of its SHA-256 in [Base32](../../references/message/rfc4648.txt) without padding, in groups of four split by `-`.
+
+## Journal
+
+```cddl
+head  = { 0: 1, 1: id, 2: id, 3: uint, 4: uint, 5: uint, 6: hash, 7: commit, 8: time }
+        ; schema, file, account, segment, writer's term, key epoch, chain hash so far, first commit, started
+entry = { 0: commit, 1: time, ? 2: bstr, 3: [* record], ? 4: true }
+        ; number, when, the client's write id, changes, more frames follow
+tail  = { 0: commit, 1: hash }
+```
+
+## Records
+
+```cddl
+record = [kind, bstr, { * uint => any }] / [kind, bstr, null]   ; kind, key, whole new value / tombstone
+```
+
+| | Kind | Key | Value holds |
+| ---: | --- | --- | --- |
+| 1 | Mailbox | id | Name, parent, role, subscribed, rights, `UIDVALIDITY`, next UID |
+| 2 | Message | id | Object id and commitment, thread, UID per mailbox, keywords |
+| 3 · 4 | Calendar · address book | id | Name, colour, order, rights, defaults |
+| 5 | Resource in one | collection id ‖ name | Object id and commitment, tag, schedule tag |
+| 6 | Own view of a shared one | collection id | Colour, visibility, alarms |
+| 7 | Scheduling | hash of UID and party | Last sequence and time, sent and received |
+| 8 · 9 · 10 | Identity · outbox entry · Sieve script | id | |
+| 11 | Seen | edge or write id | When, and the answer given |
+| 12 | Volume | empty | Incarnation |
+| 32 · 33 · 34 | Account · group · app password | id | |
+| 35 · 36 | Provider grant · push subscription | id | |
+| 37 | Account position | account id | Commit, chain hash |
+
+![open](../badges/open.svg) Each value's field numbers are added here by the change that first writes them.
+
+---
+<small>Related: [Container](container.md) · [Journal](journal.md) · [Keys](keys.md) · [Backup](backup.md)</small>

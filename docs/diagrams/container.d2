@@ -1,0 +1,23 @@
+# The sealed container, byte by byte.
+...@_style
+direction: down
+f: "Sealed file" {
+  class: zone
+  grid-columns: 1
+  grid-gap: 0
+  h: "Header · 96 bytes, plaintext\nmagic · version · suite · segment size · key id · salt · commitment" {class: external; width: 760}
+  r: "Recipients · relay only\nper key: key id, HPKE encapsulation, wrapped secret" {class: secret; width: 760}
+  s1: "Segment 0 · 64 KiB + 16-byte tag" {class: trusted; width: 760}
+  s2: "Segment 1 …" {class: trusted; width: 760}
+  s3: "Last segment · marked final" {class: trusted; width: 760}
+  t: "SHA-256 of everything above" {class: external; width: 760}
+}
+i: "Inside the segments" {
+  class: zone
+  grid-columns: 1
+  grid-gap: 0
+  m: "Metadata · deterministic CBOR\nobject id · account · type · schema · codec\nlength · SHA-256 · received time" {class: note; width: 760}
+  b: "Body · one zstd frame" {class: note; width: 760}
+  z: "Zero padding" {class: note; width: 760}
+}
+f -> i: "decrypts to"
