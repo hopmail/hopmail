@@ -1,0 +1,26 @@
+# What an arriving invitation has to pass.
+...@_style
+direction: down
+in: "Mail with a\ntext/calendar part" {class: external}
+auth: "DMARC pass, and From is exactly\nthe organizer or attendee?" {class: front; shape: diamond}
+kind: "What is it?" {class: front; shape: diamond}
+rev: "Newer than\nwhat we hold?" {class: front; shape: diamond}
+known: "Sender known?" {class: front; shape: diamond}
+deleg: "SENT-BY them, from a\ndelegate you approved?" {class: front; shape: diamond}
+drop: "Ordinary mail\nmarked unverified" {class: bad}
+old: "Ignored, recorded" {class: note}
+ask: "Shown in the message\nnothing changes until\nthe person agrees" {class: note}
+tent: "On the calendar\nunanswered, no alarm" {class: trusted}
+apply: "Applied to the event" {class: trusted}
+in -> auth
+auth -> drop: "no DMARC pass,\nor someone else"
+auth -> deleg: "acting for them"
+deleg -> kind: yes
+deleg -> ask: "not yet"
+auth -> kind: yes
+kind -> rev: "update, cancel or reply\nto an event we hold"
+kind -> known: "new invitation"
+rev -> apply: yes
+rev -> old: no
+known -> tent: yes
+known -> ask: no
