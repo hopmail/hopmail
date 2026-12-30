@@ -119,6 +119,22 @@ run = "cargo run -q -p hopmail-e2e --bin fixtures --"
 description = "Fail if a committed SVG differs from what its .d2 source renders"
 run = "scripts/diagrams.sh --check"
 
+[tasks."docs:check"]
+description = "Links, ids, page length, diagrams and cited specs in docs/ are consistent"
+run = "scripts/docs.sh"
+
+[tasks.references]
+description = "Fetch any missing vendored spec, then check them all against references/*.pkl"
+run = "scripts/references.sh"
+
+[tasks."references:check"]
+description = "Fail if a vendored spec doesn't match its sha256, or isn't pinned (offline)"
+run = "scripts/references.sh --check"
+
+[tasks."references:outdated"]
+description = "List pinned specs that something newer has replaced or updated"
+run = "scripts/references.sh --outdated"
+
 [tasks.openapi]
 description = "Write the OpenAPI documents in openapi/ from the code"
 run = "scripts/openapi.sh"
@@ -162,6 +178,8 @@ run = [
   "mise run vet",
   "mise run deps:check",
   "mise run diagrams:check",
+  "mise run docs:check",
+  "mise run references:check",
   "mise run commits:check",
 ]
 
