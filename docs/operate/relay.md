@@ -42,7 +42,7 @@ On disk outside the seal: a random id, the size, the arrival time to the minute,
 | RCPT | Directory, class, state, alias limits; `max_recipients`; repeated unknown recipients slow, then cut off the source | `250`, `450`, `452`, `550`, `421` |
 | DATA | Line endings: a bare CR or LF is refused and the session closed, against SMTP smuggling. Size; SPF, DKIM, DMARC, ARC; forwarder authentication; spool limits | `250`, `451`, `452`, `550`, `552` |
 
-DMARC failures under `p=reject` are refused (`auth.enforce_dmarc_reject`). Every other result travels inside the seal and arrives in `Authentication-Results`: SPF, DKIM, DMARC, ARC, `iprev` (forward-confirmed reverse DNS), and whether the EHLO name resolves to the client. Replies never say why an address was refused, so its state can't be probed. No content scoring, Sieve or blocklists here: that belongs to the server that can read the mail.
+Every DMARC failure under `p=reject` is refused (`auth.enforce_dmarc_reject`), which is stricter than [the policy it will follow](../mail/inbound.md#why-preject-often-means-junk). Every other result travels inside the seal and arrives in `Authentication-Results`: SPF, DKIM, DMARC, ARC, `iprev` (forward-confirmed reverse DNS), and whether the EHLO name resolves to the client. Replies never say why an address was refused, so its state can't be probed. No content scoring, Sieve or blocklists here: that belongs to the server that can read the mail.
 
 ## Limits
 

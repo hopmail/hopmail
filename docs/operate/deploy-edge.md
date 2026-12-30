@@ -23,8 +23,8 @@ kubectl create secret generic hopmail-drain-keys --from-file=drain-keys  # drain
 Write `relay.toml` and `drain.toml` from the charts' `ci/` examples, with those files under `/etc/hopmail/keys/`. `seal.recipients` and `seal_recipients` both list the two `.pub` files, so `expect_stanzas = 2`. `telemetry.listen` must use the chart's `metrics` port, which the probes use. Name the version while it's a pre-release; Helm skips those otherwise:
 
 ```sh
-helm install mx oci://ghcr.io/justin13888/charts/hopmail-relay --version <version> --set-file config=relay.toml -f relay-values.yaml
-helm install drain oci://ghcr.io/justin13888/charts/hopmail-drain --version <version> --set-file config=drain.toml -f drain-values.yaml
+helm install mx oci://ghcr.io/hopmail/charts/hopmail-relay --version <version> --set-file config=relay.toml -f relay-values.yaml
+helm install drain oci://ghcr.io/hopmail/charts/hopmail-drain --version <version> --set-file config=drain.toml -f drain-values.yaml
 ```
 
 ## What you get, and what you add

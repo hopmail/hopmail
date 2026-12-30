@@ -52,8 +52,9 @@ The image has no shell, so step 2 is a one-off interactive run of the server's o
 | What | Where |
 | --- | --- |
 | Binaries, `x86_64` and `aarch64` Linux | [Releases](https://github.com/hopmail/hopmail/releases). Check one: `gh attestation verify <file> --repo hopmail/hopmail` |
-| Images, multi-arch | `ghcr.io/justin13888/hopmail-relay:<version>`, `ghcr.io/justin13888/hopmail-drain:<version>` |
-| Charts | `oci://ghcr.io/justin13888/charts/hopmail-relay`, `…/hopmail-drain` |
+| Images, multi-arch | `ghcr.io/hopmail/hopmail-relay:<version>`, `ghcr.io/hopmail/hopmail-drain:<version>` |
+| Charts | `oci://ghcr.io/hopmail/charts/hopmail-relay`, `…/hopmail-drain` |
+| Up to 0.1.0-alpha.6 | Images and charts are under `ghcr.io/justin13888` instead |
 | Source | `cargo install hopmail-relay --locked`, `cargo install hopmail-drain --locked` |
 
 Binaries need glibc 2.35 or newer. Images are distroless (glibc, CA certificates, no shell), uid 65532, read-only root. There's no static build because musl's allocator slows under many threads; the [Containerfile](../../Containerfile) has the reasoning.

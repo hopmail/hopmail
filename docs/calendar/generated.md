@@ -38,10 +38,10 @@ A contact stays off the calendar when its card says so, and the setting travels 
 
 | Seen through | As |
 | --- | --- |
-| JMAP | `"<domain>:hideBirthday": true` on the card |
-| CardDAV, and at rest | `JSPROP;JSPTR="<domain>:hideBirthday":true` |
+| JMAP | `"justinchung.net:hideBirthday": true` on the card |
+| CardDAV, and at rest | `JSPROP;JSPTR="justinchung.net:hideBirthday":true` |
 
-This is the standard mapping between the two, so there's no `X-` property of ours to keep in step. ![open](../badges/open.svg) `<domain>` isn't chosen: it must be one the project controls for good, settled before the first card is written.
+This is the standard mapping between the two, so there's no `X-` property of ours to keep in step. The prefix is a domain the author keeps, as JSContact asks. Nothing is served there, and it never changes: it's in people's cards.
 
 Editors that only know vCard can't set it; [ours](../apps/web.md) can. A client that drops unknown properties on save would unhide the contact.
 

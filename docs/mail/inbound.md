@@ -60,6 +60,17 @@ Offered: `SIZE` `PIPELINING` `8BITMIME` `CHUNKING` `SMTPUTF8` `ENHANCEDSTATUSCOD
 | **INB.14** | Reports are read, not sent | Sending them would make the edge a sender |
 | **INB.15** | `p=reject` alone never refuses a message ([DEC.34](../decisions.md)) | [RFC 9989](../../references/mail-auth/rfc9989.txt) § 7.4 forbids it: refusing list mail gets people unsubscribed |
 
+### Why `p=reject` often means Junk
+
+A domain's `reject` asks us to refuse mail that fails DMARC. We don't always, on purpose:
+
+| | |
+| --- | --- |
+| **The standard** | [RFC 9989](../../references/mail-auth/rfc9989.txt) § 7.4: receivers must not refuse on that policy alone, and without other knowledge treat it as `quarantine` |
+| **Our other knowledge** | Whether *anything* in the message authenticates. Honest forwarded and list mail nearly always passes SPF or DKIM for the forwarder; crude forgeries pass nothing, and are refused |
+| **The cost** | A forger who authenticates their own domain while showing another's reaches Junk, not `550` |
+| **What limits it** | Junk [before any script](filtering.md), the failure recorded with the message, never [trusted by a calendar](../calendar/scheduling.md) |
+
 ## Bring your own MTA
 
 ![must](../badges/must.svg)

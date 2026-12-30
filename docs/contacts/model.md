@@ -53,7 +53,7 @@ CardDAV servers must take version 3, and Apple's Contacts writes it.
 
 ## Our own properties
 
-Named `<domain>:…` and carried in `JSPROP`; the only one is [hiding a birthday](../calendar/generated.md#hiding-one). ![open](../badges/open.svg) The domain isn't chosen: it must be the project's for good, and settled before the first card is written.
+Named `justinchung.net:…` and carried in `JSPROP`; the only one is [hiding a birthday](../calendar/generated.md#hiding-one). The prefix never changes: it's in people's cards.
 
 ## Duplicates
 

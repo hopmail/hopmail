@@ -34,6 +34,7 @@
 | **DEC.22** | App passwords survive a provider outage for 24 hours | So does a disabled user, if the attacker causes it | – `suspend` works at once |
 | **DEC.23** | XOAUTH2 beside OAUTHBEARER | It's not a standard | Thunderbird spoke the standard one |
 | **DEC.24** | No SCIM | People who never signed in are unknown | Providers implemented one profile of it |
+| **DEC.26** | A connection opened with a token lasts [an hour at most](identity/revocation.md), and that isn't a setting | A stolen token's connection may outlive its 5 minutes | – A knob here is mostly a way to get it wrong |
 | **DEC.25** | Certificates bind app passwords, on their own host names | [RFC 8314](../references/smtp/rfc8314.txt) says not to ask for one that isn't enough alone | Clients spoke SASL `EXTERNAL` |
 
 ## Mail
