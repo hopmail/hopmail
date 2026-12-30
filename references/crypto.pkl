@@ -1,0 +1,156 @@
+amends "Spec.pkl"
+
+area = "crypto"
+
+checked = "2026-12-30"
+
+specs {
+  ["rfc2104"] {
+    title = "HMAC: Keyed-Hashing for Message Authentication"
+    status = "Informational"
+    date = "1997-02"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc2104.txt"
+    sha256 = "64d5245a9101929025336e470e3737f118704001249d503c85a86e19fe9fbb01"
+    file = "crypto/rfc2104.txt"
+    updatedBy { "rfc6151" }
+  }
+  ["rfc5116"] {
+    title = "An Interface and Algorithms for Authenticated Encryption"
+    status = "Proposed Standard"
+    date = "2008-01"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc5116.txt"
+    sha256 = "8762fee7c85e682fce609c75e0f5040ee7efa8fca96969ffd85df37585e0eda1"
+    file = "crypto/rfc5116.txt"
+  }
+  ["rfc5869"] {
+    title = "HMAC-based Extract-and-Expand Key Derivation Function (HKDF)"
+    status = "Informational"
+    date = "2010-05"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc5869.txt"
+    sha256 = "7a40eb3835b35fc947eb12a2ed614db079d43b26e50dbc537c31fba16397089c"
+    file = "crypto/rfc5869.txt"
+  }
+  ["rfc6234"] {
+    title = "US Secure Hash Algorithms (SHA and SHA-based HMAC and HKDF)"
+    status = "Informational"
+    date = "2011-05"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc6234.txt"
+    sha256 = "8f39f02a57bfd1da15634706724a585766e6223f77ecdaf243cad16cd3a1aa1b"
+    file = "crypto/rfc6234.txt"
+    obsoletes { "rfc4634" }
+  }
+  ["rfc8878"] {
+    title = "Zstandard Compression and the 'application/zstd' Media Type"
+    status = "Informational"
+    date = "2021-02"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc8878.txt"
+    sha256 = "8ee6be03534113f5689cda75b9539a02e0704a2506d420814223e506420aeea4"
+    file = "crypto/rfc8878.txt"
+    updatedBy { "rfc9659" }
+    obsoletes { "rfc8478" }
+  }
+  ["rfc8949"] {
+    title = "Concise Binary Object Representation (CBOR)"
+    status = "Internet Standard"
+    date = "2020-12"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc8949.txt"
+    sha256 = "f1164a5b31a39350ad46abe29b83575eb933ca6c45366989c118b6b1058a214a"
+    file = "crypto/rfc8949.txt"
+    obsoletes { "rfc7049" }
+  }
+  ["rfc9106"] {
+    title = "Argon2 Memory-Hard Function for Password Hashing and Proof-of-Work Applications"
+    status = "Informational"
+    date = "2021-09"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc9106.txt"
+    sha256 = "855c06f060379e34285e83a217e9069b5c72e161a1e54df9af5cd88dbb231f31"
+    file = "crypto/rfc9106.txt"
+  }
+  ["rfc9180"] {
+    title = "Hybrid Public Key Encryption"
+    status = "Informational"
+    date = "2022-02"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc9180.txt"
+    sha256 = "f45a8b7c30231b26d668b1e8168074e5ab514b174d656b67e859895117f1f8f6"
+    file = "crypto/rfc9180.txt"
+  }
+  ["rfc9659"] {
+    title = "Window Sizing for Zstandard Content Encoding"
+    status = "Informational"
+    date = "2024-09"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc9659.txt"
+    sha256 = "a43584f250506db54df8bc9ff90652888135369fbc331453f67a71829b0827a2"
+    file = "crypto/rfc9659.txt"
+  }
+  ["draft-ietf-hpke-hpke-06"] {
+    title = "Hybrid Public Key Encryption"
+    status = "Draft (RFC Editor queue)"
+    date = "2027-05"
+    level = "required"
+    source = "https://www.ietf.org/archive/id/draft-ietf-hpke-hpke-06.txt"
+    sha256 = "ad685a1f0ae03ad79c4a8334e156c879ae6019317b1ede8339359b86a4d1497d"
+    file = "crypto/draft-ietf-hpke-hpke-06.txt"
+  }
+  ["draft-ietf-hpke-pq-05"] {
+    title = "Post-Quantum and Post-Quantum/Traditional Hybrid Algorithms for HPKE"
+    status = "Draft (working group)"
+    date = "2027-01"
+    level = "required"
+    source = "https://www.ietf.org/archive/id/draft-ietf-hpke-pq-05.txt"
+    sha256 = "c3afa3981c7e2aacac4912a8b58eca14a92a10c66c4fd4e9ff078195a1ac9c5d"
+    file = "crypto/draft-ietf-hpke-pq-05.txt"
+  }
+  ["fips-197"] {
+    title = "Advanced Encryption Standard (AES)"
+    status = "NIST FIPS"
+    date = "2023-05"
+    level = "required"
+    source = "https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.197-upd1.pdf"
+    sha256 = "62c86eb567f13edb8f71826e985da870b04ef6381634f303cdb16e84d47becd1"
+    file = "crypto/fips-197.pdf"
+  }
+  ["fips-203"] {
+    title = "Module-Lattice-Based Key-Encapsulation Mechanism"
+    status = "NIST FIPS"
+    date = "2024-08"
+    level = "required"
+    source = "https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.203.pdf"
+    sha256 = "fe1f12f32a7e44ec9fdebbf400cda843a40b506dee676725234dc6f7923b6cac"
+    file = "crypto/fips-203.pdf"
+  }
+  ["sp800-38d"] {
+    title = "Galois/Counter Mode (GCM) and GMAC"
+    status = "NIST SP"
+    date = "2007-11"
+    level = "required"
+    source = "https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nistspecialpublication800-38d.pdf"
+    sha256 = "d99f3921ccebca049e7522426553aba071dae14ec3d5b6041e8c111a6cb57bba"
+    file = "crypto/sp800-38d.pdf"
+  }
+  ["rfc9958"] {
+    title = "Post-Quantum Cryptography for Engineers"
+    status = "Informational"
+    date = "2026-06"
+    level = "background"
+    source = "https://www.rfc-editor.org/rfc/rfc9958.txt"
+    sha256 = "0e8ffd05dabf51319574e6b455720d425b6a34228ff6d8a1726e66f7f36b8381"
+    file = "crypto/rfc9958.txt"
+  }
+  ["padme"] {
+    title = "Reducing Metadata Leakage from Encrypted Files (PURBs and Padmé)"
+    status = "Paper"
+    date = "2019-07"
+    level = "background"
+    source = "https://www.petsymposium.org/popets/2019/popets-2019-0056.pdf"
+    sha256 = "b27c42c22fe9767776d546288f00129acd33f21b512153b4d5aff47ab6c4210a"
+  }
+}
