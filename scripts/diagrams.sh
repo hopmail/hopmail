@@ -14,7 +14,7 @@ render() {
   # Theme 0 (neutral) as the base; colours come from the classes in _style.d2. ELK gives
   # straighter, more structured edges than dagre. Fonts are embedded, so GitHub renders it as-is.
   local log
-  if ! log="$(d2 --layout elk --theme 0 --pad 24 --omit-version "$1" "$2" 2>&1)"; then
+  if ! log="$(d2 --layout elk --theme 0 --pad 24 --scale 1 --omit-version "$1" "$2" 2>&1)"; then
     echo "diagrams: $1: $log" >&2
     return 1
   fi

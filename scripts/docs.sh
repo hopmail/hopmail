@@ -14,6 +14,7 @@ tops = [pathlib.Path(p) for p in ("README.md", "AGENTS.md", "SECURITY.md", "CONT
 bad = []
 
 manifests = "\n".join(p.read_text() for p in pathlib.Path("references").glob("*.pkl"))
+by_source = {u: i for i, u in re.findall(r'^  \["([^"]+)"\] \{.*?source = "([^"]+)"', manifests, flags=re.M | re.S)}
 level = dict(re.findall(r'^  \["([^"]+)"\] \{.*?level = "(\w+)"', manifests, flags=re.M | re.S))
 
 def prose(text):
@@ -35,6 +36,7 @@ for page in pages + tops:
     targets = re.findall(r"\]\(([^)\s]+)\)", body) + re.findall(r'(?:src|srcset|href)="([^"]+)"', body)
     for t in targets:
         if re.match(r"[a-z]+:", t):
+            named.add(by_source.get(t))
             continue
         path, _, anchor = t.partition("#")
         dest = (page.parent / path).resolve() if path else page.resolve()
@@ -45,9 +47,9 @@ for page in pages + tops:
         if anchor and dest.suffix == ".md" and anchor not in anchors(dest):
             bad.append(f"{page}: no such heading {t}")
     if page in pages:
-        for i in re.findall(r"\*\*([A-Z]{3}-\d+)\*\*", body):
+        for i in re.findall(r"\*\*([A-Z]{3}\.\d+)\*\*", body):
             defined[i].append(page)
-        cited += [(page, i) for i in re.findall(r"\b([A-Z]{3}-\d+)\b", body)]
+        cited += [(page, i) for i in re.findall(r"\b([A-Z]{3}\.\d+)\b", body)]
     for m in re.finditer(r"\bRFCs? ?(\d{3,5}(?:(?:, | and |/)\d{3,5}\b)*)", body):
         for num in re.findall(r"\d+", m[1]):
             named.add(f"rfc{num}")

@@ -14,3 +14,5 @@ extend-exclude = [
 [default.extend-words]
 # SMTP's HELO/EHLO commands.
 helo = "helo"
+# The prefix of threat ids in docs/.
+thr = "thr"
