@@ -1,0 +1,86 @@
+# Drain
+
+> Fetches sealed mail, opens it beside your mail server, and lets go only when that server has it.
+
+```mermaid
+flowchart LR
+  r[Relay] -->|sealed| c[(Custody<br>still sealed)]
+  c -->|open, add headers| m[Mail server]
+  m -->|5xx| f[Fallback mailbox]
+  f -->|also refuses| c
+  m -->|2xx, every recipient| x((deleted))
+```
+
+## Guarantees
+
+| | | Because |
+| --- | --- | --- |
+| **DRN.1** | It answers `durable` once the message is fsynced in custody, still sealed, and deletes it only after downstream's `2xx` for every recipient | |
+| **DRN.2** | Each accepted recipient is recorded before the next is tried | A crash repeats at most the one in hand |
+| **DRN.3** | A message carries the same `X-Hopmail-Id` every time | The server or client can drop the duplicate |
+| **DRN.4** | It adds headers on top (`Received`, `Authentication-Results`, `X-Hopmail-*`) and changes nothing else | DKIM and S/MIME still verify |
+| **DRN.5** | If the server lacks `8BITMIME` and a message needs it, the drain defers and alerts. A missing `SMTPUTF8` counts as a refusal | Never sent altered |
+| **DRN.6** | What downstream refuses for good stays in custody and alerts, or goes to `deliver.fallback`. Nothing is dropped unless `refused_max` is set | |
+
+## The mail server
+
+Give the drain its own listener, reachable by nothing else: LMTP for hopmail-server, Stalwart, Dovecot or Cyrus; SMTP otherwise.
+
+- hopmail-server requires a client certificate: use the drain version that ships with it.
+- Aliases needn't exist there. Mail goes to each alias's target, a real mailbox.
+- It sees the drain as the client, so its own SPF result is meaningless; ours is in `Authentication-Results`.
+- Spam scoring and Sieve still apply, and belong there.
+
+## Settings: `[drain]`
+
+`/etc/hopmail/drain.toml` · [an example](../../examples/drain.toml) · [shared tables](configuration.md#shared-tables)
+
+| Key | Default | |
+| --- | --- | --- |
+| `data_dir` | required | `custody/`, `custody.redb`, and `hash.key`, its own key for hashed recipients in logs. Where fsync means durable |
+| `identities` | required | Files of `AGE-SECRET-KEY-PQ-1…` keys |
+| `expect_stanzas` | required | Recipients every message is sealed to: `2`, or `[2, 3]` during a [rotation](edge-sealing.md#rotate) |
+| `seal_recipients` | unset | The relay's `seal.recipients`, keys or files. Stored fields are sealed again to these when the relay's change; unset, the drain refuses |
+| `concurrency` | `4` | Deliveries at once, and offers taken at once. Shared by new mail and retries; from 2 up, retries always leave one free |
+| `max_message_size` | `25MiB` | Set it to the relay's. Larger is rejected, and memory is sized from it |
+| `retry_interval` | `1m` | After downstream defers, doubling per attempt up to an hour. Refused or unopenable messages: hourly |
+| `deferred_max` | `1d` | [With a fallback](#fallback) |
+| `deferred_room` | `256MiB` | [With a fallback](#fallback) |
+| `refused_max` | unset | [With a fallback](#fallback) |
+| `junk_header` | `X-Spam-Flag: YES` | Added for `disabled` aliases |
+
+> [!CAUTION]
+> Never delete `custody.redb` or replace it with an older copy: the drain deletes files in `custody/` it doesn't know. If it's missing while `custody/` holds mail, the drain doesn't start, and says to move those files to `return/`. With nothing in `custody/`, as on a first start, it makes a new one.
+
+**`[drain.link]`**
+
+| Key | Default | |
+| --- | --- | --- |
+| `relay` | required | The relay's link address, `host:port` |
+| `key` | required | The drain's link key, from `hopmail-drain link-key` |
+| `relay_key` | required | The relay's link public key, `ed25519:…` |
+| `initial_mtu` | unset | [See the link](relay.md#the-link) |
+
+**`[drain.deliver]`**
+
+| Key | Default | |
+| --- | --- | --- |
+| `lmtp` or `smtp` | required | `host:port` |
+| `starttls`, `ca` | `off`, system roots | `require` insists on STARTTLS, verified against `ca` |
+| `timeout`, `helo` | `2m`, `hopmail-drain` | |
+| `fallback` | none | A mailbox for what the server refuses for good |
+| `add_headers` | `{}` | Extra `Name = "value"` headers on every message |
+
+## Fallback
+
+| Setting | Does | Never counts |
+| --- | --- | --- |
+| `deliver.fallback` | Takes any `5xx`, a full mailbox or content filter included. Tries in turn: as it came, with `X-Hopmail-Fallback: refused; code=…` (codes only); from the empty sender with `X-Hopmail-Original-From`; as `message.eml` attached to a plain message | |
+| `deferred_max` | One message deferred this long counts as refused | Time in which that mailbox took no other mail, so an outage never does; full mailbox or server (`452`, `x.2.2`, `x.3.1`) |
+| `deferred_room` | Once messages the server itself deferred 3 times or more exceed this together, the next deferral of one counts as refused, whatever the reason. A full fallback mailbox counts as a deferral too | A server that's down. One answering every delivery `4xx` for long can reach it |
+| `refused_max` | Caps mail that server **and** fallback refuse in every form. The next one is deleted, once the fallback mailbox has taken a notice with sender, recipients, time and size (without addresses, if it refuses them). While it takes none, nothing is deleted | Any reply that wasn't `5xx`, or that said full (`x.2.2`, `x.3.1`, or `552` alone) |
+
+Whoever reads the fallback mailbox may see other people's mail. Set `deferred_room` to about a fifth of the volume, and well above the size you're alerted at.
+
+---
+<small>Standards: [LMTP](../../references/smtp/rfc2033.txt) · [8BITMIME](../../references/smtp/rfc6152.txt) · [SMTPUTF8](../../references/smtp/rfc6531.txt) · [Status codes](../../references/smtp/rfc3463.txt) · Related: [Relay](relay.md) · [Sealing and keys](edge-sealing.md) · [Upgrade](edge-upgrade.md)</small>

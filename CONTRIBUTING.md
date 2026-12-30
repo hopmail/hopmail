@@ -19,6 +19,7 @@ Hooks run on every commit, over the staged files only: rustfmt, clippy, taplo, t
 | `check`, `clippy`, `test`, `doc` | Build, lint (warnings denied), nextest and doctests, docs |
 | `fmt`, `lint`, `fix` | Format everything; run every hook linter over the tree, checking or fixing |
 | `deny`, `vet`, `deps:check` | Licences and advisories; audits; DEPENDENCIES.md complete |
+| `docs:check`, `references:check` | Pages are consistent; vendored specs match their hashes |
 | `openapi`, `web:build`, `diagrams` | Regenerate what's committed from source; each has a `:check` that CI runs |
 | `chart`, `msrv`, `semver` | Helm lint and kubeconform; the MSRV build; cargo-semver-checks |
 | `ci:light`, `ci:full` | What pull requests run; what release pull requests and nightly add |
@@ -32,21 +33,22 @@ Generated and committed: `openapi/*.json` (from the code), `web/src/api.gen.ts` 
 - **Commits and pull request titles** follow [Conventional Commits](https://www.conventionalcommits.org) with the scopes in `cog.toml`. Pull requests are squash-merged, so the title becomes the commit and the changelog entry: write it for users.
 - **Dependencies**: a new Rust crate needs a row in DEPENDENCIES.md and a cargo-vet audit, trust entry or exemption (`cargo vet` says which). Prefer what's already in the graph. Web packages need a row too.
 - **Advisories**: a new RustSec advisory fails `deny` on master and every branch alike, so fix it on the branch that meets it, as a commit of its own, rather than waiting for a separate fix to land first. When the fixed crate is vetted through a trusted publisher, only its `[[publisher.*]]` record in `supply-chain/imports.lock` should move; `cargo vet regenerate imports` can rewrite unrelated exemptions and policy too.
-- **Docs**: the README describes the service, entirely; anything about one piece of code lives with that code. Every README line should give a reader something they need.
+- **Docs**: `docs/` says what must stay true and why, diagram first, in tables, under 120 lines a page, and never names code. Anything about one piece of code lives with it. Rules and decisions have ids (`STO.1`): never reused, defined once. `docs:check` checks all that.
+- **Standards**: a spec we implement is vendored in `references/`, pinned in `references/<area>.pkl`, and cited by a page. `references:outdated` lists what's been replaced.
 - **Logs**: warnings and errors carry a `kind` from `hopmail_core::telemetry::kind`; addresses and subjects never appear. `println!` is reserved for the CLI's output.
 
 ## CI
 
 `ci-success` is the only required check; it passes when every job that ran passed.
 
-- **Pull requests**: the light tier: hook linters over the tree, cargo-deny, cargo-vet, the dependency ledger, diagram drift, commit messages, and the pull request title.
+- **Pull requests**: the light tier: hook linters over the tree, cargo-deny, cargo-vet, the dependency ledger, diagram drift, the docs and vendored specs, commit messages, and the pull request title.
 - **Release pull requests** (`release-plz-*`) and **nightly**: the full tier on top: clippy, tests, docs, OpenAPI drift, the web UI, the chart, MSRV and semver. Nightly runs on master only when master changed since the last passing nightly and nothing has landed for two hours.
 
 ## Releases
 
 [release-plz](https://release-plz.dev) keeps a release pull request open on master, with the next version and its CHANGELOG.md section. Merging it publishes the three crates to crates.io and pushes the `v<version>` tag, and the tag's workflow builds and publishes the binaries, the two images and the two charts, then the GitHub release.
 
-Versions: `0.1.0-alpha.N` while [STABILIZATION.md](STABILIZATION.md) stage 1 runs (release-plz bumps `N`), then `0.1.0`. To leave alpha, run `release-plz set-version hopmail-core@0.1.0 hopmail-relay@0.1.0 hopmail-drain@0.1.0` on the release branch.
+Versions: `0.1.0-alpha.N` while [Stabilization](docs/operate/stabilization.md) stage 1 runs (release-plz bumps `N`), then `0.1.0`. To leave alpha, run `release-plz set-version hopmail-core@0.1.0 hopmail-relay@0.1.0 hopmail-drain@0.1.0` on the release branch.
 
 ### Before the first release
 

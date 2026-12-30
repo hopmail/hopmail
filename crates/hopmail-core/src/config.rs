@@ -1,7 +1,7 @@
 //! The configuration files: the relay's (`[relay]`) and the drain's (`[drain]`), each with
 //! `[log]` and `[telemetry]`.
 //!
-//! Every key is documented here and in the README's configuration reference. Unknown keys are an
+//! Every key is documented here and in docs/operate. Unknown keys are an
 //! error, so a typo can't silently fall back to a default. Paths are taken as written; relative
 //! paths resolve against the working directory.
 

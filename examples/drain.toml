@@ -1,4 +1,4 @@
-# The drain (`hopmail-drain`), beside the mail server. Every key is described in the README.
+# The drain (`hopmail-drain`), beside the mail server. Every key is described in docs/operate/drain.md.
 
 [log]
 level = "info"
