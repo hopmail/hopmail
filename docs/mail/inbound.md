@@ -77,19 +77,19 @@ A domain's `reject` asks us to refuse mail that fails DMARC. We don't always, on
 
 | | It must | Because |
 | --- | --- | --- |
-| **INB.20** | Speak LMTP over TLS 1.3 with a client certificate whose name is configured | [ARC.4](../architecture/overview.md) |
+| **INB.20** | Speak LMTP over TLS 1.3 with a client certificate whose name is configured. Any other is told to try later | [ARC.4](../architecture/overview.md). A mistyped name shouldn't bounce mail |
 | **INB.21** | Refuse unknown recipients itself, by asking or by a list | INB.1 |
-| **INB.22** | Remove forged results in its name and add its own | We read only the topmost result. If it isn't the edge's own, there is none |
+| **INB.22** | Remove forged results in its name, the one in its certificate, and add its own on top: all in one field, with the DMARC policy it applied | We read only the topmost result. If it isn't the edge's own, there is none. A failure that doesn't say its policy is only recorded |
 | **INB.23** | Give each message a stable id: ours, or its queue id in the topmost `Received`. A repeat is the same edge, id **and** message hash | [FLO.3](../architecture/flows.md). Queue ids get reused; on Postfix, set `enable_long_queue_ids = yes` |
 | **INB.24** | Offer `SMTPUTF8` and `8BITMIME`, and change nothing else | Signatures |
-| **INB.25** | Pass a deployment check: a message with a planted result, sent through it, arrives without it. Until then its results count for nothing | A misconfigured edge would vouch for forgeries |
+| **INB.25** | Pass a deployment check: a message with a planted result, sent through it, arrives without it, and with one result in the edge's name at most. Until then its results count for nothing, and while nobody can say whether it passed, mail is told to try later | A misconfigured edge would vouch for forgeries |
 
 What a client on the LMTP port may do depends on its certificate's name:
 
 | | Name | May |
 | --- | --- | --- |
 | **INB.30** | Inbound edge | Deliver mail, and have its results believed once INB.25 has passed |
-| **INB.31** | The drain | The same, and mark mail for a [disabled alias](../operate/relay-aliases.md) as junk. That mark from anyone else is ignored |
+| **INB.31** | The drain | The same, and mark mail for a [disabled alias](../operate/relay-aliases.md) as junk, by its usual `junk_header` among the fields it puts on top. That mark from anyone else, or further down, is ignored. A sender's own at the very top of its message reads the same as the drain's, and sends that message to Junk. Its certificate has the relay's `hostname`, since the results are in that name |
 | **INB.32** | Outbound MTA | Deliver [delivery reports](outbound.md), nothing else |
 
 Everything else a message says about itself, spam scores included, is the sender talking.
