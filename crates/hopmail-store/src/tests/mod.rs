@@ -14,6 +14,7 @@ use crate::{OpenError, Settings, VolumeStore};
 mod contract;
 mod damage;
 mod limits;
+mod logs;
 mod reopen;
 mod upkeep;
 mod volume;
