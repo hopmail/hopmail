@@ -761,7 +761,7 @@ pub(crate) mod tests {
                     return Ok(());
                 };
                 let open = |settings, parsers| in_memory(settings, parsers, !unconfirmed);
-                process::run_with(role, *settings, None, channel, open).await
+                process::run_with(role, *settings, None, channel, open, async { Ok(()) }).await
             });
             let mut launched = self.launched.lock().unwrap();
             launched.push((role, task.abort_handle()));

@@ -106,24 +106,23 @@ pub async fn run(
         let _ = keep.set(store.clone());
         Ok(store as Arc<dyn Store>)
     };
-    let done = run_with(role, settings, listener, channel, open).await;
-    if let Some(store) = opened.get()
-        && let Err(error) = store.close().await
-    {
-        // Like a crash, that's safe.
-        metrics::count(kind::STATE_DB);
-        tracing::error!(kind = kind::STATE_DB, %error, "closing the volume: the next start repairs it");
-    }
-    done
+    let close = async {
+        match opened.get() {
+            Some(store) => store.close().await,
+            None => Ok(()),
+        }
+    };
+    run_with(role, settings, listener, channel, open, close).await
 }
 
-/// [`run`], with a store that `open` opens.
+/// [`run`], with a store that `open` opens, and `close` closes once nobody uses it any more.
 pub(crate) async fn run_with<O: Future<Output = Opened>>(
     role: Role,
     settings: Settings,
     listener: Option<OwnedFd>,
     channel: Channel,
     open: impl FnOnce(StoreSettings, Arc<dyn Parsers>) -> O,
+    close: impl Future<Output = hopmail_model::Result<()>>,
 ) -> Result<(), String> {
     let channel = Arc::new(channel);
     // In a set, so that it ends with this future, however that ends.
@@ -139,6 +138,12 @@ pub(crate) async fn run_with<O: Future<Output = Opened>>(
         },
     };
     reporting.shutdown().await;
+    // Before the last count is sent, so that it's in there.
+    if let Err(error) = close.await {
+        // Like a crash, that's safe.
+        metrics::count(kind::STATE_DB);
+        tracing::error!(kind = kind::STATE_DB, %error, "closing the volume: the next start repairs it");
+    }
     let _ = channel.send(&Up::Counted(metrics::take()), None).await;
     if let Err(e) = &done {
         let _ = channel.send(&Up::Failed(e.clone()), None).await;
@@ -369,4 +374,41 @@ async fn run_front(
     };
     watching.abort();
     done
+}
+
+#[cfg(test)]
+mod tests {
+    use hopmail_core::config::LogFormat;
+
+    use super::*;
+    use crate::supervisor::tests::in_memory;
+
+    #[tokio::test]
+    async fn the_supervisor_hears_that_the_volume_was_not_closed() {
+        let (ours, theirs) = channel::pair().unwrap();
+        let (ours, theirs) = (Channel::new(ours).unwrap(), Channel::new(theirs).unwrap());
+        ours.send(&Down::Stop, None).await.unwrap();
+        let settings = Settings {
+            log_level: "info".into(),
+            log_format: LogFormat::Json,
+            verbosity: 0,
+            max_message: 1 << 20,
+            own: Own::Store(StoreSettings {
+                volume: "v".into(),
+                root_key: "k".into(),
+                first_start: false,
+            }),
+        };
+        let open = |settings, parsers| in_memory(settings, parsers, true);
+        let close = async { Err(hopmail_model::Error::Unavailable) };
+        let ran = run_with(Role::Store, settings, None, theirs, open, close).await;
+        assert_eq!(ran, Ok(()));
+        let mut closing = 0;
+        while let Some((up, _)) = ours.receive::<Up>().await.unwrap() {
+            if let Up::Counted(counts) = up {
+                closing += counts.errors.get(kind::STATE_DB).copied().unwrap_or(0);
+            }
+        }
+        assert_eq!(closing, 1);
+    }
 }

@@ -296,10 +296,16 @@ mod tests {
                 let open = |settings, parsers| in_memory(settings, parsers, true);
                 let up = match does {
                     Kind::Works => {
-                        return process::run_with(role, *settings, None, channel, open).await;
+                        return process::run_with(role, *settings, None, channel, open, async {
+                            Ok(())
+                        })
+                        .await;
                     }
                     Kind::NeverStops => {
-                        let _ = process::run_with(role, *settings, None, channel, open).await;
+                        let _ = process::run_with(role, *settings, None, channel, open, async {
+                            Ok(())
+                        })
+                        .await;
                         return std::future::pending().await;
                     }
                     Kind::SaysNothing => return std::future::pending().await,
