@@ -12,7 +12,7 @@ mise run dev        # relay, drain, Dex and Mailpit on loopback
 
 ## Checks
 
-Hooks run on every commit, over the staged files only: rustfmt, taplo, typos, shellcheck, actionlint, zizmor, biome, and the commit message convention. Clippy compiles the workspace, so it runs once per branch instead: `mise run lint` has it beside the hook linters, and `mise run clippy` alone. Everything else is a task, and CI runs the same tasks.
+Hooks run on every commit, over the staged files only: rustfmt, taplo, typos, shellcheck, actionlint, zizmor, biome, and the commit message convention. Clippy compiles the workspace, so it runs once per branch instead: `mise run lint` has it beside the hook linters, and `mise run clippy` alone. Everything else is a task. CI makes the same checks through [vibe-check](#ci).
 
 | Task | |
 | --- | --- |
@@ -23,7 +23,7 @@ Hooks run on every commit, over the staged files only: rustfmt, taplo, typos, sh
 | `docs:check`, `references:check` | Pages are consistent; vendored specs match their hashes |
 | `openapi`, `web:build`, `diagrams` | Regenerate what's committed from source; each has a `:check` that CI runs |
 | `chart`, `msrv`, `semver` | Helm lint and kubeconform; the MSRV build; cargo-semver-checks |
-| `ci:light`, `ci:full` | What pull requests run; what release pull requests and nightly add |
+| `ci:light`, `ci:full` | What pull requests are checked for; nearly all that release pull requests and nightly are |
 | `fixtures` | Write this version's fixture set (relay and drain data, keys, sealed history) to `crates/hopmail-e2e/fixtures/<version>/`, once per release; a test opens every committed set with the current code |
 | `fuzz -- <target>` | cargo-fuzz on nightly: `smtp_session`, `proxy_header`, `seal_frame`, `link_frames`, `auth_verify`. `fuzz/` is a workspace of its own, so libfuzzer-sys stays out of the build and its supply-chain checks |
 
@@ -42,8 +42,10 @@ Generated and committed: `openapi/*.json` (from the code), `web/src/api.gen.ts` 
 
 `ci-success` is the only required check; it passes when every job that ran passed.
 
+[vibe-check](https://github.com/getkono/vibe-check) runs the checks configured in `vibe-check.toml`; `cog check` is a step of its own in `ci.yml`, because vibe-check caches a command's pass on file contents and would miss a reworded commit. A gate of our own is a `[[repo.command]]` there. To gate pull requests on a check as well, add it to the `light` job's list in `ci.yml` and to the `ci:light` task. With vibe-check installed, `vibe-check run --check <id>` repeats one check locally.
+
 - **Pull requests**: the light tier: hook linters and clippy over the tree, cargo-deny, cargo-vet, the dependency ledger, the crate layers, diagram drift, the docs and vendored specs, commit messages, and the pull request title.
-- **Release pull requests** (`release-plz-*`) and **nightly**: the full tier on top: clippy, tests, docs, OpenAPI drift, the web UI, the chart, MSRV and semver. Nightly runs on master only when master changed since the last passing nightly and nothing has landed for two hours.
+- **Release pull requests** (`release-plz-*`) and **nightly**: the full tier on top: clippy, tests, docs, OpenAPI drift, the web UI, the chart, MSRV, semver against both crates.io and the merge base, commit messages again (`repo.commits`) and a second vulnerability scan (dependable). `ci:full` lacks the last two and the merge-base comparison. Nightly runs on master only when master changed since the last passing nightly and nothing has landed for two hours.
 
 ## Releases
 
