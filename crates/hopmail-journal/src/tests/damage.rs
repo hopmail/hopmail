@@ -272,7 +272,10 @@ fn a_write_that_was_cut_is_no_loss_beside_earlier_damage() {
         assert!(!read(&made.disk, &made.keys).unwrap().0.lost);
         let (_, opened, replayed) = open(&made.disk, &made.keys).unwrap();
         assert_eq!(opened.position.commit, commit);
-        assert!(replayed.contents == made.states[usize::try_from(commit).unwrap()]);
+        assert_eq!(
+            replayed.contents,
+            made.states[usize::try_from(commit).unwrap()]
+        );
         assert_same(&made.disk);
     }
 }
