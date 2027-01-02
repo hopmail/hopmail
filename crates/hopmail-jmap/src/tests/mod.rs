@@ -7,6 +7,7 @@ mod emails;
 mod http;
 mod mailboxes;
 mod pipes;
+mod queries;
 mod requests;
 
 use std::sync::Arc;

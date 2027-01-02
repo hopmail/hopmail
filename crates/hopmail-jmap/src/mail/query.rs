@@ -66,6 +66,14 @@ impl<T> Tree<T> {
         }
     }
 
+    /// Whether there's such a condition anywhere in it.
+    pub(crate) fn any(&self, one: &dyn Fn(&T) -> bool) -> bool {
+        match self {
+            Self::All(all) | Self::Any(all) | Self::None(all) => all.iter().any(|f| f.any(one)),
+            Self::One(condition) => one(condition),
+        }
+    }
+
     fn matches(&self, one: &dyn Fn(&T) -> bool) -> bool {
         match self {
             Self::All(all) => all.iter().all(|f| f.matches(one)),

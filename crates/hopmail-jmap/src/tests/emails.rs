@@ -44,7 +44,7 @@ fn plain() -> Vec<u8> {
         "Date: Thu, 30 Oct 2014 14:12:00 +0800",
         "From: \"  James Smythe\" <james@example.com>",
         "To: Friends: jane@example.com, =?UTF-8?Q?John_Sm=C3=AEth?= <john@example.com>;",
-        "Subject: =?UTF-8?Q?Calf=C3=A9?=",
+        "Subject: =?UTF-8?Q?For=C3=AAt?=",
         " today",
         "Content-Type: text/plain; charset=utf-8",
     ];
@@ -100,7 +100,7 @@ async fn an_email_has_what_a_list_shows() {
         "cc": null,
         "bcc": null,
         "replyTo": null,
-        "subject": "Calf\u{e9} today",
+        "subject": "For\u{ea}t today",
         "sentAt": "2014-10-30T14:12:00+08:00",
         "hasAttachment": false,
         "preview": "Hello there",
@@ -169,17 +169,17 @@ async fn all_emails_are_given_only_if_they_are_few() {
 #[tokio::test]
 async fn a_header_field_is_given_in_the_form_asked_for() {
     let setup = Setup::new().await;
-    let mut bytes = message(&["X-Raw: calf\u{e9}"], "");
+    let mut bytes = message(&["X-Raw: for\u{ea}t"], "");
     bytes.truncate(bytes.len() - 4);
     bytes.extend(b"X-Bad: a\xff\0b\r\nResent-To: a@x\r\nresent-to: b@x\r\n");
     bytes.extend(b"List-Post: <mailto:l@x> (here), <https://x/>\r\n");
     bytes.extend(plain());
     let id = setup.put(bytes).await;
     for (property, value) in [
-        ("header:x-raw", json!(" calf\u{e9}")),
+        ("header:x-raw", json!(" for\u{ea}t")),
         ("header:X-Bad", json!(" a\u{fffd}b")),
-        ("header:subject", json!(" =?UTF-8?Q?Calf=C3=A9?=\r\n today")),
-        ("header:Subject:asText", json!("Calf\u{e9} today")),
+        ("header:subject", json!(" =?UTF-8?Q?For=C3=AAt?=\r\n today")),
+        ("header:Subject:asText", json!("For\u{ea}t today")),
         ("header:Resent-To", json!(" b@x")),
         (
             "header:Resent-To:asAddresses:all",
@@ -209,7 +209,7 @@ async fn a_header_field_is_given_in_the_form_asked_for() {
     }
     let headers = setup.value(&id, "headers").await;
     let headers = headers.as_array().unwrap();
-    assert_eq!(headers[0], json!({"name": "X-Raw", "value": " calf\u{e9}"}));
+    assert_eq!(headers[0], json!({"name": "X-Raw", "value": " for\u{ea}t"}));
     assert_eq!(headers[3]["name"], "resent-to");
     for bad in [
         "header:From:asDate",
@@ -352,8 +352,8 @@ fn alternative() -> String {
         "Content-Type: multipart/mixed; boundary=m\n\n--m\n\
          Content-Type: multipart/alternative; boundary=a\n\n--a\n\
          Content-Type: text/plain; charset=iso-8859-1\n\
-         Content-Transfer-Encoding: quoted-printable\n\ncaf=E9\n\ntoday\n--a\n\
-         Content-Type: text/html; charset=utf-8\n\n<p>calf\u{e9} <a href=\"https://x\">x</a></p>\n\
+         Content-Transfer-Encoding: quoted-printable\n\nfor=EAt\n\ntoday\n--a\n\
+         Content-Type: text/html; charset=utf-8\n\n<p>for\u{ea}t <a href=\"https://x\">x</a></p>\n\
          --a--\n--m\nContent-Type: text/csv; charset=x-unknown\n\
          Content-Disposition: attachment\n\na,b\n--m--\n",
     )
@@ -379,7 +379,7 @@ async fn values_are_given_for_the_parts_asked_for() {
     assert_eq!(values(json!({})).await, json!({}));
     let text = values(json!({"fetchTextBodyValues": true})).await;
     let value = json!({
-        "value": "calf\u{e9}\n\ntoday", "isEncodingProblem": false, "isTruncated": false,
+        "value": "for\u{ea}t\n\ntoday", "isEncodingProblem": false, "isTruncated": false,
     });
     assert_eq!(text, json!({"1.1": value}));
     let html = values(json!({"fetchHTMLBodyValues": true})).await;
@@ -389,10 +389,10 @@ async fn values_are_given_for_the_parts_asked_for() {
     assert_eq!(all["2"]["isEncodingProblem"], true);
     let most = |n: u32| json!({"fetchAllBodyValues": true, "maxBodyValueBytes": n});
     let cut = values(most(4)).await;
-    assert_eq!(cut["1.1"]["value"], "calf", "a character isn't cut in two");
+    assert_eq!(cut["1.1"]["value"], "for", "a character isn't cut in two");
     assert_eq!(cut["1.1"]["isTruncated"], true);
     assert_eq!(cut["2"]["isTruncated"], false);
-    assert_eq!(values(most(15)).await["1.2"]["value"], "<p>calf\u{e9} ");
+    assert_eq!(values(most(15)).await["1.2"]["value"], "<p>for\u{ea}t ");
     assert_eq!(values(most(0)).await, all);
 }
 

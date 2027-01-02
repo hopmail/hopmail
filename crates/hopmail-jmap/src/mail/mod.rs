@@ -12,6 +12,7 @@ mod email;
 mod header;
 mod mailbox;
 mod query;
+mod search;
 mod set;
 mod thread;
 
@@ -26,7 +27,7 @@ pub(crate) fn capability(limits: &Limits) -> Capability {
         "maxMailboxDepth": null,
         "maxSizeMailboxName": MailboxName::MAX,
         "maxSizeAttachmentsPerEmail": limits.upload_size,
-        "emailQuerySortOptions": [],
+        "emailQuerySortOptions": search::SORTS,
         "mayCreateTopLevelMailbox": true,
     });
     Capability::new(MAIL, json!({}), account)
@@ -47,6 +48,13 @@ pub(crate) fn capability(limits: &Limits) -> Capability {
             Box::pin(changes::changes(c, args, Kind::Thread))
         })
         .method("Email/get", |c, args| Box::pin(email::get(c, args)))
+        .method("Email/query", |c, args| Box::pin(search::query(c, args)))
+        .method("Email/queryChanges", |c, args| {
+            Box::pin(search::changes(c, args))
+        })
+        .method("SearchSnippet/get", |c, args| {
+            Box::pin(search::snippets(c, args))
+        })
         .method("Email/parse", |c, args| Box::pin(email::parse(c, args)))
         .method("Email/changes", |c, args| {
             Box::pin(changes::changes(c, args, Kind::Email))
