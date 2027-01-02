@@ -4,7 +4,7 @@ use hopmail_model::contract::message;
 use hopmail_model::{MailChange, MessageId, MessageUpdate, Role};
 use serde_json::{Value, json};
 
-use super::{Setup, response};
+use super::{MAIL, Setup, response};
 
 const NONE: Value = Value::Null;
 
@@ -298,6 +298,11 @@ async fn a_bad_email_is_refused_and_says_why() {
         (json!({"colour": "red"}), "colour"),
         (json!({"bodyValues": {"1": "x"}}), "bodyValues"),
         (json!({"textBody": []}), "textBody"),
+        (text(json!({"subParts": [{"partId": "1"}]})), "textBody"),
+        (
+            text(json!({"type": "multipart/mixed", "subParts": [{"partId": "1"}]})),
+            "textBody",
+        ),
         (json!({"textBody": {}}), "textBody"),
         (
             text(json!({"partId": "1", "type": "text/html"})),
@@ -419,6 +424,36 @@ async fn an_email_may_be_as_large_as_published() {
     let other = setup.desk.upload(vec![b'y'; 600]).await.to_string();
     let email = json!({"attachments": [{"blobId": big}, {"blobId": other}]});
     assert_eq!(setup.draft(email).await.unwrap_err()["type"], "tooLarge");
+}
+
+/// RFC 8621 section 1.3.1: the limit is on the files as they are, so they fit once encoded too.
+#[tokio::test]
+async fn attachments_may_be_as_large_as_published() {
+    let setup = Setup::with(|limits| limits.upload_size = 100_000).await;
+    let session: Value = super::http::get(&setup, "/.well-known/jmap").await.json();
+    let mail = &session["accounts"][setup.account()]["accountCapabilities"][MAIL];
+    let most = mail["maxSizeAttachmentsPerEmail"].as_u64().unwrap();
+    let most = usize::try_from(most).unwrap();
+    assert!(most > 60_000);
+    let files = async |sizes: &[usize]| {
+        let mut all = Vec::new();
+        for size in sizes {
+            let blob = setup.desk.upload(vec![b'\xff'; *size]).await;
+            all.push(json!({"blobId": blob.to_string()}));
+        }
+        setup.draft(json!({"attachments": all})).await
+    };
+    for good in [vec![most], vec![most / 2, most - most / 2]] {
+        files(&good).await.unwrap();
+    }
+    for bad in [vec![most + 1], vec![most / 2 + 1, most - most / 2]] {
+        assert_eq!(files(&bad).await.unwrap_err()["type"], "tooLarge");
+    }
+    // One file many times over is many files.
+    let blob = setup.desk.upload(vec![b'x'; most / 4]).await.to_string();
+    let same = |n| json!({"attachments": vec![json!({"blobId": blob}); n]});
+    setup.draft(same(4)).await.unwrap();
+    assert_eq!(setup.draft(same(5)).await.unwrap_err()["type"], "tooLarge");
 }
 
 /// RFC 8620 section 5.3 and its patches.

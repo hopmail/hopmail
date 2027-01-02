@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use super::{BLOB, CORE, MAIL, Setup, basic};
 use crate::{Jmap, Limits};
 
-async fn get(setup: &Setup, path: &str) -> TestResponse {
+pub(super) async fn get(setup: &Setup, path: &str) -> TestResponse {
     let client = setup.connect();
     let sent = client.get(path).header("authorization", &setup.password());
     sent.send().await

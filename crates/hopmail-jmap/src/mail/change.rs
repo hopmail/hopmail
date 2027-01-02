@@ -85,19 +85,20 @@ fn refused(change: &MailChange, why: Refusal) -> Failure {
     }
 }
 
-/// Reads the blobs an email to create is made from. None may be larger than a message, and nor may
-/// they be together.
+/// Reads the blobs an email to create is made from, if they aren't too large together. One that's
+/// in it twice counts twice.
 async fn read_blobs(call: &Call<'_>, email: &Map<String, Value>) -> Result<Blobs, Failure> {
     let objects = call.session.objects();
     let mut blobs = Blobs::new();
-    let mut room = call.limits.upload_size;
-    for name in blobs_of(email) {
+    let mut room = call.limits.attachments_size();
+    for (name, times) in blobs_of(email) {
         let mut bytes = None;
         if let Some(id) = call.id::<BlobId>(&name)
             && let Some(size) = id.size(objects, call.parser).await?
         {
-            room = room
-                .checked_sub(size)
+            room = size
+                .checked_mul(times)
+                .and_then(|size| room.checked_sub(size))
                 .ok_or_else(|| Failure::new("tooLarge"))?;
             bytes = id.read(objects, call.parser).await?;
         }

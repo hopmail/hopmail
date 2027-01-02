@@ -31,7 +31,7 @@ pub(crate) fn capability(limits: &Limits) -> Capability {
         "maxMailboxesPerEmail": null,
         "maxMailboxDepth": null,
         "maxSizeMailboxName": MailboxName::MAX,
-        "maxSizeAttachmentsPerEmail": limits.upload_size,
+        "maxSizeAttachmentsPerEmail": limits.attachments_size(),
         "emailQuerySortOptions": search::SORTS,
         "mayCreateTopLevelMailbox": true,
     });

@@ -28,18 +28,18 @@ const FIELDS: [(&str, &str, Form); 11] = [
 /// The blobs an email is made from, by the id the client gave. What isn't there is `None`.
 pub(crate) type Blobs = BTreeMap<String, Option<Plaintext>>;
 
-/// The ids of all blobs that an email to create names.
-pub(crate) fn blobs_of(email: &Map<String, Value>) -> BTreeSet<String> {
-    fn add(part: &Value, found: &mut BTreeSet<String>) {
+/// The ids of all blobs that an email to create names, and how often it names each.
+pub(crate) fn blobs_of(email: &Map<String, Value>) -> BTreeMap<String, u64> {
+    fn add(part: &Value, found: &mut BTreeMap<String, u64>) {
         if let Some(id) = part.get("blobId").and_then(Value::as_str) {
-            found.insert(id.to_owned());
+            *found.entry(id.to_owned()).or_default() += 1;
         }
         let parts = part.get("subParts").and_then(Value::as_array);
         for part in parts.into_iter().flatten() {
             add(part, found);
         }
     }
-    let mut found = BTreeSet::new();
+    let mut found = BTreeMap::new();
     for name in ["bodyStructure", "textBody", "htmlBody", "attachments"] {
         match email.get(name) {
             Some(Value::Array(parts)) => parts.iter().for_each(|part| add(part, &mut found)),
@@ -278,8 +278,9 @@ impl Maker<'_> {
         });
         let usual = match (place, &parts, &part_id) {
             (Place::Html, ..) => "text/html",
+            (Place::Text, ..) => "text/plain",
             (_, Some(_), _) => "multipart/mixed",
-            (Place::Text, ..) | (_, None, Some(_)) => "text/plain",
+            (_, None, Some(_)) => "text/plain",
             _ => "application/octet-stream",
         };
         let kind = kind.or(given).unwrap_or_else(|| usual.to_owned());

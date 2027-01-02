@@ -67,6 +67,17 @@ impl Limits {
         }
     }
 
+    /// Bytes the files in one email have together, before they're encoded to be sent (RFC 8621
+    /// section 1.3.1). Encoded, they fit a message of [`upload_size`](Self::upload_size) with some
+    /// room for the rest of it.
+    pub(crate) fn attachments_size(&self) -> u64 {
+        // Base64 makes a line of 76 characters and its end of every 57 bytes.
+        const BYTES: u64 = 57;
+        const LINE: u64 = 78;
+        let rest = (self.upload_size / 16).min(1 << 20);
+        (self.upload_size - rest) / LINE * BYTES
+    }
+
     /// What the session says of `urn:ietf:params:jmap:core`.
     pub(crate) fn published(&self) -> Value {
         json!({
