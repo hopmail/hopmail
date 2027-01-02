@@ -1,0 +1,17 @@
+# Changing state: an append-only chain per account, with checkpoints.
+...@_style
+direction: down
+chain: "One account's journal, each part starting with the hash of all before it" {
+  class: zone
+  grid-rows: 1
+  horizontal-gap: 60
+  c1: "Checkpoint\nstate @ 1200" {class: file}
+  s1: "1201–1890\nclosed" {class: file}
+  s2: "1891–1893\ncut by a crash" {class: file}
+  s3: "1894–…\nopen" {class: file}
+  c1 -> s1 -> s2 -> s3
+}
+idx: "Index\nposition · chain hash · builder" {class: disk}
+obj: "Objects\nimmutable" {class: disk}
+chain -> idx: "replayed into" {style.stroke-dash: 3}
+chain -> obj: "names by id and commitment"

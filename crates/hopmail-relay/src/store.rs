@@ -18,7 +18,9 @@ use redb::{Database, ReadableDatabase as _, ReadableTable as _, TableDefinition}
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::model::{AccountKey, Alias, Millis, PendingLogin, Queued, Session, Token, User};
+use crate::model::{
+    AccountKey, Alias, Delegation, Millis, PendingLogin, Queued, Session, Token, User,
+};
 
 const USERS: TableDefinition<&str, &[u8]> = TableDefinition::new("users");
 /// Directory key (see [`Store::key_of`]) → alias.
@@ -29,6 +31,12 @@ const ALIAS_IDS: TableDefinition<&str, &str> = TableDefinition::new("alias_ids")
 /// insert, so the limit check reads one row: an alias's owner and `chosen` never change, and its
 /// row is never removed.
 const CHOSEN: TableDefinition<&str, u64> = TableDefinition::new("chosen_counts");
+/// Owner → the sequence number of the last change to their aliases: their JMAP `state`. One per
+/// owner, so nobody's state shows how busy anyone else is. An owner without a row starts from
+/// `META`'s `modseq`, the one counter every owner shared before.
+const OWNER_SEQ: TableDefinition<&str, u64> = TableDefinition::new("owner_seq");
+/// `(owner, delegate)` → [`Delegation`].
+const DELEGATES: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("delegates");
 const TOKENS: TableDefinition<&str, &[u8]> = TableDefinition::new("tokens");
 /// `(user, key id)` → a history key, sealed to the user's account key (see [`crate::history`]).
 const HISTORY_KEYS: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("history_keys");
@@ -50,7 +58,7 @@ pub const SCHEMA_VERSION: u64 = 1 + MIGRATIONS.len() as u64;
 
 /// Migration `i` takes the database from version `i + 1` to `i + 2`. Append only.
 const MIGRATIONS: &[fn(&redb::WriteTransaction, Migrating) -> Result<()>] =
-    &[give_users_a_chosen_alias_limit];
+    &[give_users_a_chosen_alias_limit, keep_older_relays_out];
 
 /// What a migration may need from the config.
 #[derive(Clone, Copy, Debug)]
@@ -78,6 +86,14 @@ fn give_users_a_chosen_alias_limit(tx: &redb::WriteTransaction, m: Migrating) ->
         }
         users.insert(id.as_str(), enc(&v)?.as_slice())?;
     }
+    Ok(())
+}
+
+/// 2 → 3: nothing to change. An older relay would open the database and rewrite an alias without
+/// the fields it doesn't know ([`Alias::extra_sealed_targets`], [`Alias::delegate_emails`]) on
+/// its next message, losing inboxes for good; the version makes it refuse instead.
+#[allow(clippy::unnecessary_wraps, reason = "a migration's signature")]
+fn keep_older_relays_out(_: &redb::WriteTransaction, _: Migrating) -> Result<()> {
     Ok(())
 }
 
@@ -153,6 +169,8 @@ pub enum Inserted {
     Taken,
     /// The owner already holds this many chosen aliases, their limit.
     OverLimit(u32),
+    /// The delegate it was made by isn't one of the owner's any more.
+    NotDelegate,
 }
 
 /// The open state database.
@@ -200,6 +218,8 @@ impl Store {
         tx.open_table(ALIASES)?;
         tx.open_table(ALIAS_IDS)?;
         tx.open_table(CHOSEN)?;
+        tx.open_table(OWNER_SEQ)?;
+        tx.open_table(DELEGATES)?;
         tx.open_table(TOKENS)?;
         tx.open_table(ACCOUNT_KEYS)?;
         tx.open_table(HISTORY_KEYS)?;
@@ -317,7 +337,6 @@ impl Store {
             }
         }
         {
-            let mut seq = next_seq(&tx)?;
             let mut aliases = tx.open_table(ALIASES)?;
             let owned: Vec<(String, Alias)> = aliases
                 .iter()?
@@ -331,11 +350,24 @@ impl Store {
                 .collect();
             for (k, mut a) in owned {
                 a.state = crate::model::AliasState::Deleted;
-                seq += 1;
-                a.modseq = seq;
+                a.modseq = bump_seq(&tx, id)?;
                 aliases.insert(k.as_str(), enc(&a)?.as_slice())?;
             }
-            tx.open_table(META)?.insert("modseq", seq)?;
+        }
+        {
+            let doomed: Vec<(String, String)> = tx
+                .open_table(DELEGATES)?
+                .iter()?
+                .map(|r| {
+                    let (k, _) = r?;
+                    let (owner, delegate) = k.value();
+                    Ok((owner.to_owned(), delegate.to_owned()))
+                })
+                .filter(|r: &Result<_>| r.as_ref().map_or(true, |(o, d)| o == id || d == id))
+                .collect::<Result<_>>()?;
+            for (owner, delegate) in doomed {
+                end_delegation(&tx, &owner, &delegate)?;
+            }
         }
         tx.commit()?;
         Ok(existed)
@@ -527,18 +559,27 @@ impl Store {
     /// Inserts a new alias. Returns false (and changes nothing) if the address exists, in any
     /// state.
     pub fn insert_alias(&self, alias: &mut Alias) -> Result<bool> {
-        Ok(self.insert_alias_within(alias, false)? == Inserted::Yes)
+        Ok(self.insert_alias_within(alias, false, None)? == Inserted::Yes)
     }
 
     /// Inserts a new alias, refusing (and changing nothing) if the address exists in any state,
     /// or, with `limited`, if the alias is [`Alias::chosen`] and its owner already has
     /// [`User::chosen_alias_limit`] chosen aliases, deleted ones included. The count and the
     /// insert are one transaction, so concurrent creations can't pass the limit together. An
-    /// owner with no user record has a limit of 0.
-    pub fn insert_alias_within(&self, alias: &mut Alias, limited: bool) -> Result<Inserted> {
+    /// owner with no user record has a limit of 0. With `delegate`, that user must be the owner's
+    /// delegate in that same transaction, so nothing is made after the delegation has ended.
+    pub fn insert_alias_within(
+        &self,
+        alias: &mut Alias,
+        limited: bool,
+        delegate: Option<&str>,
+    ) -> Result<Inserted> {
         alias.email = alias.email.to_ascii_lowercase();
         let key = self.key_of(&alias.email);
         let tx = self.db.begin_write()?;
+        if !may_act(&tx, &alias.owner, delegate)? {
+            return Ok(Inserted::NotDelegate);
+        }
         {
             let mut t = tx.open_table(ALIASES)?;
             if t.get(key.as_str())?.is_some() {
@@ -560,13 +601,26 @@ impl Store {
                 }
                 chosen.insert(alias.owner.as_str(), held + 1)?;
             }
-            let seq = next_seq(&tx)? + 1;
+            {
+                // A delegation may have ended since the copies were sealed.
+                let delegates = tx.open_table(DELEGATES)?;
+                let owner = alias.owner.as_str();
+                let mut ended = Vec::new();
+                for d in alias.delegate_emails.keys() {
+                    if delegates.get((owner, d.as_str()))?.is_none() {
+                        ended.push(d.clone());
+                    }
+                }
+                for d in ended {
+                    alias.delegate_emails.remove(&d);
+                }
+            }
+            let seq = bump_seq(&tx, &alias.owner)?;
             alias.modseq = seq;
             alias.created_seq = seq;
             t.insert(key.as_str(), enc(alias)?.as_slice())?;
             tx.open_table(ALIAS_IDS)?
                 .insert(alias.id.as_str(), key.as_str())?;
-            tx.open_table(META)?.insert("modseq", seq)?;
         }
         tx.commit()?;
         Ok(Inserted::Yes)
@@ -613,17 +667,19 @@ impl Store {
         email: &str,
         f: impl FnOnce(&mut Alias) -> bool,
     ) -> Result<Option<Alias>> {
-        let r = self.update_alias_key(&self.key_of(email), f)?;
+        let r = self.update_alias_key(&self.key_of(email), None, f)?;
         Ok(r.map(|mut a| {
             a.email = email.to_ascii_lowercase();
             a
         }))
     }
 
-    /// [`Store::update_alias`] by alias id.
+    /// [`Store::update_alias`] by alias id. With `delegate`, also `None` when that user isn't the
+    /// owner's delegate, checked in the same transaction as the change.
     pub fn update_alias_by_id(
         &self,
         id: &str,
+        delegate: Option<&str>,
         f: impl FnOnce(&mut Alias) -> bool,
     ) -> Result<Option<Alias>> {
         let key = {
@@ -631,7 +687,7 @@ impl Store {
             Self::alias_key(&tx, id)?
         };
         match key {
-            Some(k) => self.update_alias_key(&k, f),
+            Some(k) => self.update_alias_key(&k, delegate, f),
             None => Ok(None),
         }
     }
@@ -639,6 +695,7 @@ impl Store {
     fn update_alias_key(
         &self,
         key: &str,
+        delegate: Option<&str>,
         f: impl FnOnce(&mut Alias) -> bool,
     ) -> Result<Option<Alias>> {
         let tx = self.db.begin_write()?;
@@ -647,13 +704,14 @@ impl Store {
             let Some(mut a) = t.get(key)?.map(|v| dec::<Alias>(v.value())).transpose()? else {
                 return Ok(None);
             };
+            if !may_act(&tx, &a.owner, delegate)? {
+                return Ok(None);
+            }
             if !f(&mut a) {
                 return Ok(Some(a));
             }
-            let seq = next_seq(&tx)? + 1;
-            a.modseq = seq;
+            a.modseq = bump_seq(&tx, &a.owner)?;
             t.insert(key, enc(&a)?.as_slice())?;
-            tx.open_table(META)?.insert("modseq", seq)?;
             a
         };
         tx.commit()?;
@@ -675,10 +733,55 @@ impl Store {
         Ok(out)
     }
 
-    /// The current alias modification sequence: the JMAP `state` string.
-    pub fn modseq(&self) -> Result<u64> {
+    /// The sequence number of the last change to `owner`'s aliases: the JMAP `state` string.
+    pub fn modseq(&self, owner: &str) -> Result<u64> {
         let tx = self.db.begin_read()?;
+        if let Some(v) = tx.open_table(OWNER_SEQ)?.get(owner)? {
+            return Ok(v.value());
+        }
         Ok(tx.open_table(META)?.get("modseq")?.map_or(0, |v| v.value()))
+    }
+
+    // --- delegates -----------------------------------------------------------------------------
+
+    /// Lets `d.delegate` manage `d.owner`'s aliases. False, changing nothing, if either user
+    /// doesn't exist, or they're the same one. A delegation that exists stays as it was.
+    pub fn put_delegation(&self, d: &Delegation) -> Result<bool> {
+        let tx = self.db.begin_write()?;
+        {
+            let users = tx.open_table(USERS)?;
+            if d.owner == d.delegate
+                || users.get(d.owner.as_str())?.is_none()
+                || users.get(d.delegate.as_str())?.is_none()
+            {
+                return Ok(false);
+            }
+            let mut t = tx.open_table(DELEGATES)?;
+            let key = (d.owner.as_str(), d.delegate.as_str());
+            if t.get(key)?.is_none() {
+                t.insert(key, enc(d)?.as_slice())?;
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Ends a delegation, and deletes the delegate's copies of the owner's addresses. False if
+    /// there was none.
+    pub fn delete_delegation(&self, owner: &str, delegate: &str) -> Result<bool> {
+        let tx = self.db.begin_write()?;
+        let existed = end_delegation(&tx, owner, delegate)?;
+        tx.commit()?;
+        Ok(existed)
+    }
+
+    /// Every delegation.
+    pub fn delegations(&self) -> Result<Vec<Delegation>> {
+        let tx = self.db.begin_read()?;
+        tx.open_table(DELEGATES)?
+            .iter()?
+            .map(|r| dec(r?.1.value()))
+            .collect()
     }
 
     /// Moves `pending` aliases created before `before` to `deleted`. Returns how many.
@@ -698,14 +801,11 @@ impl Store {
                     a.state == crate::model::AliasState::Pending && a.created_at < before
                 })
                 .collect();
-            let mut seq = next_seq(&tx)?;
             for (k, mut a) in stale.iter().cloned() {
-                seq += 1;
                 a.state = crate::model::AliasState::Deleted;
-                a.modseq = seq;
+                a.modseq = bump_seq(&tx, &a.owner)?;
                 t.insert(k.as_str(), enc(&a)?.as_slice())?;
             }
-            tx.open_table(META)?.insert("modseq", seq)?;
             stale.len()
         };
         tx.commit()?;
@@ -719,6 +819,26 @@ impl Store {
         let tx = self.db.begin_write()?;
         tx.open_table(TOKENS)?
             .insert(digest, enc(token)?.as_slice())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Records that a token was used. Does nothing if it's been revoked since it was read, so a
+    /// revocation is never undone.
+    pub fn touch_token(&self, digest: &str, now: Millis) -> Result<()> {
+        let tx = self.db.begin_write()?;
+        {
+            let mut t = tx.open_table(TOKENS)?;
+            let Some(mut token) = t
+                .get(digest)?
+                .map(|v| dec::<Token>(v.value()))
+                .transpose()?
+            else {
+                return Ok(());
+            };
+            token.last_used_at = Some(now);
+            t.insert(digest, enc(&token)?.as_slice())?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -869,6 +989,7 @@ impl Store {
         for r in tx.open_table(ALIASES)?.iter()? {
             let a: Alias = dec(r?.1.value())?;
             out.extend(a.sealed_target);
+            out.extend(a.extra_sealed_targets);
             out.extend(a.sealed_note);
         }
         Ok(out.into_iter().collect())
@@ -882,15 +1003,16 @@ impl Store {
         &self,
         resealed: &std::collections::HashMap<String, String>,
     ) -> Result<usize> {
-        let swap = |f: &mut Option<String>| -> bool {
-            match f.as_ref().and_then(|v| resealed.get(v)) {
+        let swap_one = |f: &mut String| -> bool {
+            match resealed.get(f) {
                 Some(new) => {
-                    *f = Some(new.clone());
+                    f.clone_from(new);
                     true
                 }
                 None => false,
             }
         };
+        let swap = |f: &mut Option<String>| f.as_mut().is_some_and(swap_one);
         let tx = self.db.begin_write()?;
         let mut replaced = 0;
         {
@@ -916,8 +1038,15 @@ impl Store {
                 let mut a: Alias = dec(v.value())?;
                 let target = swap(&mut a.sealed_target);
                 let note = swap(&mut a.sealed_note);
-                if target || note {
-                    replaced += usize::from(target) + usize::from(note);
+                let extra = a
+                    .extra_sealed_targets
+                    .iter_mut()
+                    .map(swap_one)
+                    .filter(|swapped| *swapped)
+                    .count();
+                let fields = usize::from(target) + usize::from(note) + extra;
+                if fields > 0 {
+                    replaced += fields;
                     changed.push((k.value().to_owned(), enc(&a)?));
                 }
             }
@@ -1033,11 +1162,14 @@ impl Store {
         Ok(out)
     }
 
-    /// Leases up to `n` messages that aren't leased (or whose lease expired), oldest first.
+    /// Leases up to `n` messages that aren't leased (or whose lease expired), oldest first. A lease
+    /// that runs past `latest` has expired too, unless its message is `in_hand`: none is given for
+    /// that long, so the clock stepped back since.
     pub fn lease(
         &self,
         n: usize,
-        now: Millis,
+        (now, latest): (Millis, Millis),
+        in_hand: &std::collections::HashSet<MessageId>,
         ttl_ms: i64,
         mut new_id: impl FnMut() -> String,
     ) -> Result<Vec<(MessageId, Queued)>> {
@@ -1055,7 +1187,10 @@ impl Store {
                 let Some(q) = t.get(k)?.and_then(|v| dec::<Queued>(v.value()).ok()) else {
                     continue;
                 };
-                if q.lease.as_ref().is_none_or(|l| l.expires_at <= now) {
+                let id = MessageId::from_bytes(k.to_be_bytes());
+                if q.lease.as_ref().is_none_or(|l| {
+                    l.expires_at <= now || l.expires_at > latest && !in_hand.contains(&id)
+                }) {
                     candidates.push((k, q));
                 }
             }
@@ -1141,8 +1276,44 @@ fn order_key(id: MessageId, q: &Queued) -> (u64, u64) {
     )
 }
 
-fn next_seq(tx: &redb::WriteTransaction) -> Result<u64> {
-    Ok(tx.open_table(META)?.get("modseq")?.map_or(0, |v| v.value()))
+/// The next sequence number for a change to one of `owner`'s aliases, recorded as their state.
+fn bump_seq(tx: &redb::WriteTransaction, owner: &str) -> Result<u64> {
+    let shared = tx.open_table(META)?.get("modseq")?.map_or(0, |v| v.value());
+    let mut t = tx.open_table(OWNER_SEQ)?;
+    let seq = t.get(owner)?.map_or(shared, |v| v.value()) + 1;
+    t.insert(owner, seq)?;
+    Ok(seq)
+}
+
+/// Whether a change to `owner`'s aliases may go ahead: always for the owner (`delegate` is
+/// `None`), and for a delegate while the delegation stands.
+fn may_act(tx: &redb::WriteTransaction, owner: &str, delegate: Option<&str>) -> Result<bool> {
+    Ok(match delegate {
+        None => true,
+        Some(d) => tx.open_table(DELEGATES)?.get((owner, d))?.is_some(),
+    })
+}
+
+/// Removes a delegation and the delegate's copies of the owner's addresses. The owner sees no
+/// change to the aliases themselves, so their state doesn't move.
+fn end_delegation(tx: &redb::WriteTransaction, owner: &str, delegate: &str) -> Result<bool> {
+    let existed = tx
+        .open_table(DELEGATES)?
+        .remove((owner, delegate))?
+        .is_some();
+    let mut t = tx.open_table(ALIASES)?;
+    let mut changed = Vec::new();
+    for r in t.iter()? {
+        let (k, v) = r?;
+        let mut a: Alias = dec(v.value())?;
+        if a.owner == owner && a.delegate_emails.remove(delegate).is_some() {
+            changed.push((k.value().to_owned(), enc(&a)?));
+        }
+    }
+    for (k, v) in changed {
+        t.insert(k.as_str(), v.as_slice())?;
+    }
+    Ok(existed)
 }
 
 fn put<T: Serialize>(
@@ -1192,6 +1363,7 @@ mod tests {
             id: ulid::Ulid::generate().to_string(),
             email: email.into(),
             sealed_email: None,
+            delegate_emails: std::collections::BTreeMap::new(),
             owner: owner.into(),
             class: "direct".into(),
             state: AliasState::Pending,
@@ -1204,6 +1376,7 @@ mod tests {
             message_count: 0,
             rate: None,
             sealed_target: None,
+            extra_sealed_targets: Vec::new(),
             sealed_note: None,
             modseq: 0,
             created_seq: 0,
@@ -1225,7 +1398,7 @@ mod tests {
         );
         // By id, the address isn't known: the directory doesn't hold it.
         assert_eq!(s.alias_by_id(&a.id).unwrap().unwrap().email, "");
-        let before = s.modseq().unwrap();
+        let before = s.modseq("local:me").unwrap();
         let u = s
             .update_alias(&a.email, |a| {
                 a.state = AliasState::Enabled;
@@ -1234,7 +1407,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(u.modseq, before + 1);
-        assert_eq!(s.modseq().unwrap(), before + 1);
+        assert_eq!(s.modseq("local:me").unwrap(), before + 1);
     }
 
     #[test]
@@ -1267,7 +1440,7 @@ mod tests {
             true
         })
         .unwrap();
-        let before = s.modseq().unwrap();
+        let before = s.modseq("local:me").unwrap();
         let map = [
             ("user-old", "user-new"),
             ("target-old", "target-new"),
@@ -1287,7 +1460,11 @@ mod tests {
                 .as_deref(),
             Some("user-new")
         );
-        assert_eq!(s.modseq().unwrap(), before, "re-sealing isn't a change");
+        assert_eq!(
+            s.modseq("local:me").unwrap(),
+            before,
+            "re-sealing isn't a change"
+        );
     }
 
     #[test]
@@ -1420,9 +1597,10 @@ mod tests {
             };
             s.insert_queued(*id, &q).unwrap();
         }
+        let none = std::collections::HashSet::new();
         let mut n = 0;
         let got = s
-            .lease(2, 1_000, 500, || {
+            .lease(2, (1_000, 9_000), &none, 500, || {
                 n += 1;
                 format!("l{n}")
             })
@@ -1430,11 +1608,40 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].0, ids[0]);
         // Only the unleased one is offered while the leases live.
-        assert_eq!(s.lease(5, 1_200, 500, || "x".into()).unwrap().len(), 1);
+        assert_eq!(
+            s.lease(5, (1_200, 9_000), &none, 500, || "x".into())
+                .unwrap()
+                .len(),
+            1
+        );
         // Deferring holds one back past the other's expiry.
         assert!(s.defer(ids[1], 5_000).unwrap());
-        assert_eq!(s.lease(5, 1_600, 500, || "y".into()).unwrap().len(), 1);
-        assert_eq!(s.lease(5, 5_000, 500, || "z".into()).unwrap().len(), 3);
+        assert_eq!(
+            s.lease(5, (1_600, 9_000), &none, 500, || "y".into())
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            s.lease(5, (5_000, 9_000), &none, 500, || "z".into())
+                .unwrap()
+                .len(),
+            3
+        );
+        // They run to 5500. The clock steps back to where none could: all but one in hand are free.
+        let busy = std::collections::HashSet::from([ids[2]]);
+        assert_eq!(
+            s.lease(5, (4_000, 5_500), &none, 500, || "a".into())
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(
+            s.lease(5, (4_000, 5_000), &busy, 500, || "b".into())
+                .unwrap()
+                .len(),
+            2
+        );
         assert!(s.release(ids[0]).unwrap());
         assert!(s.remove_queued(ids[0]).unwrap().is_some());
         assert_eq!(s.all_queued().unwrap().len(), 2);

@@ -1,0 +1,208 @@
+amends "Spec.pkl"
+
+area = "message"
+
+checked = "2026-12-30"
+
+specs {
+  ["rfc2045"] {
+    title = "Multipurpose Internet Mail Extensions (MIME) Part One: Format of Internet Message Bodies"
+    status = "Draft Standard"
+    date = "1996-11"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc2045.txt"
+    sha256 = "9bb251635dd37fda97dcce6c08dea019432117a0f1e389051d2ecbf7b76350b0"
+    file = "message/rfc2045.txt"
+    updatedBy { "rfc2184"; "rfc2231"; "rfc5335"; "rfc6532" }
+    obsoletes { "rfc1521"; "rfc1522"; "rfc1590" }
+  }
+  ["rfc2046"] {
+    title = "Multipurpose Internet Mail Extensions (MIME) Part Two: Media Types"
+    status = "Draft Standard"
+    date = "1996-11"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc2046.txt"
+    sha256 = "7ac4096b9263e11a704f06892638258ac1ddc0394dd75ffdc171e7b5ba0123e0"
+    file = "message/rfc2046.txt"
+    updatedBy { "rfc2646"; "rfc3798"; "rfc5147"; "rfc6657"; "rfc8098" }
+    obsoletes { "rfc1521"; "rfc1522"; "rfc1590" }
+  }
+  ["rfc2047"] {
+    title = "MIME (Multipurpose Internet Mail Extensions) Part Three: Message Header Extensions for Non-ASCII Text"
+    status = "Draft Standard"
+    date = "1996-11"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc2047.txt"
+    sha256 = "f3b1356151ae24d616076880115c5ac0c313a88bcbe76d32d0cacf4b5f24f01d"
+    file = "message/rfc2047.txt"
+    updatedBy { "rfc2184"; "rfc2231" }
+    obsoletes { "rfc1521"; "rfc1522"; "rfc1590" }
+  }
+  ["rfc2183"] {
+    title = "Communicating Presentation Information in Internet Messages: The Content-Disposition Header Field"
+    status = "Proposed Standard"
+    date = "1997-08"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc2183.txt"
+    sha256 = "ae813297acfd928d2b8918eb2ee5ca8d73aa5874b568a4051e75f1392f9a7198"
+    file = "message/rfc2183.txt"
+    updatedBy { "rfc2184"; "rfc2231" }
+    obsoletes { "rfc1806" }
+  }
+  ["rfc2231"] {
+    title = "MIME Parameter Value and Encoded Word Extensions: Character Sets, Languages, and Continuations"
+    status = "Proposed Standard"
+    date = "1997-11"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc2231.txt"
+    sha256 = "e69cbc8c05097736c5296575e7a2e0cb2a2a09c522640eb40ecc4a9dca56076d"
+    file = "message/rfc2231.txt"
+    obsoletes { "rfc2184" }
+  }
+  ["rfc2392"] {
+    title = "Content-ID and Message-ID Uniform Resource Locators"
+    status = "Proposed Standard"
+    date = "1998-08"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc2392.txt"
+    sha256 = "0094525a768e5ba689477203bb29b88a8fe9fa8dde4309c67347b2e4539f9cd9"
+    file = "message/rfc2392.txt"
+    obsoletes { "rfc2111" }
+  }
+  ["rfc4648"] {
+    title = "The Base16, Base32, and Base64 Data Encodings"
+    status = "Proposed Standard"
+    date = "2006-10"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc4648.txt"
+    sha256 = "84e14418f795d503be5f34bf23ce4ebaa119e9ec7c9f667d8caeb111385b178f"
+    file = "message/rfc4648.txt"
+    obsoletes { "rfc3548" }
+  }
+  ["rfc5322"] {
+    title = "Internet Message Format"
+    status = "Draft Standard"
+    date = "2008-10"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc5322.txt"
+    sha256 = "cb459acca15a2aa895863eaeff6f1d5b9c4ca15578ae3e3706f757787a385969"
+    file = "message/rfc5322.txt"
+    updatedBy { "rfc6854" }
+    obsoletes { "rfc2822" }
+  }
+  ["rfc6532"] {
+    title = "Internationalized Email Headers"
+    status = "Proposed Standard"
+    date = "2012-02"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc6532.txt"
+    sha256 = "154317842bdd99e2030117a808d2d74039932d1c1c3d4b014cc865069066c6cb"
+    file = "message/rfc6532.txt"
+    obsoletes { "rfc5335" }
+  }
+  ["draft-ietf-emailcore-rfc5322bis-12"] {
+    title = "Internet Message Format"
+    status = "Draft (RFC Editor queue)"
+    date = "2024-06"
+    level = "required"
+    source = "https://www.ietf.org/archive/id/draft-ietf-emailcore-rfc5322bis-12.txt"
+    sha256 = "cfa6f83ea49587529d106347729cc9328f8dcdffbede30839742462709cd844d"
+    file = "message/draft-ietf-emailcore-rfc5322bis-12.txt"
+  }
+  ["rfc2049"] {
+    title = "Multipurpose Internet Mail Extensions (MIME) Part Five: Conformance Criteria and Examples"
+    status = "Draft Standard"
+    date = "1996-11"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc2049.txt"
+    sha256 = "7b3f6345f7c9cfc8f46ec68ef5a651932803b83b475ba6b181d2e9993eab4600"
+    file = "message/rfc2049.txt"
+    obsoletes { "rfc1521"; "rfc1522"; "rfc1590" }
+  }
+  ["rfc2369"] {
+    title = "The Use of URLs as Meta-Syntax for Core Mail List Commands and their Transport through Message Header Fields"
+    status = "Proposed Standard"
+    date = "1998-07"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc2369.txt"
+    sha256 = "659e81dbe0c700870b9ae35c765a70ad8c4c4127506df8c809d6e1393dc1998b"
+    file = "message/rfc2369.txt"
+  }
+  ["rfc2919"] {
+    title = "List-Id: A Structured Field and Namespace for the Identification of Mailing Lists"
+    status = "Proposed Standard"
+    date = "2001-03"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc2919.txt"
+    sha256 = "aa78f55f7182a3d67dabdf861d27cfe0d0d47e5fd3565d71f9ed4a9d95458bb8"
+    file = "message/rfc2919.txt"
+  }
+  ["rfc3464"] {
+    title = "An Extensible Message Format for Delivery Status Notifications"
+    status = "Draft Standard"
+    date = "2003-01"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc3464.txt"
+    sha256 = "8d213b662d9c40a7a729db598beb1d3f0139b7532b3c9a7be06ef220c84c397c"
+    file = "message/rfc3464.txt"
+    updatedBy { "rfc4865"; "rfc5337"; "rfc6533" }
+    obsoletes { "rfc1894" }
+  }
+  ["rfc3834"] {
+    title = "Recommendations for Automatic Responses to Electronic Mail"
+    status = "Proposed Standard"
+    date = "2004-08"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc3834.txt"
+    sha256 = "e8ac97cceb6205dd2a722b05fb6b1c1dd1dff0996287af2f513a2d90bb643820"
+    file = "message/rfc3834.txt"
+    updatedBy { "rfc5436" }
+  }
+  ["rfc6533"] {
+    title = "Internationalized Delivery Status and Disposition Notifications"
+    status = "Proposed Standard"
+    date = "2012-02"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc6533.txt"
+    sha256 = "9b852463bef94f202e9b53205212263c7fa5a932f40ee514f29f0c4ed27f7659"
+    file = "message/rfc6533.txt"
+    obsoletes { "rfc5337" }
+  }
+  ["rfc6854"] {
+    title = "Update to Internet Message Format to Allow Group Syntax in the \"From:\" and \"Sender:\" Header Fields"
+    status = "Proposed Standard"
+    date = "2013-03"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc6854.txt"
+    sha256 = "9f3dee8d37209eabd4dea53b4458599df96fe01f4ed144b948f6bc57fcc3603c"
+    file = "message/rfc6854.txt"
+  }
+  ["rfc8058"] {
+    title = "Signaling One-Click Functionality for List Email Headers"
+    status = "Proposed Standard"
+    date = "2017-01"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc8058.txt"
+    sha256 = "94f4529f3545fd0d6e7faac0f57d59ab7933b8fdf6e700017114c783b526c68f"
+    file = "message/rfc8058.txt"
+  }
+  ["rfc8098"] {
+    title = "Message Disposition Notification"
+    status = "Internet Standard"
+    date = "2017-02"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc8098.txt"
+    sha256 = "3cf52c2a77826e0ee3dd5a2d57b9d069d2f5b5a46f480f6c46e1d1c1066cea33"
+    file = "message/rfc8098.txt"
+    obsoletes { "rfc3798" }
+  }
+  ["rfc10080"] {
+    title = "Updated Use of the Expires Message Header Field"
+    status = "Proposed Standard"
+    date = "2026-10"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc10080.txt"
+    sha256 = "50ac7f7a3a6329f8899203756ce4a3eea71ba0c7647426d84dae076c3119c1e8"
+    file = "message/rfc10080.txt"
+  }
+}

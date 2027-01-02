@@ -1,0 +1,17 @@
+# One stored text, two projections.
+...@_style
+direction: down
+dav: "CalDAV clients" {class: external}
+jmap: "JMAP clients" {class: external}
+mail: "Invitations by mail" {class: external}
+store: "Stored" {
+  class: zone
+  ics: "iCalendar text\none object per UID\nthe truth" {class: file}
+}
+js: "JSCalendar\nmade when asked for" {class: note}
+exp: "Occurrences\nexpanded with today's zone rules\nindex only" {class: disk}
+dav <-> store.ics: "as is"
+mail -> store.ics: "after the scheduling checks"
+store.ics <-> js: "lossless conversion\nJSPROP carries the rest"
+js <-> jmap
+store.ics -> exp: {style.stroke-dash: 3}

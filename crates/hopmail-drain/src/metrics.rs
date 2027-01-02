@@ -1,4 +1,4 @@
-//! The drain's Prometheus metrics. Every name here is listed in the README's "What to watch".
+//! The drain's Prometheus metrics. Every name here is listed in docs/operate/observe.md.
 
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
@@ -59,6 +59,15 @@ impl DrainMetrics {
             custody_seconds: Histogram::new([0.05, 0.25, 1.0, 5.0, 30.0, 300.0, 3600.0, 86400.0]),
             ledger_gaps: Counters::default(),
         };
+        // Exported at 0 from the start: `increase()` misses a series' first appearance.
+        for result in ["delivered", "tempfail", "permfail", "fallback"] {
+            m.deliveries
+                .get_or_create(&vec![("result", result.to_owned())])
+                .inc_by(0);
+        }
+        m.messages
+            .get_or_create(&vec![("result", "deleted".to_owned())])
+            .inc_by(0);
         r.register(
             "hopmail_drain_deliveries",
             "Per-recipient deliveries to the mail server, by result",

@@ -12,8 +12,9 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::watch;
 
 use crate::aliases::{AliasPatch, Aliases, NewAlias};
-use crate::model::{Alias, AliasState, Scope, Token, User, now_ms};
+use crate::model::{Alias, AliasState, Delegation, Scope, Token, User, now_ms};
 use crate::spool::Spool;
+use crate::store::Store;
 
 /// A request on the control socket.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -44,6 +45,25 @@ pub enum Request {
         id: String,
         /// The new limit. Below what they hold, it only stops new choices.
         limit: u32,
+    },
+    /// Lets one user manage another's aliases in the web UI.
+    DelegateAdd {
+        /// Whose aliases (user id).
+        user: String,
+        /// Who may manage them (user id).
+        delegate: String,
+    },
+    /// Ends a delegate's access.
+    DelegateRemove {
+        /// Whose aliases (user id).
+        user: String,
+        /// Who managed them (user id).
+        delegate: String,
+    },
+    /// Every delegation, optionally only one owner's.
+    DelegateList {
+        /// Whose aliases (user id).
+        user: Option<String>,
     },
     /// Every user.
     UserList,
@@ -81,8 +101,16 @@ pub enum Request {
         class: Option<String>,
         /// Initial state (default `enabled` from the CLI).
         state: Option<AliasState>,
-        /// Target override.
-        target: Option<String>,
+        /// Its own inboxes, instead of the owner's target.
+        #[serde(default)]
+        targets: Vec<String>,
+    },
+    /// Replaces an alias's own inboxes.
+    AliasSetTargets {
+        /// Alias id or address.
+        alias: String,
+        /// The inboxes; none returns it to the owner's target.
+        targets: Vec<String>,
     },
     /// Aliases, optionally one user's.
     AliasList {
@@ -108,6 +136,8 @@ pub enum Response {
     Ok,
     /// Users.
     Users(Vec<User>),
+    /// Delegations.
+    Delegations(Vec<Delegation>),
     /// Tokens.
     Tokens(Vec<Token>),
     /// A new token: its record and the secret, shown once.
@@ -187,6 +217,34 @@ fn upsert_local_user(
     u
 }
 
+/// Applies `patch` to an alias named by id or address.
+async fn patch_alias(aliases: &Aliases, alias: &str, patch: AliasPatch) -> Response {
+    let key = alias.to_owned();
+    let found = aliases
+        .store()
+        .run(move |s| {
+            Ok(if key.contains('@') {
+                s.alias(&key)?
+            } else {
+                s.alias_by_id(&key)?
+            })
+        })
+        .await;
+    let id = match found {
+        Ok(Some(a)) => a.id,
+        Ok(None) => return Response::Error(format!("no alias `{alias}`")),
+        Err(e) => return Response::Error(e.to_string()),
+    };
+    let patch = AliasPatch {
+        by: "control socket".into(),
+        ..patch
+    };
+    aliases.update(None, &id, patch).await.map_or_else(
+        |e| Response::Error(e.to_string()),
+        |a| Response::Aliases(vec![a]),
+    )
+}
+
 async fn handle(req: Request, aliases: &Aliases, spool: &Spool) -> Response {
     let store = aliases.store().clone();
     let err = |e: &dyn std::fmt::Display| Response::Error(e.to_string());
@@ -255,8 +313,35 @@ async fn handle(req: Request, aliases: &Aliases, spool: &Spool) -> Response {
                 Err(e) => err(&e),
             }
         }
+        Request::DelegateAdd { user, delegate } => {
+            match aliases
+                .add_delegate(&user, &delegate, "control socket")
+                .await
+            {
+                Ok(true) => Response::Ok,
+                Ok(false) => Response::Error("no such pair of different users".into()),
+                Err(e) => err(&e),
+            }
+        }
+        Request::DelegateRemove { user, delegate } => {
+            match aliases
+                .remove_delegate(&user, &delegate, "control socket")
+                .await
+            {
+                Ok(true) => Response::Ok,
+                Ok(false) => Response::Error("no such delegate".into()),
+                Err(e) => err(&e),
+            }
+        }
+        Request::DelegateList { user } => store.run(Store::delegations).await.map_or_else(
+            |e| err(&e),
+            |v| {
+                let mine = |d: &Delegation| user.as_ref().is_none_or(|u| *u == d.owner);
+                Response::Delegations(v.into_iter().filter(mine).collect())
+            },
+        ),
         Request::UserList => store
-            .run(super::store::Store::users)
+            .run(Store::users)
             .await
             .map_or_else(|e| err(&e), Response::Users),
         Request::UserRemove { id } => match store.run(move |s| s.delete_user(&id)).await {
@@ -290,7 +375,7 @@ async fn handle(req: Request, aliases: &Aliases, spool: &Spool) -> Response {
             email,
             class,
             state,
-            target,
+            targets,
         } => {
             let u = user.clone();
             match store.run(move |s| s.user(&u)).await {
@@ -302,10 +387,10 @@ async fn handle(req: Request, aliases: &Aliases, spool: &Spool) -> Response {
                 email,
                 class,
                 state: Some(state.unwrap_or(AliasState::Enabled)),
-                target,
+                targets,
                 created_by: "cli".into(),
                 by: "control socket".into(),
-                exempt_from_limit: true,
+                unrestricted: true,
                 ..NewAlias::default()
             };
             aliases
@@ -318,33 +403,18 @@ async fn handle(req: Request, aliases: &Aliases, spool: &Spool) -> Response {
             .await
             .map_or_else(|e| err(&e), Response::Aliases),
         Request::AliasSet { alias, state } => {
-            let key = alias.clone();
-            let found = store
-                .run(move |s| {
-                    Ok(if key.contains('@') {
-                        s.alias(&key)?
-                    } else {
-                        s.alias_by_id(&key)?
-                    })
-                })
-                .await;
-            let a = match found {
-                Ok(Some(a)) => a,
-                Ok(None) => return Response::Error(format!("no alias `{alias}`")),
-                Err(e) => return err(&e),
+            let patch = AliasPatch {
+                state: Some(state),
+                ..AliasPatch::default()
             };
-            aliases
-                .update(
-                    None,
-                    &a.id,
-                    AliasPatch {
-                        state: Some(state),
-                        by: "control socket".into(),
-                        ..AliasPatch::default()
-                    },
-                )
-                .await
-                .map_or_else(|e| err(&e), |a| Response::Aliases(vec![a]))
+            patch_alias(aliases, &alias, patch).await
+        }
+        Request::AliasSetTargets { alias, targets } => {
+            let patch = AliasPatch {
+                targets: Some(targets),
+                ..AliasPatch::default()
+            };
+            patch_alias(aliases, &alias, patch).await
         }
         Request::Status => match spool.usage_with_oldest().await {
             Ok(u) => Response::Status {

@@ -1,0 +1,17 @@
+# Where certificates end, and who anchors them.
+...@_style
+direction: down
+dca: "Device CA\nyours, or none" {class: secret}
+sca: "Service CA\nseparate" {class: secret}
+device: "Device\nkey never leaves it" {class: external}
+ingress: "Ingress\nreads SNI, passes bytes" {class: edge}
+front: "Front end\nends TLS, checks the chain" {class: front}
+store: "Store\nmatches password to certificate" {class: trusted}
+edge: "Inbound edge · outbound MTA" {class: edge}
+dca -> device: "issues"
+dca -> front: "trust bundle, CRL" {style.stroke-dash: 3}
+sca -> edge: "issues"
+sca -> front: "issues, trust bundle" {style.stroke-dash: 3}
+device -> ingress -> front: "one TLS session"
+front -> store: "certificate and password"
+edge -> front: "mutual TLS"

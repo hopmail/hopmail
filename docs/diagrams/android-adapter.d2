@@ -1,0 +1,20 @@
+# The Android app sits between hopmail and the phone's own calendar and contacts.
+...@_style
+direction: down
+server: "hopmail\nJMAP" {class: trusted}
+push: "UnifiedPush distributor\nsees only encrypted wake-ups" {class: external}
+phone: "Phone" {
+  class: zone
+  sync: "Sync adapter" {class: front}
+  orig: "Originals\nas the server sent them" {class: disk}
+  prov: "Android's calendar\nand contacts providers" {class: disk}
+  apps: "Any calendar, dialler\nor contacts app" {class: external}
+  key: "KeyChain\nclient certificate" {class: secret}
+  sync <-> orig: "patch, never regenerate"
+  sync <-> prov: "what fits"
+  prov <-> apps
+  key -> sync: "signs, never leaves" {style.stroke-dash: 3}
+}
+server <-> phone.sync: "TLS 1.3, OIDC token"
+server -> push: "Web Push"
+push -> phone.sync: "wake up" {style.stroke-dash: 3}

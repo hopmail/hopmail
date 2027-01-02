@@ -34,6 +34,9 @@ impl Outcome {
     }
 }
 
+/// RFC 3463: no answer from host.
+const UNREACHED: &str = "4.4.1";
+
 /// An SMTP reply, or a synthetic one for local failures (code 0 is never sent on the wire).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Reply {
@@ -52,6 +55,13 @@ impl Reply {
             enhanced: enhanced.into(),
             text: text.into(),
         }
+    }
+
+    /// Whether downstream wasn't reached at all: refused, or no greeting in time. So it says nothing
+    /// about the message. Once it has greeted, a lost connection is `4.4.2` and may be the message's
+    /// doing.
+    pub fn unreached(&self) -> bool {
+        self.code == 0 && self.enhanced == UNREACHED
     }
 
     fn from_proto(r: &Response<String>) -> Self {
@@ -156,32 +166,61 @@ impl Downstream {
         headers: &[u8],
         message: &[u8],
     ) -> Outcome {
-        match tokio::time::timeout(
+        let mut answered = None;
+        let mut greeted = false;
+        let result = tokio::time::timeout(
             self.timeout * 4,
-            self.session(mail_from, rcpt, headers, message),
+            self.session(
+                mail_from,
+                rcpt,
+                headers,
+                message,
+                &mut greeted,
+                &mut answered,
+            ),
         )
-        .await
-        {
+        .await;
+        // The answer stands, however long the goodbye takes.
+        if let Some(mut c) = answered {
+            let _ = tokio::time::timeout(QUIT_TIMEOUT, c.command("QUIT\r\n")).await;
+        }
+        match result {
+            // 421 closes the connection, whatever it answers: the server's state, not this message.
+            Ok(Ok(Outcome::TempFail(r))) if r.code == 421 => self.unavailable(&r),
             Ok(Ok(o)) => o,
             Ok(Err(e)) => Outcome::TempFail(Reply::local(
                 0,
-                "4.4.1",
+                if greeted { "4.4.2" } else { UNREACHED },
                 format!("downstream {}: {e}", self.addr),
             )),
             Err(_) => Outcome::TempFail(Reply::local(
                 0,
-                "4.4.2",
+                if greeted { "4.4.2" } else { UNREACHED },
                 format!("downstream {} timed out", self.addr),
             )),
         }
     }
 
+    /// A reply about the server, not about the message: always tried again, and never counted as
+    /// a refusal.
+    fn unavailable(&self, r: &Reply) -> Outcome {
+        Outcome::TempFail(Reply::local(
+            0,
+            "4.3.2",
+            format!("downstream {} isn't taking mail: {r}", self.addr),
+        ))
+    }
+
+    /// Sets `greeted` once downstream has said anything, and leaves the connection in `answered` once
+    /// the message has its answer.
     async fn session(
         &self,
         mail_from: &str,
         rcpt: &str,
         headers: &[u8],
         message: &[u8],
+        greeted: &mut bool,
+        answered: &mut Option<Conn>,
     ) -> std::io::Result<Outcome> {
         let tcp = TcpStream::connect(&self.addr).await?;
         tcp.set_nodelay(true)?;
@@ -191,13 +230,14 @@ impl Downstream {
             timeout: self.timeout,
         };
         let greet = c.read_reply().await?;
+        *greeted = true;
         if greet.code != 220 {
-            return Ok(greet.classify_not_delivered());
+            return Ok(self.unavailable(&greet));
         }
         let hello = if self.lmtp { "LHLO" } else { "EHLO" };
         let mut caps = c.command(&format!("{hello} {}\r\n", self.helo)).await?;
         if caps.code != 250 {
-            return Ok(caps.classify_not_delivered());
+            return Ok(self.unavailable(&caps));
         }
         if let Some(tls) = &self.tls {
             if !has_cap(&caps, "STARTTLS") {
@@ -209,7 +249,7 @@ impl Downstream {
             }
             let r = c.command("STARTTLS\r\n").await?;
             if r.code != 220 {
-                return Ok(r.classify_not_delivered());
+                return Ok(self.unavailable(&r));
             }
             let host = self
                 .addr
@@ -230,7 +270,7 @@ impl Downstream {
             c.buf.clear();
             caps = c.command(&format!("{hello} {}\r\n", self.helo)).await?;
             if caps.code != 250 {
-                return Ok(caps.classify_not_delivered());
+                return Ok(self.unavailable(&caps));
             }
         }
         // The message is never altered, so one downstream can't take must wait for one that can.
@@ -244,9 +284,10 @@ impl Downstream {
             )));
         }
         if utf8_addresses && !has_cap(&caps, "SMTPUTF8") {
-            return Ok(Outcome::TempFail(Reply::local(
-                0,
-                "4.6.7",
+            // Permanent: trying again can't change it, but a fallback mailbox can take it.
+            return Ok(Outcome::PermFail(Reply::local(
+                553,
+                "5.6.7",
                 "the addresses need SMTPUTF8, which downstream doesn't offer",
             )));
         }
@@ -274,7 +315,7 @@ impl Downstream {
         write_data(&mut c.io, headers, message).await?;
         // LMTP answers once per accepted recipient; there's exactly one here.
         let r = c.read_reply().await?;
-        let _ = c.command("QUIT\r\n").await;
+        *answered = Some(c);
         Ok(r.classify())
     }
 }
@@ -341,6 +382,9 @@ impl DotStuffer {
 
 /// How much plaintext is staged before each write to downstream.
 const DATA_PIECE: usize = 16 * 1024;
+
+/// How long to wait for the answer to `QUIT`, once the message has its own.
+const QUIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Writes `headers` and `message` dot-stuffed and terminated, through one small buffer that is
 /// zeroed as it goes.

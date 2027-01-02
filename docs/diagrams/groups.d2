@@ -1,0 +1,16 @@
+# A group owns its calendar. People come and go.
+...@_style
+direction: down
+claim: "Provider group\nimmutable id 7f3a…" {class: external}
+map: "Mapping in the config" {class: note}
+g: "Group account\nown address · own keys" {class: trusted}
+cal: "Calendar" {class: file}
+book: "Address book" {class: file}
+a: "Ana's clients" {class: front}
+b: "Ben's clients" {class: front}
+claim -> map -> g
+g -> cal: owns
+g -> book: owns
+cal -> a: "appears in Ana's own list" {style.stroke-dash: 3}
+cal -> b: "appears in Ben's own list" {style.stroke-dash: 3}
+book -> b {style.stroke-dash: 3}

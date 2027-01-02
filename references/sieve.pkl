@@ -1,0 +1,114 @@
+amends "Spec.pkl"
+
+area = "sieve"
+
+checked = "2026-12-30"
+
+specs {
+  ["rfc5228"] {
+    title = "Sieve: An Email Filtering Language"
+    status = "Proposed Standard"
+    date = "2008-01"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc5228.txt"
+    sha256 = "ffee094c9c6df0da69971b1fb058715d31e484f8b3410f4cb5539a075e1a1dc6"
+    file = "sieve/rfc5228.txt"
+    updatedBy { "rfc5229"; "rfc5429"; "rfc6785"; "rfc9042" }
+    obsoletes { "rfc3028" }
+  }
+  ["rfc5232"] {
+    title = "Sieve Email Filtering: Imap4flags Extension"
+    status = "Proposed Standard"
+    date = "2008-01"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc5232.txt"
+    sha256 = "fc7aabcadbf7f40c6fc1b470042c007b622e1aa00b128cc96c4cbdf5e85a4d9d"
+    file = "sieve/rfc5232.txt"
+  }
+  ["rfc5235"] {
+    title = "Sieve Email Filtering: Spamtest and Virustest Extensions"
+    status = "Proposed Standard"
+    date = "2008-01"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc5235.txt"
+    sha256 = "0f76ec5219149d870d8aa230786740552333eee2284aaa163c2061bee28115ce"
+    file = "sieve/rfc5235.txt"
+    obsoletes { "rfc3685" }
+  }
+  ["rfc5429"] {
+    title = "Sieve Email Filtering: Reject and Extended Reject Extensions"
+    status = "Proposed Standard"
+    date = "2009-03"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc5429.txt"
+    sha256 = "65018bfee062e39baf291c44c61484ad5e45051363e276d7cca87925d2d6ef86"
+    file = "sieve/rfc5429.txt"
+    obsoletes { "rfc3028" }
+  }
+  ["rfc5229"] {
+    title = "Sieve Email Filtering: Variables Extension"
+    status = "Proposed Standard"
+    date = "2008-01"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc5229.txt"
+    sha256 = "e78dc629bef36eb086da2e0aa37e3e828e8db70874e7795e2152afc0388c3820"
+    file = "sieve/rfc5229.txt"
+    updatedBy { "rfc5173" }
+  }
+  ["rfc5230"] {
+    title = "Sieve Email Filtering: Vacation Extension"
+    status = "Proposed Standard"
+    date = "2008-01"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc5230.txt"
+    sha256 = "854f0445eb2eb1094902f8f8d595fb45a35bd3834af0f7b05ef84227122e7f96"
+    file = "sieve/rfc5230.txt"
+    updatedBy { "rfc8580" }
+  }
+  ["rfc5231"] {
+    title = "Sieve Email Filtering: Relational Extension"
+    status = "Proposed Standard"
+    date = "2008-01"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc5231.txt"
+    sha256 = "6217616f6fbb2413cdf87bc1a42d6de9ac5bb2f6fecf664a9c2b8c68711607c2"
+    file = "sieve/rfc5231.txt"
+    obsoletes { "rfc3431" }
+  }
+  ["rfc5490"] {
+    title = "The Sieve Mail-Filtering Language -- Extensions for Checking Mailbox Status and Accessing Mailbox Metadata"
+    status = "Proposed Standard"
+    date = "2009-03"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc5490.txt"
+    sha256 = "364f717fdfe809bad32b2a068efc4d50e12641b97d3e3b7164980042215624be"
+    file = "sieve/rfc5490.txt"
+  }
+  ["rfc7352"] {
+    title = "Sieve Email Filtering: Detecting Duplicate Deliveries"
+    status = "Proposed Standard"
+    date = "2014-09"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc7352.txt"
+    sha256 = "b3fd4a6cd741f68681c223b693a4caf75e507ddca7c6d5e9d00729c42274b6e9"
+    file = "sieve/rfc7352.txt"
+  }
+  ["rfc5703"] {
+    title = "Sieve Email Filtering: MIME Part Tests, Iteration, Extraction, Replacement, and Enclosure"
+    status = "Proposed Standard"
+    date = "2009-10"
+    level = "optional"
+    source = "https://www.rfc-editor.org/rfc/rfc5703.txt"
+    sha256 = "0eeeffbb3e67520be82e4435ba5cb83e47f07c4ea0751bba23401ac2d0ab7bea"
+    file = "sieve/rfc5703.txt"
+  }
+  ["rfc8580"] {
+    title = "Sieve Extension: File Carbon Copy (FCC)"
+    status = "Proposed Standard"
+    date = "2019-05"
+    level = "optional"
+    source = "https://www.rfc-editor.org/rfc/rfc8580.txt"
+    sha256 = "780dc192a8b2eebdbce5678d5b366f1d79fb1f3d39c2c7e95f50fe189af34f8e"
+    file = "sieve/rfc8580.txt"
+  }
+}

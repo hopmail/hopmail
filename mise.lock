@@ -99,6 +99,7 @@ url_api = "https://api.github.com/repos/nextest-rs/nextest/releases/assets/74540
 version = "0.22.2"
 backend = "aqua:EmbarkStudios/cargo-deny"
 specifiers = ["0.22.2"]
+unsupported_platforms = ["macos-x64"]
 
 [tools.cargo-deny."platforms.linux-arm64"]
 checksum = "sha256:e35a08517fd126a360361b316af76fbbbb55e608ce765010a9b5a537851b80fd"
@@ -279,6 +280,10 @@ url_api = "https://api.github.com/repos/orhun/git-cliff/releases/assets/57348722
 version = "0.10.4"
 backend = "github:mozilla/cargo-vet"
 specifiers = ["0.10.4"]
+unsupported_platforms = [
+    "linux-arm64",
+    "linux-arm64-musl",
+]
 
 [tools."github:mozilla/cargo-vet"."platforms.linux-x64"]
 checksum = "sha256:e367f8ac156208711511274abab0c309e19ed0f11ef2bbe8a7b0294f824cb032"
@@ -440,6 +445,7 @@ url = "https://get.helm.sh/helm-v4.3.2-windows-amd64.tar.gz"
 version = "2.15.0"
 backend = "packslip:github.com/jdx/hk"
 specifiers = ["2.15.0"]
+unsupported_platforms = ["macos-x64"]
 
 [tools.hk."platforms.linux-arm64"]
 checksum = "sha256:5f438dbaee53997ae8caa388efb01f1e45ff41325672d4b9f5a061dfb8d4ed7b"
@@ -561,6 +567,7 @@ url = "https://nodejs.org/dist/v24.23.0/node-v24.23.0-win-x64.zip"
 version = "0.33.1"
 backend = "aqua:apple/pkl"
 specifiers = ["0.33.1"]
+unsupported_platforms = ["macos-x64"]
 
 [tools.pkl."platforms.linux-arm64"]
 checksum = "sha256:4a752096dab13d7432e1f0a4f1219833df95e1e36ce0b8d424b0edb2cd5436f9"
@@ -648,6 +655,7 @@ provenance = "github-attestations"
 version = "0.4.3"
 backend = "aqua:release-plz/release-plz"
 specifiers = ["0.4.3"]
+unsupported_platforms = ["macos-x64"]
 
 [tools.release-plz."platforms.linux-arm64"]
 checksum = "sha256:2cde0ccd8355abb8f710f0173d37fcd2eb216d6d91d81cf340ca6c047a9119c9"

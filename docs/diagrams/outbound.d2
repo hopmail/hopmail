@@ -1,0 +1,27 @@
+# hopmail decides and signs; the MTA queues and enforces transport security.
+...@_style
+direction: down
+client: "Client" {class: external}
+server: "hopmail-server" {
+  class: zone
+  check: "From is yours?\nclean headers" {class: trusted}
+  sign: "DKIM twice\nRSA-2048 · Ed25519" {class: secret}
+  out: "Sealed outbox" {class: disk}
+  check -> sign -> out
+}
+site: "Outbound host" {
+  class: zone
+  mta: "Postfix\nqueue · retries · DANE" {class: edge}
+  pol: "Policy service\nMTA-STS" {class: edge}
+  dns: "Validating resolver\nDNS over TLS" {class: edge}
+  rpt: "TLS reports" {class: edge}
+  mta -> pol: "TLS policy?"
+  pol -> dns
+  mta -> dns
+  mta -> rpt
+}
+mx: "Recipient's MX" {class: external}
+client -> server.check: "JMAP · :465"
+server.out -> site.mta: "SMTP, mutual TLS"
+site.mta -> mx: "TLS, verified when\nthe domain says so"
+site.mta -> server.out: "delivery reports" {style.stroke-dash: 3}

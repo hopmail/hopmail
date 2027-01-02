@@ -11,15 +11,21 @@
 //! - Extra properties: `class`, `messageCount`, `expiresAt`, `maxMessages`, `rate`, and `email`
 //!   on create (a chosen address instead of a generated one). `pendingCount` (read-only) is how
 //!   many accepted messages the drain hasn't acked yet; it's kept in memory only, so it counts
-//!   from `pendingSince`, when the relay started. `target` is admin-only and
-//!   write-only (it's sealed to the drain); `get` says only `hasTarget`. `chosen` (read-only)
+//!   from `pendingSince`, when the relay started. `target` (one inbox, or a list
+//!   that each get every message) is admin-only and write-only (it's sealed to the drain); `get`
+//!   says only `hasTarget` and `targetCount`. `chosen` (read-only)
 //!   says the address was chosen, so it counts toward the owner's limit.
 //! - Each user may choose only so many addresses, deleted ones included; past that, `create`
 //!   with `email` fails with `overQuota`. A taken address (deleted ones included) fails with
-//!   `alreadyExists`, and a domain that isn't served with `invalidProperties`.
+//!   `alreadyExists`, and a domain that isn't served, or isn't one of
+//!   `relay.alias_domains`, with `invalidProperties`.
 //! - `/set` `destroy` moves an alias to `deleted`; it's never removed, so the address is never
 //!   handed out again.
 //! - Result references (`#ids`) aren't supported.
+//!
+//! A web session of a delegate also has the accounts of the users they may manage aliases for,
+//! `isPersonal: false`: everything above but `target`, with `sealedEmail` the delegate's own copy
+//! of the address. An API token has only its owner's account.
 //!
 //! `create`-scoped tokens may only call `MaskedEmail/set` with `create`.
 
@@ -33,7 +39,7 @@ use serde_json::{Map, Value, json};
 use super::principal::Principal;
 use super::{Ctx, account_id};
 use crate::aliases::{AliasError, AliasPatch, NewAlias, Note};
-use crate::model::{Alias, AliasState, Scope, parse_rfc3339, rfc3339};
+use crate::model::{Alias, AliasState, Scope, User, parse_rfc3339, rfc3339};
 use crate::spool::Spool;
 
 /// `urn:ietf:params:jmap:core`.
@@ -70,7 +76,7 @@ pub struct Response {
 pub struct Session {
     /// Server capabilities.
     pub capabilities: BTreeMap<String, Unchecked<Value>>,
-    /// The caller's accounts: exactly one.
+    /// The caller's own account and, for a web session, those delegated to them.
     pub accounts: BTreeMap<String, Account>,
     /// Capability to account id.
     pub primary_accounts: BTreeMap<String, String>,
@@ -94,7 +100,7 @@ pub struct Session {
 pub struct Account {
     /// Display name.
     pub name: String,
-    /// Always true.
+    /// False for an account delegated to the caller.
     pub is_personal: bool,
     /// Always false.
     pub is_read_only: bool,
@@ -119,7 +125,24 @@ pub enum JmapError {
     Storage,
 }
 
-pub(super) fn session(ctx: &Ctx, who: &Principal, username: String, state: u64) -> Session {
+pub(super) fn session(
+    ctx: &Ctx,
+    who: &Principal,
+    username: String,
+    delegated: &[User],
+    state: u64,
+) -> Session {
+    let entry = |name: &str, is_personal| Account {
+        name: name.to_owned(),
+        is_personal,
+        is_read_only: false,
+        account_capabilities: BTreeMap::from([(MASKED_EMAIL.into(), Unchecked(json!({})))]),
+    };
+    let mut accounts: BTreeMap<String, Account> = delegated
+        .iter()
+        .map(|u| (account_id(&u.id), entry(&u.name, false)))
+        .collect();
+    accounts.insert(account_id(&who.user), entry(&username, true));
     let account = account_id(&who.user);
     let base = ctx.api.public_url.trim_end_matches('/');
     let core = json!({
@@ -137,15 +160,7 @@ pub(super) fn session(ctx: &Ctx, who: &Principal, username: String, state: u64) 
             (CORE.into(), Unchecked(core)),
             (MASKED_EMAIL.into(), Unchecked(json!({}))),
         ]),
-        accounts: BTreeMap::from([(
-            account.clone(),
-            Account {
-                name: username.clone(),
-                is_personal: true,
-                is_read_only: false,
-                account_capabilities: BTreeMap::from([(MASKED_EMAIL.into(), Unchecked(json!({})))]),
-            },
-        )]),
+        accounts,
         primary_accounts: BTreeMap::from([(MASKED_EMAIL.into(), account)]),
         username,
         api_url: format!("{base}/jmap/api/"),
@@ -168,14 +183,75 @@ fn method_error(kind: &str, description: impl Into<String>) -> (String, Value) {
     )
 }
 
+/// Whose aliases a method call is about, and as whom.
+struct Acting {
+    /// The account id the call named, or the caller's own.
+    account: String,
+    /// The aliases' owner.
+    owner: String,
+    /// The caller, with only the rights they have in this account.
+    who: Principal,
+    /// The caller is the owner's delegate, not the owner.
+    delegated: bool,
+}
+
+impl Acting {
+    /// The delegate acting, for the store to check with each change.
+    fn delegate(&self) -> Option<String> {
+        self.delegated.then(|| self.who.user.clone())
+    }
+}
+
+/// Finds the account a call names. `None` when it isn't the caller's to use: the same whether it
+/// exists or not.
+async fn acting(
+    ctx: &Ctx,
+    who: &Principal,
+    named: Option<&str>,
+) -> Result<Option<Acting>, JmapError> {
+    let own = account_id(&who.user);
+    let Some(named) = named.filter(|n| *n != own) else {
+        return Ok(Some(Acting {
+            account: own,
+            owner: who.user.clone(),
+            who: who.clone(),
+            delegated: false,
+        }));
+    };
+    let owners = ctx
+        .delegated_to(who)
+        .await
+        .map_err(|_| JmapError::Storage)?;
+    let Some(owner) = owners.into_iter().find(|u| account_id(&u.id) == named) else {
+        return Ok(None);
+    };
+    let name = ctx.user_name(&who.user).await;
+    Ok(Some(Acting {
+        account: named.to_owned(),
+        owner: owner.id,
+        who: Principal {
+            // An admin's rights (targets) are over their own account; the owner's aren't theirs.
+            admin: false,
+            credential: format!("delegate {name:?} ({})", who.user),
+            ..who.clone()
+        },
+        delegated: true,
+    }))
+}
+
 /// The MaskedEmail object. `pendingCount` is kept in memory only, so it counts from
 /// `pendingSince`, when the relay started.
-fn masked(a: &Alias, admin: bool, spool: &Spool) -> Value {
+fn masked(a: &Alias, by: &Acting, spool: &Spool) -> Value {
+    let sealed_email = if by.delegated {
+        a.delegate_emails.get(&by.who.user)
+    } else {
+        a.sealed_email.as_ref()
+    };
     let mut v = json!({
         "id": a.id,
         // The directory doesn't hold addresses: known on creation, sealed to the owner after.
         "email": (!a.email.is_empty()).then_some(&a.email),
-        "sealedEmail": a.sealed_email,
+        "sealedEmail": sealed_email,
         "state": a.state.as_str(),
         "forDomain": "",
         "description": "",
@@ -192,9 +268,10 @@ fn masked(a: &Alias, admin: bool, spool: &Spool) -> Value {
         "maxMessages": a.max_messages,
         "rate": a.rate,
     });
-    if admin {
+    if by.who.admin {
         // Sealed to the drain, so only whether there is one.
         v["hasTarget"] = json!(a.sealed_target.is_some());
+        v["targetCount"] = json!(a.sealed_targets().count());
     }
     v
 }
@@ -213,8 +290,11 @@ fn alias_set_error(e: &AliasError) -> Value {
         AliasError::Limit(_) => set_error("overQuota", e),
         AliasError::Deleted | AliasError::Refused(_) => set_error("forbidden", e),
         AliasError::Domain(_)
+        | AliasError::NotForAliases(_)
         | AliasError::Invalid(_)
         | AliasError::Class(_)
+        | AliasError::TooManyTargets
+        | AliasError::Note(_)
         | AliasError::Rate(_) => set_error("invalidProperties", e),
     }
 }
@@ -265,6 +345,20 @@ fn opt_string(v: &Value, k: &str) -> Result<Option<String>, String> {
     }
 }
 
+/// `target`: one inbox, a list of them, or null for none.
+fn targets_of(v: &Value) -> Result<Vec<String>, String> {
+    let bad = || "`target` must be an address, a list of addresses, or null".to_owned();
+    match v {
+        Value::Null => Ok(Vec::new()),
+        Value::String(s) => Ok(vec![s.clone()]),
+        Value::Array(a) => a
+            .iter()
+            .map(|t| t.as_str().map(str::to_owned).ok_or_else(bad))
+            .collect(),
+        _ => Err(bad()),
+    }
+}
+
 /// Builds a create request from JMAP arguments.
 fn new_alias(args: &Map<String, Value>, who: &Principal) -> Result<NewAlias, String> {
     let mut req = NewAlias {
@@ -295,7 +389,7 @@ fn new_alias(args: &Map<String, Value>, who: &Principal) -> Result<NewAlias, Str
                     .ok_or("`maxMessages` must be a number")?;
             }
             "rate" => req.rate = opt_string(v, k)?,
-            "target" if who.admin => req.target = opt_string(v, k)?,
+            "target" if who.admin => req.targets = targets_of(v)?,
             "createdBy" => {
                 // Tolerated for clients that send it; the server sets it.
             }
@@ -327,7 +421,7 @@ fn patch_of(args: &Map<String, Value>, who: &Principal) -> Result<AliasPatch, St
                 );
             }
             "rate" => p.rate = Some(opt_string(v, k)?),
-            "target" if who.admin => p.target = Some(opt_string(v, k)?),
+            "target" if who.admin => p.targets = Some(targets_of(v)?),
             other => return Err(format!("`{other}` can't be changed")),
         }
     }
@@ -354,7 +448,10 @@ pub(super) async fn run(ctx: &Ctx, who: &Principal, req: Request) -> Result<Resp
         };
         out.push((rname, Unchecked(result), call));
     }
-    let state = ctx.state().await.map_err(|()| JmapError::Storage)?;
+    let state = ctx
+        .state(&who.user)
+        .await
+        .map_err(|()| JmapError::Storage)?;
     Ok(Response {
         method_responses: out,
         session_state: state.to_string(),
@@ -379,27 +476,23 @@ async fn call_one(
             "result references aren't supported",
         ));
     }
-    let account = account_id(&who.user);
-    if args
-        .get("accountId")
-        .and_then(Value::as_str)
-        .is_some_and(|a| a != account)
-    {
+    let named = args.get("accountId").and_then(Value::as_str);
+    let Some(by) = acting(ctx, who, named).await? else {
         return Ok(method_error("accountNotFound", "not your account"));
-    }
+    };
     let create_only = who.scope == Scope::Create;
     let result = match name {
         "Core/echo" => Ok(Value::Object(args)),
-        "MaskedEmail/set" => set(ctx, who, &account, &args).await?,
+        "MaskedEmail/set" => set(ctx, &by, &args).await?,
         _ if create_only => {
             return Ok(method_error(
                 "forbidden",
                 "this token may only create aliases",
             ));
         }
-        "MaskedEmail/get" => get(ctx, who, &account, &args).await?,
-        "MaskedEmail/changes" => changes(ctx, who, &account, &args).await?,
-        "MaskedEmail/query" => query(ctx, who, &account, &args).await?,
+        "MaskedEmail/get" => get(ctx, &by, &args).await?,
+        "MaskedEmail/changes" => changes(ctx, &by, &args).await?,
+        "MaskedEmail/query" => query(ctx, &by, &args).await?,
         _ => {
             return Ok(method_error(
                 "unknownMethod",
@@ -415,12 +508,7 @@ async fn call_one(
 
 type MethodResult = Result<Value, (&'static str, String)>;
 
-async fn get(
-    ctx: &Ctx,
-    who: &Principal,
-    account: &str,
-    args: &Map<String, Value>,
-) -> Result<MethodResult, JmapError> {
+async fn get(ctx: &Ctx, by: &Acting, args: &Map<String, Value>) -> Result<MethodResult, JmapError> {
     let ids: Option<Vec<String>> = match args.get("ids") {
         None | Some(Value::Null) => None,
         Some(Value::Array(a)) => Some(
@@ -442,11 +530,11 @@ async fn get(
             format!("at most {MAX_OBJECTS} ids"),
         )));
     }
-    let (state, mine) = ctx.mine(&who.user).await?;
+    let (state, mine) = ctx.mine(&by.owner).await?;
     let (list, not_found): (Vec<Value>, Vec<String>) = match ids {
         None => (
             mine.iter()
-                .map(|a| masked(a, who.admin, &ctx.parts.spool))
+                .map(|a| masked(a, by, &ctx.parts.spool))
                 .collect(),
             Vec::new(),
         ),
@@ -455,7 +543,7 @@ async fn get(
             let mut missing = Vec::new();
             for id in ids {
                 match mine.iter().find(|a| a.id == id) {
-                    Some(a) => list.push(masked(a, who.admin, &ctx.parts.spool)),
+                    Some(a) => list.push(masked(a, by, &ctx.parts.spool)),
                     None => missing.push(id),
                 }
             }
@@ -463,17 +551,15 @@ async fn get(
         }
     };
     Ok(Ok(
-        json!({"accountId": account, "state": state.to_string(), "list": list, "notFound": not_found}),
+        json!({"accountId": by.account, "state": state.to_string(), "list": list, "notFound": not_found}),
     ))
 }
 
-async fn set(
-    ctx: &Ctx,
-    who: &Principal,
-    account: &str,
-    args: &Map<String, Value>,
-) -> Result<MethodResult, JmapError> {
-    let old_state = ctx.state().await.map_err(|()| JmapError::Storage)?;
+async fn set(ctx: &Ctx, by: &Acting, args: &Map<String, Value>) -> Result<MethodResult, JmapError> {
+    let old_state = ctx
+        .state(&by.owner)
+        .await
+        .map_err(|()| JmapError::Storage)?;
     if let Some(s) = args.get("ifInState").and_then(Value::as_str)
         && s != old_state.to_string()
     {
@@ -504,6 +590,7 @@ async fn set(
             format!("at most {MAX_OBJECTS} objects"),
         )));
     }
+    let who = &by.who;
     if who.scope == Scope::Create && (!update.is_empty() || !destroy.is_empty()) {
         return Ok(Err((
             "forbidden",
@@ -518,16 +605,19 @@ async fn set(
             continue;
         };
         let req = match new_alias(&obj, who) {
-            Ok(r) => r,
+            Ok(r) => NewAlias {
+                delegate: by.delegate(),
+                ..r
+            },
             Err(e) => {
                 not_created.insert(cid, set_error("invalidProperties", e));
                 continue;
             }
         };
-        match ctx.parts.aliases.create(&who.user, req).await {
+        match ctx.parts.aliases.create(&by.owner, req).await {
             Ok(a) => {
                 crate::metrics::inc(&ctx.parts.metrics.aliases_created, &[("via", "jmap")]);
-                created.insert(cid, masked(&a, who.admin, &ctx.parts.spool));
+                created.insert(cid, masked(&a, by, &ctx.parts.spool));
             }
             Err(e) => {
                 not_created.insert(cid, alias_set_error(&e));
@@ -542,13 +632,16 @@ async fn set(
             .ok_or_else(|| "not an object".to_owned())
             .and_then(|o| patch_of(o, who))
         {
-            Ok(p) => p,
+            Ok(p) => AliasPatch {
+                delegate: by.delegate(),
+                ..p
+            },
             Err(e) => {
                 not_updated.insert(id, set_error("invalidProperties", e));
                 continue;
             }
         };
-        match ctx.parts.aliases.update(Some(&who.user), &id, patch).await {
+        match ctx.parts.aliases.update(Some(&by.owner), &id, patch).await {
             Ok(_) => {
                 updated.insert(id, Value::Null);
             }
@@ -563,16 +656,20 @@ async fn set(
         let patch = AliasPatch {
             state: Some(AliasState::Deleted),
             by: who.credential.clone(),
+            delegate: by.delegate(),
             ..AliasPatch::default()
         };
-        match ctx.parts.aliases.update(Some(&who.user), &id, patch).await {
+        match ctx.parts.aliases.update(Some(&by.owner), &id, patch).await {
             Ok(_) => destroyed.push(id),
             Err(e) => {
                 not_destroyed.insert(id, alias_set_error(&e));
             }
         }
     }
-    let new_state = ctx.state().await.map_err(|()| JmapError::Storage)?;
+    let new_state = ctx
+        .state(&by.owner)
+        .await
+        .map_err(|()| JmapError::Storage)?;
     let nullable = |m: Map<String, Value>| {
         if m.is_empty() {
             Value::Null
@@ -581,7 +678,7 @@ async fn set(
         }
     };
     Ok(Ok(json!({
-        "accountId": account,
+        "accountId": by.account,
         "oldState": old_state.to_string(),
         "newState": new_state.to_string(),
         "created": nullable(created),
@@ -595,8 +692,7 @@ async fn set(
 
 async fn changes(
     ctx: &Ctx,
-    who: &Principal,
-    account: &str,
+    by: &Acting,
     args: &Map<String, Value>,
 ) -> Result<MethodResult, JmapError> {
     let Some(since) = args
@@ -615,7 +711,7 @@ async fn changes(
         .map_or(usize::MAX, |m| {
             usize::try_from(m).unwrap_or(usize::MAX).max(1)
         });
-    let (state, mine) = ctx.mine(&who.user).await?;
+    let (state, mine) = ctx.mine(&by.owner).await?;
     if since > state {
         return Ok(Err((
             "cannotCalculateChanges",
@@ -635,7 +731,7 @@ async fn changes(
         moved.into_iter().partition(|a| a.created_seq > since);
     let ids = |v: Vec<&Alias>| v.into_iter().map(|a| a.id.clone()).collect::<Vec<_>>();
     Ok(Ok(json!({
-        "accountId": account,
+        "accountId": by.account,
         "oldState": since.to_string(),
         "newState": new_state.to_string(),
         "hasMoreChanges": more,
@@ -647,8 +743,7 @@ async fn changes(
 
 async fn query(
     ctx: &Ctx,
-    who: &Principal,
-    account: &str,
+    by: &Acting,
     args: &Map<String, Value>,
 ) -> Result<MethodResult, JmapError> {
     let state_filter = match args.get("filter").and_then(|f| f.get("state")) {
@@ -668,7 +763,7 @@ async fn query(
         .map_or(MAX_OBJECTS, |l| {
             usize::try_from(l).unwrap_or(MAX_OBJECTS).min(MAX_OBJECTS)
         });
-    let (state, mut mine) = ctx.mine(&who.user).await?;
+    let (state, mut mine) = ctx.mine(&by.owner).await?;
     mine.retain(|a| state_filter.is_none_or(|s| a.state == s));
     mine.sort_by(|a, b| {
         b.created_at
@@ -683,7 +778,7 @@ async fn query(
         .map(|a| a.id)
         .collect();
     Ok(Ok(json!({
-        "accountId": account,
+        "accountId": by.account,
         "queryState": state.to_string(),
         "canCalculateChanges": false,
         "position": position.min(total),

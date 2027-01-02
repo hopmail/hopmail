@@ -11,8 +11,9 @@
 //! `durable` and offers it again; a file without a row is deleted for the same reason; a row
 //! without a file is a lost message, logged as an error of kind `lost` and dropped.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hopmail_core::link::{Seq, Status};
@@ -46,6 +47,7 @@ pub fn now_ms() -> Millis {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .saturating_add(hopmail_core::crash::clock_step_ms())
 }
 
 /// Where a message in custody stands.
@@ -75,6 +77,19 @@ pub struct Entry {
     pub next_attempt: Millis,
     /// See [`State`].
     pub state: State,
+    /// When the last attempt was.
+    pub last_attempt: Millis,
+    /// How often downstream answered a delivery of it with a `4xx`. No answer isn't counted.
+    pub deferrals: u32,
+    /// For how long, by recipient key, while the same mailbox took other mail. An outage adds nothing,
+    /// as for `deferred_ms`.
+    pub alone_ms: BTreeMap<String, Millis>,
+    /// For how long downstream has answered it with `4xx`, in all. An outage adds nothing, or at most
+    /// an hour if the drain started again in it: how long one has lasted isn't kept.
+    pub deferred_ms: Millis,
+    /// The last attempt didn't reach downstream at all, so it isn't counted, and the message is due
+    /// as soon as another one does.
+    pub unreached: bool,
 }
 
 /// Why custody failed.
@@ -133,6 +148,8 @@ pub struct Custody {
     added: Arc<tokio::sync::Notify>,
     /// Serializes receives of one id, so two offers of it can't both write.
     receiving: Arc<Mutex<HashSet<String>>>,
+    /// A write failed since the last look.
+    suspect: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for Custody {
@@ -165,10 +182,22 @@ impl Custody {
         for e in std::fs::read_dir(&tmp)? {
             std::fs::remove_file(e?.path())?;
         }
+        let path = data_dir.join("custody.redb");
+        let held = sealed_ids(&dir)?.len();
+        // Without its database every file would look like one that was never committed.
+        let no_database = || {
+            CustodyError::Db(format!(
+                "custody.redb is missing or empty, but custody/ holds {held} message(s) the relay no longer has. \
+                 Move them from custody/ to return/ to have them received again"
+            ))
+        };
+        if held > 0 && !path.try_exists()? {
+            return Err(no_database());
+        }
         #[allow(clippy::cast_possible_truncation, reason = "16 MiB")]
         let db = redb::Builder::new()
             .set_cache_size(hopmail_core::memory::DRAIN_DB_CACHE as usize)
-            .create(data_dir.join("custody.redb"))?;
+            .create(path)?;
         let tx = db.begin_write()?;
         tx.open_table(MESSAGES)?;
         tx.open_table(DONE)?;
@@ -176,6 +205,10 @@ impl Custody {
         {
             let meta = tx.open_table(META)?;
             let stored = meta.get("schema_version")?.map(|v| v.value());
+            // Nothing is received before the version is committed.
+            if held > 0 && stored.is_none() {
+                return Err(no_database());
+            }
             let steps = hopmail_core::schema::steps(stored, SCHEMA_VERSION, "custody.redb")
                 .map_err(CustodyError::Db)?;
             drop(meta);
@@ -194,9 +227,87 @@ impl Custody {
             db: Arc::new(db),
             added: Arc::new(tokio::sync::Notify::new()),
             receiving: Arc::default(),
+            suspect: Arc::default(),
         };
         this.reconcile()?;
         Ok(this)
+    }
+
+    /// Notes a write that failed, for the worker's next turn.
+    pub fn suspect(&self) {
+        self.suspect.store(true, Ordering::Relaxed);
+        self.added.notify_one();
+    }
+
+    /// After [`Self::suspect`]: checks that the database is writable. If it isn't, only opening it
+    /// again helps.
+    pub fn check_suspect(&self) -> Result<()> {
+        if !self.suspect.swap(false, Ordering::Relaxed) {
+            return Ok(());
+        }
+        let mut tx = self.db.begin_write()?;
+        // A plain commit may skip the disk when nothing changed.
+        tx.open_table(META)?
+            .insert("probe", now_ms().unsigned_abs())?;
+        tx.set_durability(redb::Durability::Immediate).ok();
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Takes back sealed files someone took out of custody: each `data_dir/return/<id>.hop` is
+    /// received as if new, then deleted there. One that can't be stays, with an error. It's renamed
+    /// first: one the drain may read but not delete would come back at every start. It stays too unless
+    /// `id_of` finds its id in it: it may still be on its way there.
+    pub async fn take_back(&self, id_of: impl Fn(&[u8]) -> Option<String>) -> std::io::Result<()> {
+        let from = self.dir.with_file_name("return");
+        let mut dir = match tokio::fs::read_dir(&from).await {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            r => r?,
+        };
+        let mut files = Vec::new();
+        while let Some(f) = dir.next_entry().await? {
+            let name = f.file_name();
+            let Some((id, ext)) = name.to_str().and_then(|n| n.rsplit_once('.')) else {
+                continue;
+            };
+            if matches!(ext, "hop" | "taking") && f.file_type().await?.is_file() {
+                files.push((ext == "hop", id.to_owned(), f.path()));
+            }
+        }
+        // What an earlier start left first, so that nothing is renamed over it while it's whole.
+        files.sort();
+        for (new, id, path) in files {
+            let id = id.as_str();
+            let taken = async {
+                check_id(id)?;
+                let taking = from.join(format!("{id}.taking"));
+                if new {
+                    // An earlier copy only makes way if this one is whole and that one isn't any
+                    // message, not even another than its name says.
+                    if tokio::fs::try_exists(&taking).await?
+                        && (id_of(&tokio::fs::read(&taking).await?).is_some()
+                            || id_of(&tokio::fs::read(&path).await?).as_deref() != Some(id))
+                    {
+                        return Err(std::io::Error::other("an earlier copy is still there").into());
+                    }
+                    tokio::fs::rename(&path, &taking).await?;
+                }
+                let sealed = tokio::fs::read(&taking).await?;
+                if id_of(&sealed).as_deref() != Some(id) {
+                    return Err(std::io::Error::other("it doesn't open, isn't whole yet, or is another message than its name says").into());
+                }
+                self.receive(id, None, &sealed).await?;
+                tokio::fs::remove_file(&taking).await?;
+                Ok::<_, CustodyError>(sync_dir(&from).await?)
+            };
+            match taken.await {
+                Ok(()) => tracing::info!(msg = %id, "taken back into custody"),
+                Err(e) => {
+                    tracing::error!(kind = kind::SPOOL_IO, msg = %id, error = %e, "couldn't take a returned message back");
+                }
+            }
+        }
+        Ok(())
     }
 
     fn path(&self, id: &str) -> PathBuf {
@@ -204,15 +315,7 @@ impl Custody {
     }
 
     fn reconcile(&self) -> Result<()> {
-        let mut files: HashSet<String> = std::fs::read_dir(&self.dir)?
-            .filter_map(std::result::Result::ok)
-            .filter_map(|e| {
-                e.file_name()
-                    .to_str()
-                    .and_then(|n| n.strip_suffix(".hop"))
-                    .map(str::to_owned)
-            })
-            .collect();
+        let mut files = sealed_ids(&self.dir)?;
         let rows: Vec<String> = self.all()?.into_iter().map(|(id, _)| id).collect();
         for id in rows {
             if !files.remove(&id) {
@@ -221,7 +324,7 @@ impl Custody {
             }
         }
         for orphan in files {
-            tracing::warn!(msg = %orphan, "deleting a received file that was never committed; the relay still has it");
+            tracing::warn!(msg = %orphan, "deleting a received file the database doesn't know; if it was never committed, the relay still has it");
             std::fs::remove_file(self.path(&orphan))?;
         }
         Ok(())
@@ -262,6 +365,9 @@ impl Custody {
             )));
         }
         let r = self.receive_inner(id, seq, sealed).await;
+        if r.is_err() {
+            self.suspect();
+        }
         self.receiving
             .lock()
             .expect("receiving lock is never poisoned")
@@ -385,11 +491,15 @@ impl Custody {
         done_key(id, recipient)
     }
 
-    /// Records that `recipient` of `id` has it.
-    pub fn mark_delivered(&self, id: &str, recipient: &str) -> Result<()> {
+    /// Records that each of `recipients` of `id` has it, together.
+    pub fn mark_delivered(&self, id: &str, recipients: &[impl AsRef<str>]) -> Result<()> {
         let tx = self.db.begin_write()?;
-        tx.open_table(DONE)?
-            .insert(done_key(id, recipient).as_str(), ())?;
+        {
+            let mut t = tx.open_table(DONE)?;
+            for r in recipients {
+                t.insert(done_key(id, r.as_ref()).as_str(), ())?;
+            }
+        }
         tx.commit()?;
         Ok(())
     }
@@ -446,6 +556,19 @@ impl Custody {
     }
 }
 
+/// The ids of the sealed files in `dir`.
+fn sealed_ids(dir: &Path) -> std::io::Result<HashSet<String>> {
+    Ok(std::fs::read_dir(dir)?
+        .filter_map(std::result::Result::ok)
+        .filter_map(|e| {
+            e.file_name()
+                .to_str()
+                .and_then(|n| n.strip_suffix(".hop"))
+                .map(str::to_owned)
+        })
+        .collect())
+}
+
 async fn sync_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     tokio::fs::File::open(dir).await?.sync_all().await?;
@@ -458,6 +581,114 @@ async fn sync_dir(dir: &Path) -> std::io::Result<()> {
 mod tests {
     #![allow(clippy::unwrap_used, reason = "tests")]
     use super::*;
+
+    /// Stands in for opening: a whole sealed message is `<id> sealed`.
+    fn id_of(b: &[u8]) -> Option<String> {
+        let id = std::str::from_utf8(b).ok()?.strip_suffix(" sealed")?;
+        Some(id.to_owned())
+    }
+
+    #[tokio::test]
+    async fn a_message_taken_out_comes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, back) = (
+            dir.path().join("custody/01A.hop"),
+            dir.path().join("return"),
+        );
+        let c = Custody::open(dir.path()).unwrap();
+        c.receive("01A", Some(Seq { epoch: 1, n: 1 }), b"01A sealed")
+            .await
+            .unwrap();
+        drop(c);
+        std::fs::create_dir(&back).unwrap();
+        std::fs::rename(&file, back.join("01A.hop")).unwrap();
+        std::fs::write(back.join("not an id.hop"), b"x").unwrap();
+        // One an earlier start was stopped at.
+        std::fs::write(back.join("01B.taking"), b"01B sealed").unwrap();
+        std::fs::write(back.join("01C.hop"), b"sea").unwrap();
+        std::fs::write(back.join("01D.hop"), b"sea").unwrap();
+        std::fs::write(back.join("01D.taking"), b"01D sealed").unwrap();
+        let c = Custody::open(dir.path()).unwrap();
+        assert!(!c.contains("01A").unwrap(), "forgotten with its file");
+        c.take_back(id_of).await.unwrap();
+        assert_eq!(c.read("01A").await.unwrap(), b"01A sealed");
+        assert!(c.contains("01A").unwrap());
+        assert_eq!(c.read("01B").await.unwrap(), b"01B sealed");
+        assert!(!c.contains("01C").unwrap(), "half a file isn't taken");
+        assert_eq!(std::fs::read(back.join("01C.taking")).unwrap(), b"sea");
+        assert_eq!(c.read("01D").await.unwrap(), b"01D sealed", "the whole one");
+        assert_eq!(std::fs::read(back.join("01D.taking")).unwrap(), b"sea");
+        assert_eq!(std::fs::read_dir(&back).unwrap().count(), 3);
+        assert!(
+            back.join("not an id.hop").exists(),
+            "what can't be taken stays"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_file_with_another_messages_name_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let back = dir.path().join("return");
+        let c = Custody::open(dir.path()).unwrap();
+        c.receive("01B", None, b"01B sealed").await.unwrap();
+        std::fs::create_dir(&back).unwrap();
+        std::fs::write(back.join("01B.hop"), b"01A sealed").unwrap();
+        c.take_back(id_of).await.unwrap();
+        assert_eq!(c.read("01B").await.unwrap(), b"01B sealed");
+        // The right one, added later, doesn't replace it: it may be the only copy.
+        std::fs::write(back.join("01B.hop"), b"01B sealed").unwrap();
+        c.take_back(id_of).await.unwrap();
+        assert_eq!(
+            std::fs::read(back.join("01B.taking")).unwrap(),
+            b"01A sealed"
+        );
+        assert!(back.join("01B.hop").exists());
+    }
+
+    #[tokio::test]
+    async fn sealed_files_without_their_database_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Custody::open(dir.path()).unwrap();
+        c.receive("01A", None, b"sealed").await.unwrap();
+        drop(c);
+        let (db, away) = (dir.path().join("custody.redb"), dir.path().join("away"));
+        std::fs::rename(&db, &away).unwrap();
+        assert!(Custody::open(dir.path()).is_err());
+        assert!(!db.exists(), "the next start refuses too");
+        std::fs::write(&db, b"").unwrap();
+        for _ in 0..2 {
+            assert!(Custody::open(dir.path()).is_err(), "an empty one");
+        }
+        std::fs::rename(&away, &db).unwrap();
+        let c = Custody::open(dir.path()).unwrap();
+        assert_eq!(c.read("01A").await.unwrap(), b"sealed");
+    }
+
+    /// A message an earlier version (0.1.0-alpha.5) left in custody: its time starts with this one, and is kept.
+    #[tokio::test]
+    async fn a_row_from_before_the_deferral_limit_counts_from_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Custody::open(dir.path()).unwrap();
+        c.receive("01A", None, b"sealed").await.unwrap();
+        drop(c);
+        let row = br#"{"size":6,"received_at":1000,"attempts":7,"next_attempt":9000,"state":"pending","last_attempt":5000,"deferrals":7,"alone_ms":{"k":3}}"#;
+        let db = Database::create(dir.path().join("custody.redb")).unwrap();
+        let tx = db.begin_write().unwrap();
+        tx.open_table(MESSAGES)
+            .unwrap()
+            .insert("01A", row.as_slice())
+            .unwrap();
+        tx.commit().unwrap();
+        drop(db);
+        let c = Custody::open(dir.path()).unwrap();
+        let mut e = c.all().unwrap().pop().unwrap().1;
+        assert_eq!((e.deferrals, e.deferred_ms, e.attempts), (7, 0, 7));
+        e.deferred_ms = 4000;
+        c.update("01A", &e).unwrap();
+        drop(c);
+        let c = Custody::open(dir.path()).unwrap();
+        assert_eq!(c.all().unwrap().pop().unwrap().1, e);
+    }
 
     #[tokio::test]
     async fn receive_deliver_and_reopen() {
@@ -474,7 +705,7 @@ mod tests {
         c.receive("01B", seq(2), b"sealed-b").await.unwrap();
         assert_eq!(c.usage().unwrap().messages, 2);
 
-        c.mark_delivered("01A", "a@x\0b@y").unwrap();
+        c.mark_delivered("01A", &["a@x\0b@y"]).unwrap();
         let done = c.delivered("01A").unwrap();
         assert!(done.contains(&Custody::recipient_key("01A", "a@x\0b@y")));
         assert!(c.delivered("01B").unwrap().is_empty());

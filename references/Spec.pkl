@@ -1,0 +1,37 @@
+/// One area's pinned standards. Each `<area>.pkl` amends this module; `scripts/references.sh`
+/// fetches what they name into `<area>/` and checks every byte against `sha256`.
+module hopmail.references.Spec
+
+/// - `required`, `recommended`, `optional`: implemented, by how much hopmail depends on it.
+/// - `background`: rules or context we read but don't implement as a protocol.
+/// - `watched`: not implemented; revisited when its status changes.
+typealias Level = "required" | "recommended" | "optional" | "background" | "watched"
+
+class Spec {
+  title: String(!isBlank)
+  /// As published, on `checked`. Drafts read `Draft (<state>)`.
+  status: String(!isBlank)
+  /// Publication date, `YYYY` or `YYYY-MM`.
+  date: String(matches(Regex(#"\d{4}(-\d{2})?"#)))
+  level: Level
+  source: Uri
+  sha256: String(matches(Regex("[0-9a-f]{64}")))
+  /// Where the text is vendored, relative to `references/`. Null when its licence doesn't clearly
+  /// allow a copy: then only `source` and `sha256` are pinned.
+  file: String?
+  updatedBy: Listing<String>
+  obsoletes: Listing<String>
+  /// Set only for a spec that something newer replaces, and says why it's kept.
+  keptBecause: String?
+}
+
+area: String
+
+/// The day status and relations were last read from the RFC Editor and Datatracker.
+checked: String(matches(Regex(#"\d{4}-\d{2}-\d{2}"#)))
+
+specs: Mapping<String, Spec>
+
+output {
+  renderer = new JsonRenderer { omitNullProperties = false }
+}

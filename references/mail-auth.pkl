@@ -1,0 +1,171 @@
+amends "Spec.pkl"
+
+area = "mail-auth"
+
+checked = "2026-12-30"
+
+specs {
+  ["rfc6376"] {
+    title = "DomainKeys Identified Mail (DKIM) Signatures"
+    status = "Internet Standard"
+    date = "2011-09"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc6376.txt"
+    sha256 = "00ae1e26aa19e0b8a6087435a524d23e824e2c31ebd62544dd714923bf8553f0"
+    file = "mail-auth/rfc6376.txt"
+    updatedBy { "rfc8301"; "rfc8463"; "rfc8553"; "rfc8616" }
+    obsoletes { "rfc4871"; "rfc5672" }
+  }
+  ["rfc7208"] {
+    title = "Sender Policy Framework (SPF) for Authorizing Use of Domains in Email, Version 1"
+    status = "Proposed Standard"
+    date = "2014-04"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc7208.txt"
+    sha256 = "3cca3f2551f50d24a7b6423a7451d285df077863dab4bb261080ee87844f2d5b"
+    file = "mail-auth/rfc7208.txt"
+    updatedBy { "rfc7372"; "rfc8553"; "rfc8616" }
+    obsoletes { "rfc4408" }
+  }
+  ["rfc7672"] {
+    title = "SMTP Security via Opportunistic DNS-Based Authentication of Named Entities (DANE) Transport Layer Security (TLS)"
+    status = "Proposed Standard"
+    date = "2015-10"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc7672.txt"
+    sha256 = "f42a3a4e0eada0c82195659c8e8b691d9e82bd51399009ed7ce1c173d8163ce7"
+    file = "mail-auth/rfc7672.txt"
+  }
+  ["rfc8301"] {
+    title = "Cryptographic Algorithm and Key Usage Update to DomainKeys Identified Mail (DKIM)"
+    status = "Proposed Standard"
+    date = "2018-01"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc8301.txt"
+    sha256 = "49bb1d62ad5f51ff444bc93e33dd58a9a64834c3a1bdf378d5e8733319c211f8"
+    file = "mail-auth/rfc8301.txt"
+  }
+  ["rfc8460"] {
+    title = "SMTP TLS Reporting"
+    status = "Proposed Standard"
+    date = "2018-09"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc8460.txt"
+    sha256 = "ee9bd333ca729ebeff46432d26e52e11d87f57d035028f0cf349fa1559fbaae3"
+    file = "mail-auth/rfc8460.txt"
+  }
+  ["rfc8461"] {
+    title = "SMTP MTA Strict Transport Security (MTA-STS)"
+    status = "Proposed Standard"
+    date = "2018-09"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc8461.txt"
+    sha256 = "31296488efa6ce89fb3a8a26a17ffe3b75f9379acc709aa5f82af6c9ae71283e"
+    file = "mail-auth/rfc8461.txt"
+  }
+  ["rfc8463"] {
+    title = "A New Cryptographic Signature Method for DomainKeys Identified Mail (DKIM)"
+    status = "Proposed Standard"
+    date = "2018-09"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc8463.txt"
+    sha256 = "0075de8a5f839be6df2db4588922ca3781ad2c43b1d5a9d9eca2f0443981c36b"
+    file = "mail-auth/rfc8463.txt"
+  }
+  ["rfc8601"] {
+    title = "Message Header Field for Indicating Message Authentication Status"
+    status = "Proposed Standard"
+    date = "2019-05"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc8601.txt"
+    sha256 = "5b4508b7c948c1a296ef2e010a2d65f55635adb8a667f70420c4f479265586fb"
+    file = "mail-auth/rfc8601.txt"
+    obsoletes { "rfc7601" }
+  }
+  ["rfc9989"] {
+    title = "Domain-Based Message Authentication, Reporting, and Conformance (DMARC)"
+    status = "Proposed Standard"
+    date = "2026-05"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc9989.txt"
+    sha256 = "cdd78e2918a210ca0f1bcd167dfd9e5555a9331506bcea988432793b71fd0c1e"
+    file = "mail-auth/rfc9989.txt"
+    obsoletes { "rfc7489"; "rfc9091" }
+  }
+  ["rfc5965"] {
+    title = "An Extensible Format for Email Feedback Reports"
+    status = "Proposed Standard"
+    date = "2010-08"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc5965.txt"
+    sha256 = "7bae3f53cbe170370cd5a8e25fa95232e75cf1ecb0ef15d9fc1b36995d1ddaeb"
+    file = "mail-auth/rfc5965.txt"
+    updatedBy { "rfc6650" }
+  }
+  ["rfc6591"] {
+    title = "Authentication Failure Reporting Using the Abuse Reporting Format"
+    status = "Proposed Standard"
+    date = "2012-04"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc6591.txt"
+    sha256 = "1403eda43981567701bb61757c2accf8d21abccca7956182274a46b6edcfc593"
+    file = "mail-auth/rfc6591.txt"
+    updatedBy { "rfc6692"; "rfc9991" }
+  }
+  ["rfc7372"] {
+    title = "Email Authentication Status Codes"
+    status = "Proposed Standard"
+    date = "2014-09"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc7372.txt"
+    sha256 = "40261ff2845448349a168b4bb9b9bc1520ffa28240bc5c7222f8c261686774cd"
+    file = "mail-auth/rfc7372.txt"
+  }
+  ["rfc8616"] {
+    title = "Email Authentication for Internationalized Mail"
+    status = "Proposed Standard"
+    date = "2019-06"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc8616.txt"
+    sha256 = "fa9b3e0420940b22e34e449b9810949975e44536cbc4fbac997ded5b16cc1645"
+    file = "mail-auth/rfc8616.txt"
+  }
+  ["rfc9990"] {
+    title = "Domain-Based Message Authentication, Reporting, and Conformance (DMARC) Aggregate Reporting"
+    status = "Proposed Standard"
+    date = "2026-05"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc9990.txt"
+    sha256 = "ff98ee63f9b2fa853dd6cfb50463caba7073295ab10e60397bb3eae483ce804d"
+    file = "mail-auth/rfc9990.txt"
+    obsoletes { "rfc7489" }
+  }
+  ["rfc8617"] {
+    title = "The Authenticated Received Chain (ARC) Protocol"
+    status = "Experimental"
+    date = "2019-07"
+    level = "optional"
+    source = "https://www.rfc-editor.org/rfc/rfc8617.txt"
+    sha256 = "8eca988e695d12350ce1f5bf79c6ebf62037a26832a9c95c39d89b8779e43304"
+    file = "mail-auth/rfc8617.txt"
+  }
+  ["rfc9991"] {
+    title = "Domain-Based Message Authentication, Reporting, and Conformance (DMARC) Failure Reporting"
+    status = "Proposed Standard"
+    date = "2026-05"
+    level = "optional"
+    source = "https://www.rfc-editor.org/rfc/rfc9991.txt"
+    sha256 = "d1d24520293a7621290ecc8ebf12a6739a414c324acd8085cff1a81c5a42e5e2"
+    file = "mail-auth/rfc9991.txt"
+    obsoletes { "rfc7489" }
+  }
+  ["draft-ietf-dkim-dkim2-spec-12"] {
+    title = "DomainKeys Identified Mail Signatures v2 (DKIM2)"
+    status = "Draft (working group)"
+    date = "2027-06"
+    level = "watched"
+    source = "https://www.ietf.org/archive/id/draft-ietf-dkim-dkim2-spec-12.txt"
+    sha256 = "9cefd45ec953e4f5f9f5fe22812b2c0180f4b2e43258a46a787a7aa9d1f0eaec"
+    file = "mail-auth/draft-ietf-dkim-dkim2-spec-12.txt"
+  }
+}

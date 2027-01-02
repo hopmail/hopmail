@@ -1,6 +1,6 @@
 //! The SMTP server on port 25: one task per session, a state machine over smtp-proto's parser.
 //!
-//! Every check runs at the earliest command that has the information (README, "Policy"), and
+//! Every check runs at the earliest command that has the information (docs/operate/relay.md), and
 //! every refusal happens inside the session, so the sender's own server reports it: hopmail never
 //! bounces. A message streams through the bare-CR/LF guard, the DKIM body hasher and the sealer
 //! into the spool; nothing readable is written and memory per session stays bounded.
@@ -194,9 +194,18 @@ enum Phase {
     BdatDiscard(BdatReceiver),
 }
 
+/// The most sealed targets and notes one message carries, in bytes. The drain takes 1 `MiB` beyond
+/// `max_message_size` ([`hopmail_core::memory::sealed_limit`]), and a message over that would
+/// never leave the spool. Far above any one recipient's: [`crate::aliases::MAX_TARGETS`] inboxes
+/// with the longest note take under 200 `KiB`.
+const MAX_ENVELOPE: usize = 512 << 10;
+/// The longest sealed note that travels with a message. New ones are always under it; one stored
+/// before notes had a limit is left out, with a warning, rather than holding up the mail.
+const MAX_SEALED_NOTE: usize = 24 << 10;
+
 struct Rcpt {
     original: String,
-    target: Target,
+    targets: Vec<Target>,
     alias_email: String,
     alias_id: String,
     owner: String,
@@ -204,6 +213,19 @@ struct Rcpt {
     note: Option<String>,
     system: bool,
     hash: String,
+}
+
+impl Rcpt {
+    /// What it adds to the sealed envelope, about.
+    fn envelope(&self) -> usize {
+        let note = self.note.as_ref().map_or(0, String::len);
+        self.targets
+            .iter()
+            .map(|t| match t {
+                Target::Plain(t) | Target::Sealed(t) => t.len() + note + 256,
+            })
+            .sum()
+    }
 }
 
 struct Tx {
@@ -547,6 +569,9 @@ impl Session {
                         if done {
                             phase = Phase::Command;
                             self.end_of_data().await;
+                            if self.disconnect {
+                                break;
+                            }
                         } else {
                             break;
                         }
@@ -560,6 +585,9 @@ impl Session {
                             phase = Phase::Command;
                             if last {
                                 self.end_of_data().await;
+                                if self.disconnect {
+                                    break;
+                                }
                             } else {
                                 let size = self.body.as_ref().map_or(0, |b| b.size);
                                 reply(
@@ -775,6 +803,15 @@ impl Session {
         if declared > cfg.limits.max_message_size.bytes() {
             return self.refuse("mail", 552, "5.3.4", "Message too big", "declared_size");
         }
+        if !plain_sender(&from.address) {
+            return self.refuse(
+                "mail",
+                553,
+                "5.1.7",
+                "Sender address not supported",
+                "sender_syntax",
+            );
+        }
         let sender_domain = from.address.rsplit_once('@').map_or_else(
             || self.helo.clone().unwrap_or_default(),
             |(_, d)| d.to_owned(),
@@ -848,7 +885,9 @@ impl Session {
         let Some(tx) = &self.tx else {
             return self.refuse("rcpt", 503, "5.5.1", "Need MAIL first", "no_mail");
         };
-        if tx.rcpts.len() >= self.ctx.cfg.limits.max_recipients {
+        // Counted in copies: an alias with several inboxes is that many deliveries.
+        let copies: usize = tx.rcpts.iter().map(|r| r.targets.len()).sum();
+        if copies >= self.ctx.cfg.limits.max_recipients {
             return self.refuse(
                 "rcpt",
                 452,
@@ -872,8 +911,8 @@ impl Session {
                 )
             })
             .await;
-        let (alias, target) = match res {
-            Ok(Resolution::Accept { alias, target }) => (alias, target),
+        let (alias, targets) = match res {
+            Ok(Resolution::Accept { alias, targets }) => (alias, targets),
             Ok(Resolution::TryLater(why)) => {
                 return self.refuse("rcpt", 450, "4.2.1", "Mailbox temporarily unavailable", why);
             }
@@ -980,22 +1019,43 @@ impl Session {
                 "rcpt_share",
             );
         }
-        let tx = self.tx.as_mut().expect("checked above");
-        tx.class = Some(class);
-        if needs_dkim.is_some() {
-            tx.needs_dkim = needs_dkim;
-        }
-        tx.rcpts.push(Rcpt {
+        let note = alias.sealed_note.clone().filter(|n| {
+            let fits = n.len() <= MAX_SEALED_NOTE;
+            if !fits {
+                warn!(kind = kind::SEAL, alias = %alias.id, bytes = n.len(), "this alias's note is too long to travel with its mail; set it again");
+            }
+            fits
+        });
+        let rcpt = Rcpt {
             original: address.to_owned(),
-            target,
+            targets,
             alias_email: alias.email.clone(),
             alias_id: alias.id.clone(),
             owner: alias.owner.clone(),
             state: alias.state,
-            note: alias.sealed_note.clone(),
+            note,
             system: alias.class == "system",
             hash,
-        });
+        };
+        let tx = self.tx.as_mut().expect("checked above");
+        let envelope: usize = tx.rcpts.iter().map(Rcpt::envelope).sum();
+        if !tx.rcpts.is_empty() && envelope + rcpt.envelope() > MAX_ENVELOPE {
+            return self.refuse(
+                "rcpt",
+                452,
+                "4.5.3",
+                "Too many recipients",
+                "too_many_rcpts",
+            );
+        }
+        tx.class = Some(class);
+        if needs_dkim.is_some() {
+            tx.needs_dkim = needs_dkim;
+        }
+        // Named twice, delivered once.
+        if !tx.rcpts.iter().any(|r| r.alias_email == rcpt.alias_email) {
+            tx.rcpts.push(rcpt);
+        }
         reply(&mut self.out, 250, "2.1.5", "Recipient OK");
     }
 
@@ -1053,6 +1113,7 @@ impl Session {
             return;
         };
         if chunk.is_empty() || body.oversize || body.bare_eol || body.io_error.is_some() {
+            body.last = chunk.last().copied().unwrap_or(body.last);
             body.size += chunk.len() as u64;
             body.oversize |= body.size > max;
             return;
@@ -1128,14 +1189,11 @@ impl Session {
         let fail = |s: &mut Self, code, enh, text, reason| {
             s.refuse("data", code, enh, text, reason);
         };
-        if let Some(e) = &body.io_error {
+        // smtp-proto also ends DATA at `<CR><LF>.<CR><CR><LF>`, which leaves a CR behind.
+        if body.bare_eol || body.last == b'\r' {
             draft.abort().await;
-            self.ctx.metrics.error(kind::SPOOL_IO);
-            tracing::error!(kind = kind::SPOOL_IO, error = %e, "writing the sealed message failed");
-            return fail(self, 451, "4.3.0", "Temporary local problem", "spool");
-        }
-        if body.bare_eol {
-            draft.abort().await;
+            // What follows may be part of the same message, for a server that ends it elsewhere.
+            self.disconnect = true;
             return fail(
                 self,
                 550,
@@ -1143,6 +1201,12 @@ impl Session {
                 "Bare CR or LF in message; use CRLF line endings",
                 "bare_eol",
             );
+        }
+        if let Some(e) = &body.io_error {
+            draft.abort().await;
+            self.ctx.metrics.error(kind::SPOOL_IO);
+            tracing::error!(kind = kind::SPOOL_IO, error = %e, "writing the sealed message failed");
+            return fail(self, 451, "4.3.0", "Temporary local problem", "spool");
         }
         if body.oversize {
             draft.abort().await;
@@ -1178,6 +1242,22 @@ impl Session {
                 "5.7.1",
                 "Rejected by the sender domain's DMARC policy",
                 "dmarc",
+            );
+        }
+        let from_refused = if verdict.from_lines_differ {
+            Some("from_lines")
+        } else {
+            verdict.from_unusable.then_some("from_domain")
+        };
+        if let Some(reason) = from_refused.filter(|_| self.ctx.cfg.auth.enforce_single_from_domain)
+        {
+            draft.abort().await;
+            return fail(
+                self,
+                550,
+                "5.7.1",
+                "From must name exactly one valid author domain",
+                reason,
             );
         }
         let mut handoff = None;
@@ -1231,13 +1311,15 @@ impl Session {
             recipients: tx
                 .rcpts
                 .iter()
-                .map(|r| SealedRecipient {
+                // One recipient per inbox, so the drain delivers and records each on its own.
+                .flat_map(|r| r.targets.iter().map(move |t| (r, t)))
+                .map(|(r, target)| SealedRecipient {
                     original: r.original.clone(),
-                    target: match &r.target {
+                    target: match target {
                         Target::Plain(t) => t.clone(),
                         Target::Sealed(_) => String::new(),
                     },
-                    sealed_target: match &r.target {
+                    sealed_target: match target {
                         Target::Sealed(s) => Some(s.clone()),
                         Target::Plain(_) => None,
                     },
@@ -1323,6 +1405,15 @@ impl Session {
         self.ctx.metrics.accepted.inc();
         #[allow(clippy::cast_precision_loss)]
         self.ctx.metrics.message_size.observe(size as f64);
+        for r in &tx.rcpts {
+            if r.targets.iter().any(|t| matches!(t, Target::Plain(_))) {
+                let reason = if r.system { "system" } else { "no_target" };
+                inc(&self.ctx.metrics.default_target, &[("reason", reason)]);
+                if !r.system {
+                    warn!(kind = kind::FALLBACK, rcpt = %r.hash, "neither the alias nor its owner has a target; sent to default_target");
+                }
+            }
+        }
         let mut seen = std::collections::HashSet::new();
         for r in tx.rcpts.iter().filter(|r| !r.system) {
             if !seen.insert(r.alias_email.clone()) {
@@ -1375,6 +1466,19 @@ pub async fn fuzz_session(parts: &crate::run::Parts, input: &[u8]) {
         }
     };
     tokio::join!(feed, drain, serve);
+}
+
+/// Whether a sender is written without quotes (RFC 5321's atoms and dots, or non-ASCII) at a domain
+/// or an address literal.
+///
+/// Only unquoted local parts are supported. That's deliberate, though RFC 5321 allows quoted ones.
+fn plain_sender(address: &str) -> bool {
+    let (local, domain) = address.rsplit_once('@').unwrap_or((address, ""));
+    let only = |s: &str, more: &str| {
+        s.chars()
+            .all(|c| !c.is_ascii() || c.is_ascii_alphanumeric() || more.contains(c))
+    };
+    only(local, "!#$%&'*+-/=?^_`{|}~.") && only(domain, "-._:[]")
 }
 
 #[cfg(test)]

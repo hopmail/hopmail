@@ -3,21 +3,21 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.6"
 edition = "2024"
 # The oldest Rust every crate builds with. rust-toolchain.toml floats on stable; this is checked by
 # `mise run msrv` and only moves when a dependency or language feature needs it.
 rust-version = "1.98"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/justin13888/hopmail"
+repository = "https://github.com/hopmail/hopmail"
 authors = ["Justin Chung"]
 keywords = ["smtp", "email", "mx", "encryption", "relay"]
 categories = ["email", "network-programming"]
 
 [workspace.dependencies]
-hopmail-core = { path = "crates/hopmail-core", version = "=0.1.0-alpha.2" }
-hopmail-relay = { path = "crates/hopmail-relay", version = "=0.1.0-alpha.2" }
-hopmail-drain = { path = "crates/hopmail-drain", version = "=0.1.0-alpha.2" }
+hopmail-core = { path = "crates/hopmail-core", version = "=0.1.0-alpha.6" }
+hopmail-relay = { path = "crates/hopmail-relay", version = "=0.1.0-alpha.6" }
+hopmail-drain = { path = "crates/hopmail-drain", version = "=0.1.0-alpha.6" }
 
 age = { version = "=0.13.0", default-features = false, features = ["async"] }
 age-core = "0.13"
@@ -39,6 +39,7 @@ kynos = { version = "0.6.2", default-features = false, features = [
   "cookie",
   "assets",
 ] }
+mail-parser = { version = "1.0.6", default-features = false }
 mail-auth = { version = "0.16", default-features = false, features = ["aws-lc-rs", "dns-hickory", "arc"] }
 opentelemetry = "0.33"
 opentelemetry-otlp = { version = "0.33", default-features = false, features = [

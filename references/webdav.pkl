@@ -1,0 +1,100 @@
+amends "Spec.pkl"
+
+area = "webdav"
+
+checked = "2026-12-30"
+
+specs {
+  ["rfc3253"] {
+    title = "Versioning Extensions to WebDAV (Web Distributed Authoring and Versioning)"
+    status = "Proposed Standard"
+    date = "2002-03"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc3253.txt"
+    sha256 = "82b84e08eff50b7688db8919c6344b8402b9282b80e399149f64a422d8716246"
+    file = "webdav/rfc3253.txt"
+  }
+  ["rfc3744"] {
+    title = "Web Distributed Authoring and Versioning (WebDAV) Access Control Protocol"
+    status = "Proposed Standard"
+    date = "2004-05"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc3744.txt"
+    sha256 = "7b6caed842bce2e2c8278aba5bce6a027dd2b2a0a718301d8c7f7069236f7959"
+    file = "webdav/rfc3744.txt"
+  }
+  ["rfc4918"] {
+    title = "HTTP Extensions for Web Distributed Authoring and Versioning (WebDAV)"
+    status = "Proposed Standard"
+    date = "2007-06"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc4918.txt"
+    sha256 = "619ad705b4c0e26af2d0652bb48ca1fa9bd080546993d46730d604b9fe2bdf25"
+    file = "webdav/rfc4918.txt"
+    updatedBy { "rfc5689" }
+    obsoletes { "rfc2518" }
+  }
+  ["rfc5397"] {
+    title = "WebDAV Current Principal Extension"
+    status = "Proposed Standard"
+    date = "2008-12"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc5397.txt"
+    sha256 = "d78af2fe387dbc2fde9711dbdb2c1c80a8e30c14030d3b84fd2918652397f8c4"
+    file = "webdav/rfc5397.txt"
+  }
+  ["rfc5689"] {
+    title = "Extended MKCOL for Web Distributed Authoring and Versioning (WebDAV)"
+    status = "Proposed Standard"
+    date = "2009-09"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc5689.txt"
+    sha256 = "37980dea6815566ef89c8caf459efa78601a87307f4bbb296067ef4ae9f5c48e"
+    file = "webdav/rfc5689.txt"
+  }
+  ["rfc6578"] {
+    title = "Collection Synchronization for Web Distributed Authoring and Versioning (WebDAV)"
+    status = "Proposed Standard"
+    date = "2012-03"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc6578.txt"
+    sha256 = "6e35526de9f4c33e43ca54e19cd64806ed50aec1743a72263f59f1b5f9237185"
+    file = "webdav/rfc6578.txt"
+  }
+  ["rfc6764"] {
+    title = "Locating Services for Calendaring Extensions to WebDAV (CalDAV) and vCard Extensions to WebDAV (CardDAV)"
+    status = "Proposed Standard"
+    date = "2013-02"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc6764.txt"
+    sha256 = "f9ad57d7a9c734ac833da6ef97e3e001cb98a612602cac561fbf3d1c592f104f"
+    file = "webdav/rfc6764.txt"
+  }
+  ["rfc5995"] {
+    title = "Using POST to Add Members to Web Distributed Authoring and Versioning (WebDAV) Collections"
+    status = "Proposed Standard"
+    date = "2010-09"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc5995.txt"
+    sha256 = "f6ae6fe6b6c2b89dfb0880d71fef55d2664f87ddbc7b00d2425bced5a8bf6b35"
+    file = "webdav/rfc5995.txt"
+  }
+  ["rfc8144"] {
+    title = "Use of the Prefer Header Field in Web Distributed Authoring and Versioning (WebDAV)"
+    status = "Proposed Standard"
+    date = "2017-04"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc8144.txt"
+    sha256 = "94783f18336fee8fc830af3e930180aaa3a3dce597fe3eb8b0d4561abb607e0a"
+    file = "webdav/rfc8144.txt"
+  }
+  ["caldav-ctag"] {
+    title = "Calendar Collection Entity Tag (CTag) in CalDAV"
+    status = "Vendor extension"
+    date = "2007-05"
+    level = "recommended"
+    source = "https://raw.githubusercontent.com/apple/ccs-calendarserver/13c706b985fb728b9aab42dc0fef85aae21921c3/doc/Extensions/caldav-ctag.txt"
+    sha256 = "c2ab7ff4518ef2fe3fbef0d58d32b3f019014dcd2dc5deed6593f2f7a8ae0560"
+    file = "webdav/caldav-ctag.txt"
+  }
+}

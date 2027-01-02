@@ -1,0 +1,144 @@
+amends "Spec.pkl"
+
+area = "jmap"
+
+checked = "2026-12-30"
+
+specs {
+  ["rfc8620"] {
+    title = "The JSON Meta Application Protocol (JMAP)"
+    status = "Proposed Standard"
+    date = "2019-07"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc8620.txt"
+    sha256 = "2faef52947b75a4a624154ae6bde930688c1a2f122f05925273c7d8a9a85cd25"
+    file = "jmap/rfc8620.txt"
+    updatedBy { "rfc9404"; "rfc9670" }
+  }
+  ["rfc8621"] {
+    title = "The JSON Meta Application Protocol (JMAP) for Mail"
+    status = "Proposed Standard"
+    date = "2019-08"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc8621.txt"
+    sha256 = "2d805f15d6cc3ac4d90dbdce69c81591deadfc35d2e2927f89fb45db0efecc31"
+    file = "jmap/rfc8621.txt"
+  }
+  ["rfc9404"] {
+    title = "JSON Meta Application Protocol (JMAP) Blob Management Extension"
+    status = "Proposed Standard"
+    date = "2023-08"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc9404.txt"
+    sha256 = "a6bd3c4bc32ef0bea114246ef33bee6ae12458ad3b7f763d22e437ff7ffcd5bb"
+    file = "jmap/rfc9404.txt"
+  }
+  ["rfc9610"] {
+    title = "JSON Meta Application Protocol (JMAP) for Contacts"
+    status = "Proposed Standard"
+    date = "2024-12"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc9610.txt"
+    sha256 = "e4d31007a25639f196455ca2fece2b1964fa6f99af877414e6d979319a9d0b06"
+    file = "jmap/rfc9610.txt"
+  }
+  ["rfc9670"] {
+    title = "JSON Meta Application Protocol (JMAP) Sharing"
+    status = "Proposed Standard"
+    date = "2024-11"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc9670.txt"
+    sha256 = "fd7efd8f7fb359d859a5e25ab895aceb255744dfa29a9c0da04812b12692020e"
+    file = "jmap/rfc9670.txt"
+  }
+  ["draft-ietf-jmap-calendars-36"] {
+    title = "JSON Meta Application Protocol (JMAP) for Calendars"
+    status = "Draft (RFC Editor queue)"
+    date = "2027-06"
+    level = "required"
+    source = "https://www.ietf.org/archive/id/draft-ietf-jmap-calendars-36.txt"
+    sha256 = "49e74c33ee909858c64f063999e28db3ff2dcbb161d77ba3d6aa93da89323745"
+    file = "jmap/draft-ietf-jmap-calendars-36.txt"
+  }
+  ["rfc8030"] {
+    title = "Generic Event Delivery Using HTTP Push"
+    status = "Proposed Standard"
+    date = "2016-12"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc8030.txt"
+    sha256 = "bc8b9646c153e2d1ac79b35e1d8850a92608fabf6fae8a54b223dc39791a0e13"
+    file = "jmap/rfc8030.txt"
+  }
+  ["rfc8291"] {
+    title = "Message Encryption for Web Push"
+    status = "Proposed Standard"
+    date = "2017-11"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc8291.txt"
+    sha256 = "d7130962cbe0940465ca375a9fcecfaaa33afb0febd71dd58e2712502fdc0504"
+    file = "jmap/rfc8291.txt"
+  }
+  ["rfc8292"] {
+    title = "Voluntary Application Server Identification (VAPID) for Web Push"
+    status = "Proposed Standard"
+    date = "2017-11"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc8292.txt"
+    sha256 = "2165418a7737a041133d3bb51caf1b5eb0421a19bf1e2ce847c0d6bc9fd49b04"
+    file = "jmap/rfc8292.txt"
+  }
+  ["rfc8887"] {
+    title = "A JSON Meta Application Protocol (JMAP) Subprotocol for WebSocket"
+    status = "Proposed Standard"
+    date = "2020-08"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc8887.txt"
+    sha256 = "7469e519e16cecfb505c9c250aaf8589edd9ea8107e9fe890e00cf158ac5f4c0"
+    file = "jmap/rfc8887.txt"
+  }
+  ["rfc9425"] {
+    title = "JSON Meta Application Protocol (JMAP) for Quotas"
+    status = "Proposed Standard"
+    date = "2023-06"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc9425.txt"
+    sha256 = "b0d451aad013944d2bfdf1a39fce6403286b62f2f3a7169472ee727e12683858"
+    file = "jmap/rfc9425.txt"
+  }
+  ["rfc9661"] {
+    title = "The JSON Meta Application Protocol (JMAP) for Sieve Scripts"
+    status = "Proposed Standard"
+    date = "2024-09"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc9661.txt"
+    sha256 = "6a17ee879b8a4e0c611389dc493f53affd373560eeecb65245a8f68976124a72"
+    file = "jmap/rfc9661.txt"
+  }
+  ["rfc9749"] {
+    title = "Use of Voluntary Application Server Identification (VAPID) in JSON Meta Application Protocol (JMAP) Web Push"
+    status = "Proposed Standard"
+    date = "2025-03"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc9749.txt"
+    sha256 = "1ea5e855643e9654dbff38b6d4e41a621f4427423b55b04a9977e1ce6495bc48"
+    file = "jmap/rfc9749.txt"
+  }
+  ["rfc9007"] {
+    title = "Handling Message Disposition Notification with the JSON Meta Application Protocol (JMAP)"
+    status = "Proposed Standard"
+    date = "2021-03"
+    level = "optional"
+    source = "https://www.rfc-editor.org/rfc/rfc9007.txt"
+    sha256 = "a6d5ad6d3dddf6ceafe25aca8b13fb95b57fcfdaf1f5b83c4d525958d9c5d503"
+    file = "jmap/rfc9007.txt"
+  }
+  ["draft-ietf-jmap-emailpush-06"] {
+    title = "JSON Meta Application Protocol (JMAP) Email Delivery Push Notifications"
+    status = "Draft (working group)"
+    date = "2026-12"
+    level = "optional"
+    source = "https://www.ietf.org/archive/id/draft-ietf-jmap-emailpush-06.txt"
+    sha256 = "12286067bb9311e71e5779c26f4ca66d47e352e72e07a05d117117563a594336"
+    file = "jmap/draft-ietf-jmap-emailpush-06.txt"
+  }
+}

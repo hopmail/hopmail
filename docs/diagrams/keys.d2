@@ -1,0 +1,27 @@
+# Who can open what.
+...@_style
+direction: down
+offline: "Offline" {
+  class: zone
+  rec: "Recovery key" {class: secret}
+}
+mount: "Secret mount" {
+  class: zone
+  root: "Root key" {class: secret}
+}
+vol: "Volume, all sealed" {
+  class: zone
+  recf: "recovery\nroot key, sealed" {class: file}
+  ring: "keyring\nevery account key, by epoch" {class: file}
+  obj: "objects" {class: file}
+  jrn: "journals" {class: file}
+  idx: "index" {class: file}
+}
+acct: "Account key\none per epoch, in memory" {class: secret}
+offline.rec -> vol.recf: opens
+vol.recf -> mount.root: yields {style.stroke-dash: 3}
+mount.root -> vol.ring: opens
+vol.ring -> acct: yields
+acct -> vol.obj: "HKDF, per object"
+acct -> vol.jrn: "HKDF, per segment"
+acct -> vol.idx: "HKDF"

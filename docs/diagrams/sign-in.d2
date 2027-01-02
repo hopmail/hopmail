@@ -1,0 +1,14 @@
+# Two ways in, one source of truth.
+...@_style
+direction: down
+modern: "Clients that speak OpenID Connect\nJMAP · web · Android · Thunderbird mail" {class: external}
+legacy: "Clients that take a password\nApple · CalDAV · CardDAV" {class: external}
+browser: "Any browser, once per device" {class: external}
+idp: "Identity provider\npeople · groups · multi-factor" {class: secret}
+store: "Store\nchecks every credential" {class: trusted}
+modern -> idp: "1 · sign in"
+modern -> store: "2 · access token, 5 min"
+browser -> idp: "1 · sign in"
+browser -> store: "2 · make an app password"
+legacy -> store: "3 · app password"
+store -> idp: "still valid?\nevery 15 min" {style.stroke-dash: 3}

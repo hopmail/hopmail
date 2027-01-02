@@ -1,7 +1,7 @@
 //! The configuration files: the relay's (`[relay]`) and the drain's (`[drain]`), each with
 //! `[log]` and `[telemetry]`.
 //!
-//! Every key is documented here and in the README's configuration reference. Unknown keys are an
+//! Every key is documented here and in docs/operate. Unknown keys are an
 //! error, so a typo can't silently fall back to a default. Paths are taken as written; relative
 //! paths resolve against the working directory.
 
@@ -171,6 +171,13 @@ impl RelayConfig {
         if q.domains.is_empty() {
             return bad("relay.domains is empty; list the domains hopmail answers for".into());
         }
+        if let Some(d) = q
+            .alias_domains
+            .iter()
+            .find(|a| !q.domains.iter().any(|d| d.eq_ignore_ascii_case(a)))
+        {
+            return bad(format!("relay.alias_domains: `{d}` isn't in relay.domains"));
+        }
         if q.directory_key_file.starts_with(&q.data_dir) {
             return bad("relay.directory_key_file must be outside data_dir, so a copy of data_dir alone can't test addresses against the directory".into());
         }
@@ -243,8 +250,28 @@ impl DrainConfig {
         if d.deliver.lmtp.is_some() == d.deliver.smtp.is_some() {
             return bad("drain.deliver needs exactly one of `lmtp` or `smtp`".into());
         }
+        if let Some(f) = &d.deliver.fallback
+            && !is_address(f)
+        {
+            return bad("drain.deliver.fallback isn't one address".into());
+        }
+        if d.refused_max.is_some() && d.deliver.fallback.is_none() {
+            return bad(
+                "drain.refused_max needs drain.deliver.fallback, which gets the notices".into(),
+            );
+        }
         Ok(())
     }
+}
+
+/// Whether `s` is one plain address: something, `@`, something, and nothing that could end the
+/// SMTP command it goes into.
+fn is_address(s: &str) -> bool {
+    s.rsplit_once('@')
+        .is_some_and(|(l, d)| !l.is_empty() && !d.is_empty())
+        && !s
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '<' || c == '>')
 }
 
 /// Why a config file was refused.
@@ -332,6 +359,12 @@ pub struct RelayConfig {
     /// Domains hopmail answers for. Aliases live in these; the first is the default for
     /// generated ones. `postmaster@` each of them (and `hostname`) is always accepted.
     pub domains: Vec<String>,
+    /// Which of `domains` users may make aliases in, through every API and the web UI; the first
+    /// is the default for generated ones. All of `domains` if empty. An admin's
+    /// `hopmail-relay alias add` may still use any of `domains`, and aliases that exist on the
+    /// others keep delivering.
+    #[serde(default)]
+    pub alias_domains: Vec<String>,
     /// SMTP listen address.
     #[serde(default = "default_smtp_listen")]
     pub listen: SocketAddr,
@@ -556,6 +589,9 @@ pub struct AuthConfig {
     pub resolver: String,
     /// Refuse (550) mail whose DMARC result is `fail` under a `p=reject` policy.
     pub enforce_dmarc_reject: bool,
+    /// Refuse (550) mail whose From doesn't name exactly one valid author domain, or that mail
+    /// programs could read differently. Off, such mail is taken, and DMARC judges what it can.
+    pub enforce_single_from_domain: bool,
 }
 
 impl Default for AuthConfig {
@@ -563,6 +599,7 @@ impl Default for AuthConfig {
         Self {
             resolver: "system".into(),
             enforce_dmarc_reject: true,
+            enforce_single_from_domain: true,
         }
     }
 }
@@ -857,6 +894,25 @@ pub struct DrainConfig {
     /// Wait after downstream defers a message, doubling with each attempt up to an hour.
     #[serde(default = "default_retry")]
     pub retry_interval: Span,
+    /// How long downstream may defer one message (`4xx`) before that counts as refusing it for good,
+    /// so that it goes to `deliver.fallback`. Only time in which the same mailbox took other mail
+    /// counts, so an outage never does, nor does a reply that it's full. Once messages deferred three
+    /// times or more take more than `deferred_room` together, one more deferral is enough.
+    #[serde(default = "default_deferred_max")]
+    pub deferred_max: Span,
+    /// How long downstream may answer one message with `4xx` in all, whatever else it takes and
+    /// whatever the reason, before one more counts as refusing it. So no message is retried for
+    /// ever, also when its mailbox gets no other mail or stays full. Time in which downstream
+    /// couldn't be reached doesn't count.
+    #[serde(default = "default_deferred_limit")]
+    pub deferred_limit: Span,
+    /// See `deferred_max`. Bounds the space used.
+    #[serde(default = "default_deferred_room")]
+    pub deferred_room: ByteSize,
+    /// How much mail refused for good, in every form and by `deliver.fallback` too, may stay in
+    /// custody. The next such message is deleted, once the fallback mailbox has taken a notice
+    /// saying whose it was. Unset, there is no limit.
+    pub refused_max: Option<ByteSize>,
     /// The largest message the relay accepts (its `limits.max_message_size`). A sealed message
     /// too large for it is rejected, and memory is sized from it.
     #[serde(default = "default_max_message_size")]
@@ -864,6 +920,19 @@ pub struct DrainConfig {
     /// Header added to messages for `disabled` aliases, so the mail server files them as junk.
     #[serde(default = "default_junk_header")]
     pub junk_header: String,
+}
+
+fn default_deferred_max() -> Span {
+    Span(std::time::Duration::from_hours(24))
+}
+
+/// What ordinary mail servers take before they give up (RFC 5321, 4.5.4.1: 4 to 5 days).
+fn default_deferred_limit() -> Span {
+    Span(std::time::Duration::from_hours(5 * 24))
+}
+
+fn default_deferred_room() -> ByteSize {
+    ByteSize(256 << 20)
 }
 
 fn default_concurrency() -> u32 {
@@ -963,6 +1032,10 @@ pub struct Deliver {
     /// Name in LHLO/EHLO.
     #[serde(default = "default_helo")]
     pub helo: String,
+    /// A mailbox for mail downstream refuses for good (`5xx`), so it stays readable: delivered
+    /// there instead, with the refusal's codes in `X-Hopmail-Fallback`, and warned about. Unset,
+    /// or if this mailbox refuses too, the message stays in custody.
+    pub fallback: Option<String>,
     /// Extra headers to add to every message, `Name: value`.
     #[serde(default)]
     pub add_headers: BTreeMap<String, String>,
@@ -993,6 +1066,45 @@ mod tests {
 
     const RELAY: &str = include_str!("../../../examples/relay.toml");
     const DRAIN: &str = include_str!("../../../examples/drain.toml");
+
+    #[test]
+    fn the_fallback_is_one_address() {
+        let with = |v: &str| {
+            DrainFile::parse(&DRAIN.replacen(
+                "deliver = { ",
+                &format!("deliver = {{ fallback = \"{v}\", "),
+                1,
+            ))
+        };
+        let ok = with("fallback@mail.test").unwrap();
+        assert_eq!(
+            ok.drain.deliver.fallback.as_deref(),
+            Some("fallback@mail.test")
+        );
+        for v in ["fallback", "@mail.test", "a@b c@d", "a@b>"] {
+            assert!(with(v).is_err(), "{v}");
+        }
+        let limited = |s: &str| s.replacen("[drain]\n", "[drain]\nrefused_max = \"1GiB\"\n", 1);
+        assert!(
+            DrainFile::parse(&limited(DRAIN)).is_err(),
+            "nowhere for the notices"
+        );
+    }
+
+    #[test]
+    fn alias_domains_are_served_domains() {
+        let with = |v: &str| {
+            RELAY.replacen(
+                "\ndomains =",
+                &format!("\nalias_domains = {v}\ndomains ="),
+                1,
+            )
+        };
+        let first = RelayFile::parse(RELAY).unwrap().relay.domains[0].to_uppercase();
+        assert!(RelayFile::parse(&with(&format!("[\"{first}\"]"))).is_ok());
+        let e = RelayFile::parse(&with("[\"elsewhere.test\"]")).unwrap_err();
+        assert!(e.to_string().contains("alias_domains"), "{e}");
+    }
 
     #[test]
     fn example_configs_are_valid() {

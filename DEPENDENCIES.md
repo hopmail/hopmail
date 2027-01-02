@@ -9,7 +9,7 @@ advisories, crates.io only). A crate counts as vetted when an audit imported fro
 the Bytecode Alliance, ISRG, Zcash or Embark covers it, or its publisher is trusted here. The trust
 rule: at least two of those organisations already trust the publisher, or the publisher maintains
 the crate's project (rustls, tokio, RustCrypto, Stalwart, age, hickory) or is this project's owner
-(kynos). Everything else is listed as an exemption, the review backlog; STABILIZATION.md says when
+(kynos). Everything else is listed as an exemption, the review backlog; docs/operate/stabilization.md says when
 it must be empty.
 
 Web packages install through pnpm, which refuses releases younger than a week
@@ -31,6 +31,7 @@ Web packages install through pnpm, which refuses releases younger than a week
 | kynos | Every HTTP server and its OpenAPI 3.1 document; conformance tests | The owner's framework: one place for routes, schemas and the spec, which CI diffs | trusted |
 | landlock | The Landlock sandbox each binary puts itself in at startup (Linux) | By Landlock's own maintainers; best-effort across kernel versions, safe API | exempt |
 | mail-auth | SPF, DKIM, DMARC, ARC | The only complete Rust implementation; Stalwart's, in production there | trusted |
+| mail-parser | Tests only: what a mail program reads in From | Already in the graph through mail-auth | trusted |
 | opentelemetry | Traces, behind the `otlp` feature | The reference API | exempt |
 | opentelemetry-otlp | OTLP export | The reference exporter | exempt |
 | opentelemetry_sdk | Span processing and sampling | The reference SDK | exempt |
@@ -71,7 +72,7 @@ Web packages install through pnpm, which refuses releases younger than a week
 | ring | Crypto provider | No ML-KEM |
 | sequoia-openpgp | Sealing | LGPL; OpenPGP's surface is far larger than needed |
 | hpke | Sealing | No streaming format; age is one |
-| openidconnect | Sign-in | Large graph for one flow; the code flow with PKCE is ~500 lines, with ID token checks per OIDC Core §3.1.3.7 (SECURITY.md) |
+| openidconnect | Sign-in | Large graph for one flow; the code flow with PKCE is ~500 lines, with ID token checks per OIDC Core §3.1.3.7 (docs/operate/relay-security.md) |
 | figment | Config | Unmaintained |
 | rustls-pemfile | PEM | Unmaintained (RUSTSEC-2025-0134); rustls-pki-types parses PEM |
 | s2n-quic, quiche | The link | s2n-quic brings its own TLS stack or OpenSSL; quiche is C-shaped (BoringSSL, callbacks). quinn runs on the rustls already here |

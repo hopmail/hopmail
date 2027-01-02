@@ -16,6 +16,7 @@ pub fn now_ms() -> Millis {
             .map_or(0, |d| d.as_millis()),
     )
     .unwrap_or(i64::MAX)
+    .saturating_add(hopmail_core::crash::clock_step_ms())
 }
 
 /// RFC 3339 for a [`Millis`] timestamp, UTC, second precision.
@@ -56,6 +57,19 @@ pub struct User {
     pub chosen_alias_limit: u32,
     /// When the user first appeared.
     pub created_at: Millis,
+}
+
+/// An admin's word that one user may manage another's aliases, from the web UI only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Delegation {
+    /// Whose aliases.
+    pub owner: String,
+    /// Who may manage them.
+    pub delegate: String,
+    /// The admin's user id, or `control socket`.
+    pub granted_by: String,
+    /// When.
+    pub granted_at: Millis,
 }
 
 /// A user's account key: an age hybrid (post-quantum) keypair made in their browser. The relay
@@ -137,6 +151,10 @@ pub struct Alias {
     /// the address was shown once and is gone.
     #[serde(default)]
     pub sealed_email: Option<String>,
+    /// The address sealed to each delegate's account key, by delegate id: a copy each, for the
+    /// delegates the owner had when the alias was made, removed with the delegation.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub delegate_emails: std::collections::BTreeMap<String, String>,
     /// The owning [`User::id`].
     pub owner: String,
     /// `direct`, `system`, or the name of a configured handoff class.
@@ -166,6 +184,10 @@ pub struct Alias {
     /// Overrides the owner's target; sealed to the drain's keys, like the note.
     #[serde(default)]
     pub sealed_target: Option<String>,
+    /// More inboxes besides `sealed_target`, each sealed on its own, so the drain delivers to and
+    /// records each one separately. Empty unless `sealed_target` is set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_sealed_targets: Vec<String>,
     /// `forDomain`, `description` and `url`, sealed to the drain's keys (base64 of the sealed
     /// JSON). The queue can't read it back.
     pub sealed_note: Option<String>,
@@ -175,6 +197,13 @@ pub struct Alias {
     /// Sequence number at creation.
     #[serde(default)]
     pub created_seq: u64,
+}
+
+impl Alias {
+    /// Every sealed target the alias has of its own.
+    pub fn sealed_targets(&self) -> impl Iterator<Item = &String> {
+        self.sealed_target.iter().chain(&self.extra_sealed_targets)
+    }
 }
 
 /// What an API token may do.

@@ -1,0 +1,363 @@
+amends "Spec.pkl"
+
+area = "imap"
+
+checked = "2026-12-30"
+
+specs {
+  ["rfc2177"] {
+    title = "IMAP4 IDLE command"
+    status = "Proposed Standard"
+    date = "1997-06"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc2177.txt"
+    sha256 = "600c02aeddb4dc47618700797b2293115d077404ce1781990fdad1a88597d8d2"
+    file = "imap/rfc2177.txt"
+  }
+  ["rfc2342"] {
+    title = "IMAP4 Namespace"
+    status = "Proposed Standard"
+    date = "1998-05"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc2342.txt"
+    sha256 = "6023278a88e94a0b1a530b1e7a14a37e89699b07d7ba65e3bfe45dd276d56aab"
+    file = "imap/rfc2342.txt"
+    updatedBy { "rfc4466" }
+  }
+  ["rfc2971"] {
+    title = "IMAP4 ID extension"
+    status = "Proposed Standard"
+    date = "2000-10"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc2971.txt"
+    sha256 = "e951146a2ad39f55a6507fa6616edc101fa4a1ab3ff4c6a9b86a4de7eb019dac"
+    file = "imap/rfc2971.txt"
+  }
+  ["rfc3501"] {
+    title = "INTERNET MESSAGE ACCESS PROTOCOL - VERSION 4rev1"
+    status = "Proposed Standard"
+    date = "2003-03"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc3501.txt"
+    sha256 = "4437974dde85859f2391f32215295e7b20ce157c3bd2adbe7e5b443e990f15cf"
+    file = "imap/rfc3501.txt"
+    updatedBy { "rfc4466"; "rfc4469"; "rfc4551"; "rfc5032"; "rfc5182"; "rfc5738"; "rfc6186"; "rfc6858"; "rfc7817"; "rfc8314"; "rfc8437"; "rfc8474"; "rfc8996" }
+    obsoletes { "rfc2060" }
+    keptBecause = "Apple Mail documents IMAP4rev1 only"
+  }
+  ["rfc3691"] {
+    title = "Internet Message Access Protocol (IMAP) UNSELECT command"
+    status = "Proposed Standard"
+    date = "2004-02"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc3691.txt"
+    sha256 = "2d3527e0d7cb70a3877f77685d487eed5044671197fd5f437be4f7a540dd958b"
+    file = "imap/rfc3691.txt"
+  }
+  ["rfc4315"] {
+    title = "Internet Message Access Protocol (IMAP) - UIDPLUS extension"
+    status = "Proposed Standard"
+    date = "2005-12"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc4315.txt"
+    sha256 = "4ce974eeaa9110752c7f803ee16bb1c39bd84a2f836a68e413cecbb4c61fa805"
+    file = "imap/rfc4315.txt"
+    obsoletes { "rfc2359" }
+  }
+  ["rfc4731"] {
+    title = "IMAP4 Extension to SEARCH Command for Controlling What Kind of Information Is Returned"
+    status = "Proposed Standard"
+    date = "2006-11"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc4731.txt"
+    sha256 = "e5fad166cf955ab1420a57db02cef70eefe15e6db55f80f8fb99067bfb55facd"
+    file = "imap/rfc4731.txt"
+    updatedBy { "rfc9394" }
+  }
+  ["rfc4959"] {
+    title = "IMAP Extension for Simple Authentication and Security Layer (SASL) Initial Client Response"
+    status = "Proposed Standard"
+    date = "2007-09"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc4959.txt"
+    sha256 = "22a39f041118aec0cb7b5f879ccba9cc146081c5c138768b79bbd4e798ac44b8"
+    file = "imap/rfc4959.txt"
+  }
+  ["rfc5161"] {
+    title = "The IMAP ENABLE Extension"
+    status = "Proposed Standard"
+    date = "2008-03"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc5161.txt"
+    sha256 = "a8a34b3442e20ac21336e32a418828c21e24c253ca5d1706d9a0019e8f1301e3"
+    file = "imap/rfc5161.txt"
+  }
+  ["rfc5182"] {
+    title = "IMAP Extension for Referencing the Last SEARCH Result"
+    status = "Proposed Standard"
+    date = "2008-03"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc5182.txt"
+    sha256 = "449a1a747d75a37cbcf01e099e32357ed24d13bdbeb91f1df7ca667717afff6a"
+    file = "imap/rfc5182.txt"
+  }
+  ["rfc5258"] {
+    title = "Internet Message Access Protocol version 4 - LIST Command Extensions"
+    status = "Proposed Standard"
+    date = "2008-06"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc5258.txt"
+    sha256 = "9ec84900ac85244a0ec0d530fc704349737570ffaaada7b20e78725714bccb02"
+    file = "imap/rfc5258.txt"
+  }
+  ["rfc5819"] {
+    title = "IMAP4 Extension for Returning STATUS Information in Extended LIST"
+    status = "Proposed Standard"
+    date = "2010-03"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc5819.txt"
+    sha256 = "7cecc3c6f63e70e872a2cc62888ecfdb5f701f11b339bb4c81e8ad40759de63a"
+    file = "imap/rfc5819.txt"
+  }
+  ["rfc6154"] {
+    title = "IMAP LIST Extension for Special-Use Mailboxes"
+    status = "Proposed Standard"
+    date = "2011-03"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc6154.txt"
+    sha256 = "c5908ee88071617d19fc847b947b149a58fb2d65366f6c800683c5b8bc3cfc0f"
+    file = "imap/rfc6154.txt"
+  }
+  ["rfc6851"] {
+    title = "Internet Message Access Protocol (IMAP) - MOVE Extension"
+    status = "Proposed Standard"
+    date = "2013-01"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc6851.txt"
+    sha256 = "c4d5c0a7297ae1d23982ceb8422ddae8275483c4fef7e5db56edc46e55608290"
+    file = "imap/rfc6851.txt"
+  }
+  ["rfc7162"] {
+    title = "IMAP Extensions: Quick Flag Changes Resynchronization (CONDSTORE) and Quick Mailbox Resynchronization (QRESYNC)"
+    status = "Proposed Standard"
+    date = "2014-05"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc7162.txt"
+    sha256 = "7a393f4e9fc75e972cfcc4a921d51f1a0f4a186d15ef91577a14c939d010c3f6"
+    file = "imap/rfc7162.txt"
+    obsoletes { "rfc4551"; "rfc5162" }
+  }
+  ["rfc7888"] {
+    title = "IMAP4 Non-synchronizing Literals"
+    status = "Proposed Standard"
+    date = "2016-05"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc7888.txt"
+    sha256 = "62e676eeece48d072ab1e2049613357ef47e7a9f3fb52163f27eece0d7d95b15"
+    file = "imap/rfc7888.txt"
+    obsoletes { "rfc2088" }
+  }
+  ["rfc9051"] {
+    title = "Internet Message Access Protocol (IMAP) - Version 4rev2"
+    status = "Proposed Standard"
+    date = "2021-08"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc9051.txt"
+    sha256 = "acf52a50eb748ea21b5ffdcb31c761d3fbba6242d53d4f53c2555de039c5c3cf"
+    file = "imap/rfc9051.txt"
+    obsoletes { "rfc3501" }
+  }
+  ["rfc3516"] {
+    title = "IMAP4 Binary Content Extension"
+    status = "Proposed Standard"
+    date = "2003-04"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc3516.txt"
+    sha256 = "53b70a42caba0863cdd4e054a097acd6a073261eef5c2f0585670e318c35bc00"
+    file = "imap/rfc3516.txt"
+    updatedBy { "rfc4466" }
+  }
+  ["rfc4978"] {
+    title = "The IMAP COMPRESS Extension"
+    status = "Proposed Standard"
+    date = "2007-08"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc4978.txt"
+    sha256 = "38bb16ae700e114619a2c0ecdb26a285a7ae27141e65aa515920ed72c1519c67"
+    file = "imap/rfc4978.txt"
+  }
+  ["rfc5530"] {
+    title = "IMAP Response Codes"
+    status = "Proposed Standard"
+    date = "2009-05"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc5530.txt"
+    sha256 = "682e69deaf88e79e3f6da73d985bf8b1325fa1d5ef4946033836a9ba07d54d3a"
+    file = "imap/rfc5530.txt"
+  }
+  ["rfc7889"] {
+    title = "The IMAP APPENDLIMIT Extension"
+    status = "Proposed Standard"
+    date = "2016-05"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc7889.txt"
+    sha256 = "31802a849f5e000ec3af5f85bea222698209597cded807fefd4904777a667869"
+    file = "imap/rfc7889.txt"
+  }
+  ["rfc8438"] {
+    title = "IMAP Extension for STATUS=SIZE"
+    status = "Proposed Standard"
+    date = "2018-08"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc8438.txt"
+    sha256 = "36432e42934250b81f19e2c7f529decc66508dcbfad19a3225654c4a375673f1"
+    file = "imap/rfc8438.txt"
+  }
+  ["rfc8457"] {
+    title = "IMAP \"$Important\" Keyword and \"\\Important\" Special-Use Attribute"
+    status = "Proposed Standard"
+    date = "2018-09"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc8457.txt"
+    sha256 = "b44fd38071dc2804d5d69d65be33f76f894ca9e4d1ca82f3a729966d9c1bdfc6"
+    file = "imap/rfc8457.txt"
+  }
+  ["rfc8474"] {
+    title = "IMAP Extension for Object Identifiers"
+    status = "Proposed Standard"
+    date = "2018-09"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc8474.txt"
+    sha256 = "a5f7b850f3b222805030aa1bbce800272fe1e173c8a322d49638e75a789782a4"
+    file = "imap/rfc8474.txt"
+  }
+  ["rfc8508"] {
+    title = "IMAP REPLACE Extension"
+    status = "Proposed Standard"
+    date = "2019-01"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc8508.txt"
+    sha256 = "a11bf5c39644321793a8c141018f45f2270cd8c2253b66787f12a62fc3501c8d"
+    file = "imap/rfc8508.txt"
+  }
+  ["rfc9208"] {
+    title = "IMAP QUOTA Extension"
+    status = "Proposed Standard"
+    date = "2022-03"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc9208.txt"
+    sha256 = "2269602b72ef0c22e86cfb720ba831053b9cbe6d0d365f3e2d21b8f5557fa06f"
+    file = "imap/rfc9208.txt"
+    obsoletes { "rfc2087" }
+  }
+  ["rfc9394"] {
+    title = "IMAP PARTIAL Extension for Paged SEARCH and FETCH"
+    status = "Proposed Standard"
+    date = "2023-06"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc9394.txt"
+    sha256 = "95ebae08d41426dd4e57cfa2ad064c13385a5ebc69aa4e3efa0fa7c89108442a"
+    file = "imap/rfc9394.txt"
+  }
+  ["rfc9586"] {
+    title = "IMAP Extension for Using and Returning Unique Identifiers (UIDs) Only"
+    status = "Experimental"
+    date = "2024-05"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc9586.txt"
+    sha256 = "eb87084520a3dd022b2ef8fc6057231702d4afb538e9b20bfcf677859416b194"
+    file = "imap/rfc9586.txt"
+  }
+  ["rfc9698"] {
+    title = "The JMAPACCESS Extension for IMAP"
+    status = "Proposed Standard"
+    date = "2025-01"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc9698.txt"
+    sha256 = "fb3596669e5d20ad94be772a5d11f7d4d5a257a7bf63dbbbe6c314c5cc2ad71b"
+    file = "imap/rfc9698.txt"
+  }
+  ["rfc9738"] {
+    title = "IMAP MESSAGELIMIT Extension"
+    status = "Experimental"
+    date = "2025-03"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc9738.txt"
+    sha256 = "461cc092cd568a18a4df649a029ae4ded1c6c17ed594476f0c556f99fce61e8c"
+    file = "imap/rfc9738.txt"
+  }
+  ["rfc9755"] {
+    title = "IMAP Support for UTF-8"
+    status = "Proposed Standard"
+    date = "2025-03"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc9755.txt"
+    sha256 = "608bc3afd2a255d57c17c399e58c97e750f9f17fe892a72d74a37c694e891dd9"
+    file = "imap/rfc9755.txt"
+    obsoletes { "rfc6855" }
+  }
+  ["rfc9979"] {
+    title = "Registration of Further IMAP/JMAP Keywords and Mailbox Name Attributes"
+    status = "Informational"
+    date = "2026-05"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc9979.txt"
+    sha256 = "6417583521fd5241c44cdff276baa75939c508e18bda89dbfbbe27954a49a611"
+    file = "imap/rfc9979.txt"
+  }
+  ["rfc10022"] {
+    title = "IMAP UIDBATCHES Extension"
+    status = "Proposed Standard"
+    date = "2026-07"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc10022.txt"
+    sha256 = "694d0777e7ecdbefd8613364347402e6501c1c384c2760866468a9de1a902eb9"
+    file = "imap/rfc10022.txt"
+  }
+  ["rfc4314"] {
+    title = "IMAP4 Access Control List (ACL) Extension"
+    status = "Proposed Standard"
+    date = "2005-12"
+    level = "optional"
+    source = "https://www.rfc-editor.org/rfc/rfc4314.txt"
+    sha256 = "88480c4141ef362ab460fd3eee6a1cbf8fa8d167ad494d162da53d938cb3a25a"
+    file = "imap/rfc4314.txt"
+    obsoletes { "rfc2086" }
+  }
+  ["rfc5256"] {
+    title = "Internet Message Access Protocol - SORT and THREAD Extensions"
+    status = "Proposed Standard"
+    date = "2008-06"
+    level = "optional"
+    source = "https://www.rfc-editor.org/rfc/rfc5256.txt"
+    sha256 = "716f958ea0f75c31779dcbff14acf246f267549baee71be83931b8fbdc2f18a4"
+    file = "imap/rfc5256.txt"
+    updatedBy { "rfc5957" }
+  }
+  ["rfc8440"] {
+    title = "IMAP4 Extension for Returning MYRIGHTS Information in Extended LIST"
+    status = "Proposed Standard"
+    date = "2018-08"
+    level = "optional"
+    source = "https://www.rfc-editor.org/rfc/rfc8440.txt"
+    sha256 = "9448eb20006ad1756135b7404549b8646a4595c10c424e3bda978572ee10cf60"
+    file = "imap/rfc8440.txt"
+  }
+  ["tn3191"] {
+    title = "IMAP extensions supported by Mail (Apple TN3191)"
+    status = "Vendor note"
+    date = "2025-08"
+    level = "background"
+    source = "https://developer.apple.com/tutorials/data/documentation/technotes/tn3191-imap-extensions-supported-by-mail.md"
+    sha256 = "fdeda5af8c370019369edbc012c852009495b3ed88e16e1e4019f68349bee4c5"
+  }
+  ["draft-ietf-mailmaint-imap-objectid-bis-09"] {
+    title = "IMAP Extension for Object Identifiers"
+    status = "Draft (working group)"
+    date = "2026-11"
+    level = "watched"
+    source = "https://www.ietf.org/archive/id/draft-ietf-mailmaint-imap-objectid-bis-09.txt"
+    sha256 = "5662d12fcb6f8cd4aa01a92236f3daa0ad9f728654e9bb915b0bd241fe333072"
+    file = "imap/draft-ietf-mailmaint-imap-objectid-bis-09.txt"
+  }
+}

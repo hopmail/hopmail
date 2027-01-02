@@ -4,6 +4,11 @@
 //! Sessions are also guarded against cross-site requests: a request a browser marks as coming
 //! from another site (`Sec-Fetch-Site`), or whose `Origin` isn't `api.public_url`, is refused
 //! whatever its cookie. Together with `SameSite=Strict` this replaces a CSRF token.
+//!
+//! One `Origin` besides `api.public_url` passes: `null` on a request the browser marks
+//! `Sec-Fetch-Site: same-origin`. Under this API's `Referrer-Policy: no-referrer`, that's what
+//! browsers send with a form POST from the UI's own page, such as signing out. A page can't set
+//! `Sec-Fetch-Site`, and one with an opaque origin (a sandboxed frame) is marked `cross-site`.
 
 use hopmail_core::hash::token_digest;
 use hopmail_core::telemetry::kind;
@@ -81,15 +86,14 @@ impl<C: Sync> Authenticator<ApiToken, C> for Tokens {
         let found = self
             .store
             .run(move |s| {
-                let Some(mut t) = s.token(&digest)? else {
+                let Some(t) = s.token(&digest)? else {
                     return Ok(None);
                 };
                 let Some(user) = s.user(&t.owner)? else {
                     return Ok(None);
                 };
                 if t.last_used_at.is_none_or(|l| now - l > 60_000) {
-                    t.last_used_at = Some(now);
-                    s.put_token(&digest, &t)?;
+                    s.touch_token(&digest, now)?;
                 }
                 Ok(Some((t, user)))
             })
@@ -120,7 +124,11 @@ impl Sessions {
             .site
             .as_deref()
             .is_none_or(|s| s == "same-origin" || s == "none");
-        let origin_ok = meta.origin.as_deref().is_none_or(|o| o == self.origin);
+        let origin_ok = match meta.origin.as_deref() {
+            None => true,
+            Some("null") => meta.site.as_deref() == Some("same-origin"),
+            Some(o) => o == self.origin,
+        };
         site_ok && origin_ok
     }
 }

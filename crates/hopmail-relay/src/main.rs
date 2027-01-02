@@ -1,5 +1,5 @@
 //! `hopmail-relay`: the public side of hopmail. It answers SMTP for your domains, seals each
-//! message to the drain's key, and hands it over. See the README.
+//! message to the drain's key, and hands it over. See docs/operate/relay.md.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -119,12 +119,40 @@ enum UserCmd {
         /// The new limit. One below what they already hold only stops new choices.
         limit: u32,
     },
+    /// Let one user manage another's aliases in the web UI, or end it. Recorded in the owner's
+    /// history and the log.
+    #[command(subcommand)]
+    Delegate(DelegateCmd),
     /// List users.
     List,
     /// Remove a user with their tokens and aliases.
     Remove {
         /// User id, e.g. `local:me`.
         id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum DelegateCmd {
+    /// Let DELEGATE manage USER's aliases. Not their tokens, account key, history or inboxes.
+    Add {
+        /// Whose aliases: a user id, e.g. `oidc:<subject>` as `user list` shows it.
+        user: String,
+        /// Who may manage them: a user id.
+        delegate: String,
+    },
+    /// End DELEGATE's access, at once.
+    Remove {
+        /// Whose aliases: a user id.
+        user: String,
+        /// Who managed them: a user id.
+        delegate: String,
+    },
+    /// List delegates.
+    List {
+        /// Only this user's.
+        #[arg(long)]
+        user: Option<String>,
     },
 }
 
@@ -180,6 +208,21 @@ enum AliasCmd {
         #[arg(value_enum)]
         state: StateArg,
     },
+    /// Set or clear an alias's own inboxes. Every message goes to each of them.
+    #[command(
+        group = clap::ArgGroup::new("what").required(true),
+        override_usage = "hopmail-relay alias set-target <ALIAS> <INBOX>...\n       hopmail-relay alias set-target <ALIAS> --clear"
+    )]
+    SetTarget {
+        /// Alias address or id.
+        alias: String,
+        /// The inboxes, instead of the owner's target.
+        #[arg(group = "what", value_name = "INBOX")]
+        targets: Vec<String>,
+        /// Go back to the owner's target.
+        #[arg(long, group = "what")]
+        clear: bool,
+    },
 }
 
 #[derive(Args)]
@@ -192,9 +235,10 @@ struct AliasAdd {
     /// `direct` (default) or a handoff class name.
     #[arg(long)]
     class: Option<String>,
-    /// Target override.
-    #[arg(long)]
-    target: Option<String>,
+    /// Deliver here instead of to the owner's target. Repeat it for several inboxes, each of
+    /// which gets every message.
+    #[arg(long = "target")]
+    targets: Vec<String>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -242,6 +286,13 @@ fn user_request(c: UserCmd) -> Request {
         },
         UserCmd::SetTarget { id, target, .. } => Request::UserSetTarget { id, target },
         UserCmd::SetLimit { id, limit } => Request::UserSetLimit { id, limit },
+        UserCmd::Delegate(DelegateCmd::Add { user, delegate }) => {
+            Request::DelegateAdd { user, delegate }
+        }
+        UserCmd::Delegate(DelegateCmd::Remove { user, delegate }) => {
+            Request::DelegateRemove { user, delegate }
+        }
+        UserCmd::Delegate(DelegateCmd::List { user }) => Request::DelegateList { user },
         UserCmd::List => Request::UserList,
         UserCmd::Remove { id } => Request::UserRemove { id },
     }
@@ -294,9 +345,12 @@ fn run(cli: Cli, verbosity: i8) -> Result<(), String> {
                     email: a.email,
                     class: a.class,
                     state: None,
-                    target: a.target,
+                    targets: a.targets,
                 },
                 AliasCmd::List { user } => Request::AliasList { user },
+                AliasCmd::SetTarget { alias, targets, .. } => {
+                    Request::AliasSetTargets { alias, targets }
+                }
                 AliasCmd::Set { alias, state } => Request::AliasSet {
                     alias,
                     state: match state {
@@ -321,6 +375,7 @@ fn control(config: &Path, req: &Request) -> Result<(), String> {
         Response::Ok => {}
         Response::Error(e) => return Err(e),
         Response::Users(v) => lines(v.iter().map(json).collect()),
+        Response::Delegations(v) => lines(v.iter().map(json).collect()),
         Response::Tokens(v) => lines(v.iter().map(json).collect()),
         Response::Aliases(v) => lines(v.iter().map(json).collect()),
         Response::NewToken { token, secret } => {
