@@ -11,7 +11,7 @@ use rustix::io::Errno;
 use crate::durable::Existing;
 use crate::error::{Error, Result};
 use crate::key::{Key, SERVER, random_id};
-use crate::metadata::{About, Kind, Metadata};
+use crate::metadata::{About, Kind};
 use crate::read::{Place, Reader};
 use crate::write::write_over;
 
@@ -36,7 +36,8 @@ pub trait Contents: Sized {
 pub struct TwoCopies<T> {
     paths: [PathBuf; 2],
     contents: T,
-    generation: u64,
+    /// What both say about themselves. Each has an id of its own.
+    about: About,
     /// Whether a write failed, so that the copies may differ.
     stale: bool,
 }
@@ -64,15 +65,13 @@ pub enum Why {
 /// One copy that verifies.
 struct Copy<'k, T> {
     contents: T,
-    metadata: Metadata,
+    about: About,
     key: &'k Key,
     body: SecretVec,
 }
 
-impl<T> Copy<'_, T> {
-    fn generation(&self) -> u64 {
-        self.metadata.about.generation.unwrap_or_default()
-    }
+fn generation(about: &About) -> u64 {
+    about.generation.unwrap_or_default()
 }
 
 impl<T: Contents> TwoCopies<T> {
@@ -84,11 +83,13 @@ impl<T: Contents> TwoCopies<T> {
                 return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
             }
         }
-        store(&paths, &contents, FIRST, key, time, Existing::Keep)?;
+        let mut about = About::new(random_id()?, SERVER, T::KIND, time);
+        about.generation = Some(FIRST);
+        store(&paths, &contents, &about, key, Existing::Keep)?;
         Ok(Self {
             paths,
             contents,
-            generation: FIRST,
+            about,
             stale: false,
         })
     }
@@ -102,7 +103,7 @@ impl<T: Contents> TwoCopies<T> {
         let paths = T::NAMES.map(|name| dir.join(name));
         let (winner, other, why) = match paths.each_ref().map(|path| load::<T>(path, keys)) {
             [Ok(first), Ok(second)] => {
-                let (a, b) = (first.generation(), second.generation());
+                let (a, b) = (generation(&first.about), generation(&second.about));
                 if a == b && *first.body != *second.body {
                     return Err(Error::Disagree);
                 }
@@ -119,11 +120,9 @@ impl<T: Contents> TwoCopies<T> {
             [Err(Error::Missing), Err(e)] | [Err(e), Err(_)] => return Err(e),
         };
         if why.is_some() {
-            let mut about = winner.metadata.about.clone();
-            about.file = random_id()?;
-            write_over(
+            write_copy(
                 &paths[other],
-                &about,
+                &winner.about,
                 &winner.body,
                 winner.key,
                 Existing::Replace,
@@ -134,7 +133,7 @@ impl<T: Contents> TwoCopies<T> {
             why,
         });
         let opened = Self {
-            generation: winner.generation(),
+            about: winner.about,
             contents: winner.contents,
             paths,
             stale: false,
@@ -149,11 +148,11 @@ impl<T: Contents> TwoCopies<T> {
 
     /// The generation both copies have.
     pub fn generation(&self) -> u64 {
-        self.generation
+        generation(&self.about)
     }
 
     /// Puts `contents` in both copies, sealed under `key`, which may be a new one. Both are durable
-    /// when this returns.
+    /// when this returns. Metadata from a later version is kept.
     ///
     /// After an error, one copy may be new and the other old: nothing more can be written until
     /// they've been opened again.
@@ -161,21 +160,17 @@ impl<T: Contents> TwoCopies<T> {
         if self.stale {
             return Err(Error::Stale);
         }
-        let generation = self
-            .generation
+        let mut about = self.about.clone();
+        about.time = time;
+        let next = self
+            .generation()
             .checked_add(1)
             .ok_or(Error::TooLarge("the generation"))?;
+        about.generation = Some(next);
         self.stale = true;
-        store(
-            &self.paths,
-            &contents,
-            generation,
-            key,
-            time,
-            Existing::Replace,
-        )?;
+        store(&self.paths, &contents, &about, key, Existing::Replace)?;
         self.stale = false;
-        self.generation = generation;
+        self.about = about;
         self.contents = contents;
         Ok(())
     }
@@ -187,19 +182,30 @@ const FIRST: u64 = 1;
 fn store<T: Contents>(
     paths: &[PathBuf; 2],
     contents: &T,
-    generation: u64,
+    about: &About,
     key: &T::Opener,
-    time: i64,
     existing: Existing,
 ) -> Result<()> {
     let key = key.as_ref();
     let body = contents.encode(key)?;
     for path in paths {
-        let mut about = About::new(random_id()?, SERVER, T::KIND, time);
-        about.generation = Some(generation);
-        write_over(path, &about, &body, key, existing)?;
+        write_copy(path, about, &body, key, existing)?;
         crash::point("container.copy");
     }
+    Ok(())
+}
+
+/// Writes one copy, with an id of its own.
+fn write_copy(
+    path: &Path,
+    about: &About,
+    body: &[u8],
+    key: &Key,
+    existing: Existing,
+) -> Result<()> {
+    let mut about = about.clone();
+    about.file = random_id()?;
+    write_over(path, &about, body, key, existing)?;
     Ok(())
 }
 
@@ -223,7 +229,7 @@ fn load<'k, T: Contents>(path: &Path, keys: &[&'k T::Opener]) -> Result<Copy<'k,
         let body = reader.body()?;
         return Ok(Copy {
             contents: T::decode(&body, key)?,
-            metadata: reader.metadata().clone(),
+            about: reader.metadata().about.clone(),
             key,
             body,
         });

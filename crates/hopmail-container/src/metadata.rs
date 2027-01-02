@@ -160,6 +160,12 @@ impl About {
         &self.unknown
     }
 
+    /// Adds a field as a later version might.
+    #[cfg(test)]
+    pub(crate) fn add_unknown(&mut self, key: u64, value: Value) {
+        self.unknown.push(key.into(), value);
+    }
+
     fn check(&self) -> std::result::Result<(), &'static str> {
         let key_file = matches!(self.kind, Kind::Keyring | Kind::Recovery);
         if self.generation.is_some() != key_file {

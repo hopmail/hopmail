@@ -204,6 +204,45 @@ fn a_copy_this_build_does_not_know_is_left_alone() {
 }
 
 #[test]
+fn metadata_from_a_later_version_outlives_a_change() {
+    let v = Volume::new();
+    let mut about = About::new(FILE, SERVER, Kind::Keyring, 2);
+    about.generation = Some(2);
+    about.add_unknown(40, "later".into());
+    let body = Keyring::default().encode(v.root.as_ref()).unwrap();
+    write_over(
+        &v.path(0),
+        &about,
+        &body,
+        v.root.as_ref(),
+        Existing::Replace,
+    )
+    .unwrap();
+
+    let (mut file, restored) = v.open().unwrap();
+    assert!(restored.is_some());
+    let place = Place {
+        purpose: Purpose::Keyring,
+        account: SERVER,
+        file: None,
+    };
+    let check = |generation, time| {
+        let ids = [0, 1].map(|copy| {
+            let copy = std::fs::File::open(v.path(copy)).unwrap();
+            let reader = Reader::open(copy, v.root.as_ref(), &place).unwrap();
+            let now = &reader.metadata().about;
+            assert_eq!((now.generation, now.time), (Some(generation), time));
+            assert_eq!(now.unknown().value(), about.unknown().value());
+            now.file
+        });
+        assert_ne!(ids[0], ids[1]);
+    };
+    check(2, 2);
+    file.replace(Keyring::default(), &v.root, 3).unwrap();
+    check(3, 3);
+}
+
+#[test]
 fn the_copies_are_sealed_apart_and_never_made_twice() {
     let v = Volume::new();
     let salts = [0, 1].map(|c| std::fs::read(v.path(c)).unwrap()[32..64].to_vec());
