@@ -22,7 +22,8 @@
 //! # Memory
 //!
 //! Keys and plaintext are zeroed when dropped (KEY.6). What this can't reach: the working memory of
-//! the zstd library, and a CBOR string longer than the decoder's buffer while it grows. See
+//! the zstd library, which is why a file of keys isn't compressed, and a CBOR string longer than the
+//! decoder's buffer while it grows, which no key is. See
 //! [`hopmail_core::secret`] for what the host has to do about that.
 
 mod compress;

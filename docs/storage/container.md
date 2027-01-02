@@ -46,7 +46,7 @@ To read only part of a body, it opens the segments the metadata is in, the last 
 
 With *L* the bytes before the padding, they are padded to max(3952, Padmé(*L*)), which makes the smallest file 4096 bytes. Padmé rounds *L* up to a multiple of 2^(*E* − *S*), where *E* = ⌊log₂ *L*⌋ and *S* = ⌊log₂ *E*⌋ + 1.
 
-The body is one zstd frame, or stored as it is where that isn't smaller or is smaller than 1⁄1024. A reader needs to allow no more than:
+The body is one zstd frame, or stored as it is where that isn't smaller or is smaller than 1⁄1024, and always in a keyring or recovery file ([KEY.6](keys.md#invariants)). A reader needs to allow no more than:
 
 | Metadata | Body | A body over its stored size | zstd window |
 | ---: | ---: | ---: | ---: |

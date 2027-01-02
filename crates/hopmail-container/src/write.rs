@@ -68,7 +68,12 @@ pub(crate) fn seal(
     header: &Header,
     mut sealer: Sealer,
 ) -> Result<Written> {
-    let compressed = compress(body)?;
+    let compressed = if about.kind.holds_keys() {
+        // zstd's working memory isn't zeroed (KEY.6).
+        None
+    } else {
+        compress(body)?
+    };
     let stored = compressed.as_ref().map_or(body, |c| c.as_slice());
     let mut hash = [0; 32];
     hash.copy_from_slice(digest(&SHA256, body).as_ref());

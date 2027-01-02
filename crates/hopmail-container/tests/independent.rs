@@ -126,6 +126,7 @@ fn the_vectors_are_what_the_page_says() {
 
     let (metadata, body) = read(&vector("recovery.bin"), &vector_key());
     assert_eq!((number(&metadata, 3), number(&metadata, 9)), (17, 1));
+    assert_eq!(number(&metadata, 4), 0, "keys are stored as they are");
     let id = Sha256::digest([b"hopmail key", &[0x22; 32][..]].concat());
     // { 0: [[id, key]] }
     let expected = [b"\xa1\x00\x81\x82\x50", &id[..16], b"\x58\x20", &[0x22; 32]].concat();

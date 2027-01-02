@@ -10,6 +10,7 @@ use super::*;
 use crate::cbor::{self, Document};
 use crate::copies::Contents as _;
 use crate::durable::Existing;
+use crate::metadata::Encoding;
 use crate::write::write_over;
 use crate::{
     Error, Keyring, KeyringFile, RecoveryFile, RecoveryKey, RootKey, RootKeys, SERVER, Why,
@@ -200,6 +201,35 @@ fn a_copy_this_build_does_not_know_is_left_alone() {
             let after = [0, 1].map(|c| std::fs::read(v.path(c)).unwrap());
             assert!(before == after, "case {i}: something was written");
         }
+    }
+}
+
+/// KEY.6: zstd's working memory isn't zeroed, so keys stay out of it.
+#[test]
+fn keys_are_never_compressed() {
+    // These would shrink.
+    let mut keyring = Keyring::default();
+    for _ in 0..50 {
+        keyring.add(SERVER, 1).unwrap();
+    }
+    let root = RootKey::from_bytes(&[7; 32]);
+    let roots = RootKeys::both(root.clone(), root.clone());
+    for (kind, body) in [
+        (Kind::Keyring, keyring.encode(root.as_ref()).unwrap()),
+        (Kind::Recovery, roots.encode(root.as_ref()).unwrap()),
+    ] {
+        assert!(crate::compress::compress(&body).unwrap().is_some());
+        let mut about = About::new(FILE, SERVER, kind, 1);
+        about.generation = Some(1);
+        let bytes = sealed(&about, &body);
+        let place = Place {
+            purpose: kind.purpose(),
+            account: SERVER,
+            file: None,
+        };
+        let reader = Reader::open(&bytes[..], &key(), &place).unwrap();
+        assert_eq!(reader.metadata().encoding, Encoding::AsIs);
+        assert!(*reader.body().unwrap() == *body);
     }
 }
 

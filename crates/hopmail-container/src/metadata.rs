@@ -49,6 +49,11 @@ impl Kind {
         .find(|&k| k as u64 == number)
     }
 
+    /// Whether its body is made of keys.
+    pub(crate) fn holds_keys(self) -> bool {
+        matches!(self, Self::Keyring | Self::Recovery)
+    }
+
     /// The purpose of the files that hold it.
     pub fn purpose(self) -> Purpose {
         match self {
@@ -167,8 +172,7 @@ impl About {
     }
 
     fn check(&self) -> std::result::Result<(), &'static str> {
-        let key_file = matches!(self.kind, Kind::Keyring | Kind::Recovery);
-        if self.generation.is_some() != key_file {
+        if self.generation.is_some() != self.kind.holds_keys() {
             return Err("a generation is for key files, and they need one");
         }
         if self.checkpoint.is_some() != (self.kind == Kind::Checkpoint) {
