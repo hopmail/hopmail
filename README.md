@@ -191,10 +191,12 @@ Residual: TLS between senders and the relay is only as post-quantum as the sende
 
 | What | Where |
 | --- | --- |
-| Binaries, `x86_64` and `aarch64` Linux | [Releases](https://github.com/justin13888/hopmail/releases), with build provenance |
-| Container images | `ghcr.io/justin13888/hopmail-relay:<version>` and `ghcr.io/justin13888/hopmail-drain:<version>`, multi-arch |
-| Helm charts | `oci://ghcr.io/justin13888/charts/hopmail-relay` and `…/hopmail-drain` |
+| Binaries, `x86_64` and `aarch64` Linux | [Releases](https://github.com/hopmail/hopmail/releases), with build provenance |
+| Container images | `ghcr.io/hopmail/hopmail-relay:<version>` and `ghcr.io/hopmail/hopmail-drain:<version>`, multi-arch |
+| Helm charts | `oci://ghcr.io/hopmail/charts/hopmail-relay` and `…/hopmail-drain` |
 | From source | `cargo install hopmail-relay --locked`, `cargo install hopmail-drain --locked` |
+
+Images and charts up to 0.1.0-alpha.6 are under `ghcr.io/justin13888` instead of `ghcr.io/hopmail`.
 
 **Runtime assumptions.** The binaries link glibc dynamically and need glibc 2.35 or newer; the images are distroless (glibc, CA certificates, no shell) and run as uid 65532 with a read-only root. glibc's allocator is fine at the expected scale (tens of concurrent sessions, tens of MiB); musl's degrades under multi-threaded load, which is why there's no static build. The relay's `data_dir` must be on a local filesystem where fsync means durable. The [Containerfile](Containerfile) has the reasoning.
 
@@ -242,11 +244,11 @@ kubectl create secret generic hopmail-keys --from-file=relay-keys        # relay
 kubectl create secret generic hopmail-drain-keys --from-file=drain-keys  # drain's cluster
 ```
 
-Write `relay.toml` and `drain.toml` from the charts' `ci/` examples with those files under `/etc/hopmail/keys/` (`seal.recipients` and the drain's `seal_recipients` list both `.pub` files, so `expect_stanzas = 2`). Each config's `telemetry.listen` must use the chart's `metrics` port, which the probes use. Then install, naming the version while it's a pre-release (Helm skips those otherwise):
+Write `relay.toml` and `drain.toml` from the charts' `ci/` examples with those files under `/etc/hopmail/keys/` (`seal.recipients` and the drain's `seal_recipients` list both `.pub` files, so `expect_stanzas = 2`). Each config's `telemetry.listen` must use the chart's `metrics` port, which the probes use. Then install, naming the version while it's a pre-release (Helm skips those otherwise; up to 0.1.0-alpha.6, use `ghcr.io/justin13888`):
 
 ```sh
-helm install mx oci://ghcr.io/justin13888/charts/hopmail-relay --version 0.1.0-alpha.1 --set-file config=relay.toml -f relay-values.yaml
-helm install drain oci://ghcr.io/justin13888/charts/hopmail-drain --version 0.1.0-alpha.1 --set-file config=drain.toml -f drain-values.yaml
+helm install mx oci://ghcr.io/hopmail/charts/hopmail-relay --version <version> --set-file config=relay.toml -f relay-values.yaml
+helm install drain oci://ghcr.io/hopmail/charts/hopmail-drain --version <version> --set-file config=drain.toml -f drain-values.yaml
 ```
 
 The relay runs as a one-replica StatefulSet with its `data_dir` on a volume, SMTP on a LoadBalancer Service (port 25 to the chart's `smtp` port) with `externalTrafficPolicy: Local` (so the client's address, which SPF and rate limits need, survives; leave `proxy_protocol` unset then), and the link on its own UDP LoadBalancer Service, which may get a different address. Mount the SMTP certificate's Secret through `volumes` too; certificates reload when the files change. The charts have no Ingress: route `public_url`'s host and each `mta-sts.<domain>` over HTTPS to the relay's ClusterIP Service, port `api`. Run the management commands with `kubectl exec mx-relay-0 -- hopmail-relay user add …` (the pod is `<release>-relay-0`). The chart can add a NetworkPolicy, a ServiceMonitor and alerting rules for [what to watch](#what-to-watch). Each chart's `values.yaml` ([relay](charts/hopmail-relay/values.yaml), [drain](charts/hopmail-drain/values.yaml)) documents every value.
