@@ -38,15 +38,29 @@ hop_<id>_<secret>_<check>      base32, lower case, no 0 1 8 9
 | **PWD.1** | Nobody can choose one. No interface accepts it | A fast hash is safe only for random secrets |
 | **PWD.2** | Only HMAC-SHA-256 of it is stored, under a key in the keyring, and compared in constant time | 160 bits can't be searched; slow hashes would only slow us |
 | **PWD.3** | It's shown once | |
-| **PWD.4** | Made only in the web app, [after really signing in again](sign-in.md) | A borrowed session can't plant one |
+| **PWD.4** | Made only in the web app, [after really signing in again](sign-in.md). A [local account's](#local-accounts) are made with the server's command line | A borrowed session can't plant one. Whoever can run that command can already act as the server |
 | **PWD.5** | It names its protocols: mail, sending, calendars, contacts. Default: what the device asked for | A calendar's password can't read mail |
 | **PWD.6** | It never administers, makes other passwords, or changes sign-in | |
-| **PWD.7** | It works only while its owner's [grant at the provider](revocation.md) does | The provider stays the source of truth |
+| **PWD.7** | It works only while its owner's [grant at the provider](revocation.md) does. A local account's works until it's revoked or the account is suspended | The provider stays the source of truth, where there is one |
 | **PWD.8** | Revoking it closes its open connections | IMAP connections last for days |
 | **PWD.9** | Wrong guesses slow down that id and that network, never the account, and the right secret is never delayed for its id | Locking people out is an attack too |
 | **PWD.15** | Slowing a network needs its real address, so behind a proxy it's off, with a warning, until the proxy is [listed](../security/network.md) | Otherwise one guesser slows everyone |
 | **PWD.10** | The owner sees each one's name, protocols, last use and coarse network | People recognise their own devices |
 | **PWD.11** | It's accepted only by `PLAIN` or HTTP Basic, inside TLS | |
+
+## Wrong guesses
+
+| | Password id | Network |
+| --- | --- | --- |
+| Free | 5 | 20: it may be a whole office |
+| Each one after | 1 s, doubling up to 64 s | the same |
+| Forgotten after | 15 minutes without another | the same |
+
+The longer wait counts. They're kept in memory only, at most 10,000 ids and networks: then the one that's been quiet longest makes room.
+
+## Local accounts
+
+An administrator makes one on the server itself. It belongs to no provider, so there's no sign-in to repeat and no grant to lose: its app passwords are all it has.
 
 ## Binding to a certificate
 
