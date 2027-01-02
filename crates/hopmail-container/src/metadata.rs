@@ -267,7 +267,7 @@ impl Metadata {
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
         let document = cbor::decode(bytes)?;
         let Value::Map(map) = document.value() else {
-            return Err(Error::Damaged("the metadata isn't a map"));
+            return Err(Error::Malformed("the metadata isn't a map"));
         };
         let get = |key: u64| {
             let found = map.iter().find(|(k, _)| cbor::uint(k) == Some(key));
@@ -300,7 +300,7 @@ impl Metadata {
             },
             unknown,
         };
-        about.check().map_err(Error::Damaged)?;
+        about.check().map_err(Error::Malformed)?;
         Ok(Self {
             about,
             encoding: match encoding {
@@ -315,7 +315,7 @@ impl Metadata {
     }
 }
 
-const BAD: Error = Error::Damaged("the metadata lacks a field, or has one of the wrong type");
+const BAD: Error = Error::Malformed("the metadata lacks a field, or has one of the wrong type");
 
 /// A field that may be missing, but not of the wrong type.
 fn optional<T>(value: Option<&Value>, read: impl Fn(&Value) -> Option<T>) -> Result<Option<T>> {

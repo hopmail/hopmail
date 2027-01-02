@@ -96,7 +96,8 @@ impl<T: Contents> TwoCopies<T> {
     /// Opens the copies in `dir` with whichever of `keys` seals each.
     ///
     /// The highest generation that verifies wins. If the other copy isn't the same, it's rewritten
-    /// before this returns, and the caller is told why.
+    /// before this returns, and the caller is told why. A copy that can't be opened but isn't damaged,
+    /// such as one from a later version, is an error, and nothing is written.
     pub fn open(dir: &Path, keys: &[&T::Opener]) -> Result<(Self, Option<Restored>)> {
         let paths = T::NAMES.map(|name| dir.join(name));
         let (winner, other, why) = match paths.each_ref().map(|path| load::<T>(path, keys)) {
@@ -230,12 +231,30 @@ fn load<'k, T: Contents>(path: &Path, keys: &[&'k T::Opener]) -> Result<Copy<'k,
     Err(Error::OtherKey)
 }
 
-/// What was wrong with a copy, or the error itself when it says nothing about the copy: then the
-/// copy isn't to be touched.
+/// What was wrong with a copy, if it's missing or damaged. Any other error is given back: the copy
+/// may be sound and the newer one, so it isn't to be touched.
 fn reason(error: Error) -> Result<Why> {
     match error {
         Error::Missing => Ok(Why::Missing),
-        Error::Io(e) if e.raw_os_error() != Some(Errno::IO.raw_os_error()) => Err(e.into()),
-        damage => Ok(Why::Damaged(damage)),
+        Error::NotAContainer | Error::Damaged(_) => Ok(Why::Damaged(error)),
+        // The drive can't read back what it was given.
+        Error::Io(ref e) if e.raw_os_error() == Some(Errno::IO.raw_os_error()) => {
+            Ok(Why::Damaged(error))
+        }
+        other => Err(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_read_error_of_the_drive_is_damage() {
+        let io = |e: Errno| reason(io::Error::from(e).into());
+        assert!(matches!(io(Errno::IO), Ok(Why::Damaged(Error::Io(_)))));
+        for other in [Errno::ACCESS, Errno::MFILE, Errno::NOMEM, Errno::STALE] {
+            assert!(matches!(io(other), Err(Error::Io(_))), "{other}");
+        }
     }
 }

@@ -4,7 +4,13 @@ use std::path::Path;
 
 use tempfile::TempDir;
 
+use ciborium::Value;
+
 use super::*;
+use crate::cbor::{self, Document};
+use crate::copies::Contents as _;
+use crate::durable::Existing;
+use crate::write::write_over;
 use crate::{
     Error, Keyring, KeyringFile, RecoveryFile, RecoveryKey, RootKey, RootKeys, SERVER, Why,
 };
@@ -135,6 +141,65 @@ fn a_copy_that_cannot_be_read_for_another_reason_is_left_alone() {
     std::fs::remove_file(v.path(1)).unwrap();
     std::fs::create_dir(v.path(1)).unwrap();
     assert!(matches!(v.open().err(), Some(Error::Io(_))));
+}
+
+/// A copy that's sound, but not for this build, may be the newer one.
+#[test]
+fn a_copy_this_build_does_not_know_is_left_alone() {
+    /// Writes the copy at `path` as another build might.
+    type Change = fn(&Path, &RootKey);
+    fn set(path: &Path, at: usize, value: u8) {
+        let mut bytes = std::fs::read(path).unwrap();
+        bytes[at] = value;
+        std::fs::write(path, bytes).unwrap();
+    }
+    fn newer(path: &Path, account: Id, body: &[u8], root: &RootKey) {
+        let mut about = About::new(FILE, account, Kind::Keyring, 2);
+        about.generation = Some(2);
+        write_over(path, &about, body, root.as_ref(), Existing::Replace).unwrap();
+    }
+    fn empty(root: &RootKey) -> Vec<u8> {
+        Keyring::default().encode(root.as_ref()).unwrap().to_vec()
+    }
+    let cases: [(Change, fn(&Error) -> bool); 8] = [
+        (|p, _| set(p, 9, 2), |e| matches!(e, Error::Version(2))),
+        (|p, _| set(p, 11, 2), |e| matches!(e, Error::Recipients)),
+        (|p, _| set(p, 11, 3), |e| matches!(e, Error::Suite(3))),
+        (|p, _| set(p, 12, 17), |e| matches!(e, Error::Unknown(_))),
+        (|p, _| set(p, 13, 9), |e| matches!(e, Error::Unknown(_))),
+        (
+            |p, root| {
+                let body = cbor::decode(&empty(root)).unwrap();
+                let mut map = body.value().as_map().unwrap().clone();
+                map.push((2.into(), "later".into()));
+                let body = cbor::encode(Document::new(Value::Map(map))).unwrap();
+                newer(p, SERVER, &body, root);
+            },
+            |e| matches!(e, Error::Malformed(_)),
+        ),
+        (
+            |p, _| {
+                let root = RootKey::generate().unwrap();
+                newer(p, SERVER, &empty(&root), &root);
+            },
+            |e| matches!(e, Error::OtherKey),
+        ),
+        (
+            |p, root| newer(p, ACCOUNT, &empty(root), root),
+            |e| matches!(e, Error::Misplaced(_)),
+        ),
+    ];
+    for (i, (change, expected)) in cases.into_iter().enumerate() {
+        for copy in [0, 1] {
+            let v = Volume::new();
+            change(&v.path(copy), &v.root);
+            let before = [0, 1].map(|c| std::fs::read(v.path(c)).unwrap());
+            let error = v.open().err().expect("refused");
+            assert!(expected(&error), "case {i}: {error}");
+            let after = [0, 1].map(|c| std::fs::read(v.path(c)).unwrap());
+            assert!(before == after, "case {i}: something was written");
+        }
+    }
 }
 
 #[test]

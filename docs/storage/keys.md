@@ -35,10 +35,13 @@ The keyring and the sealed root key are both kept this way. The first copy is du
 | On opening, a copy | |
 | --- | --- |
 | Is missing, doesn't verify, or has the lower generation | It's rewritten from the other, with the other's generation. One that didn't verify alerts |
-| Can't be read for a reason that isn't damage, such as permissions | Nothing is written, and the server doesn't start |
+| Can't be read because the drive reports an I/O error | It's rewritten too, as damage. The other may be older, but what only the newer held has sealed nothing yet (KEY.8) |
+| Can't be opened for any other reason: permissions, a key that isn't there, a version, suite, type or field this build doesn't know | Nothing is written, and the server doesn't start: the copy may be sound, and the newer one |
 | Has the other's generation and different contents | The same: that can't come from a crash |
 
 If writing either copy fails, nothing more is written until both have been opened again.
+
+Damage to the few plain bytes that name the version, suite, purpose or key can't be told from a version or key that isn't known. Someone who knows it's damage moves that copy away, and the next start restores it.
 
 ## What erasing means
 

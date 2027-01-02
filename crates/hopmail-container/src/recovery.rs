@@ -52,7 +52,7 @@ impl Contents for RootKeys {
     }
 
     fn decode(bytes: &[u8], _recovery: &Key) -> Result<Self> {
-        const BAD: Error = Error::Damaged("the sealed root key isn't laid out as one");
+        const BAD: Error = Error::Malformed("the sealed root key isn't laid out as one");
         let document = cbor::decode(bytes)?;
         let [(zero, keys)] = document.value().as_map().ok_or(BAD)?.as_slice() else {
             return Err(BAD);

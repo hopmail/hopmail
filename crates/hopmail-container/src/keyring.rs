@@ -139,7 +139,7 @@ impl Contents for Keyring {
     }
 
     fn decode(bytes: &[u8], root: &Key) -> Result<Self> {
-        const BAD: Error = Error::Damaged("the keyring isn't laid out as one");
+        const BAD: Error = Error::Malformed("the keyring isn't laid out as one");
         let document = cbor::decode(bytes)?;
         let [(zero, id), (one, keys)] = document.value().as_map().ok_or(BAD)?.as_slice() else {
             return Err(BAD);
@@ -153,7 +153,7 @@ impl Contents for Keyring {
         let keys = keys.as_array().ok_or(BAD)?.iter().map(account_key);
         let keyring = Self(keys.collect::<Option<_>>().ok_or(BAD)?);
         if !keyring.makes_sense() {
-            return Err(Error::Damaged("the keyring's keys contradict each other"));
+            return Err(Error::Malformed("the keyring's keys contradict each other"));
         }
         Ok(keyring)
     }

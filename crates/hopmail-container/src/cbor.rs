@@ -66,7 +66,7 @@ pub fn encode(mut value: Document) -> Result<SecretVec> {
 
 /// Decodes the one value that `bytes` are, and refuses any form but the deterministic one.
 pub fn decode(bytes: &[u8]) -> Result<Document> {
-    const BAD: Error = Error::Damaged("not deterministic CBOR");
+    const BAD: Error = Error::Malformed("not deterministic CBOR");
     let mut rest = bytes;
     let mut buffer = Zeroizing::new([0; 4096]);
     let value = Document(

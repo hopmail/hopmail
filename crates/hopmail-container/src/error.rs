@@ -31,6 +31,10 @@ pub enum Error {
     /// The bytes aren't those that were written.
     #[error("damaged: {0}")]
     Damaged(&'static str),
+    /// Something whole that this build can't make sense of. Inside the seal, every byte is as it was
+    /// written, so another build wrote it.
+    #[error("not in a form known here: {0}")]
+    Malformed(&'static str),
     /// A sound file, in the wrong place.
     #[error("not the file expected here: {0}")]
     Misplaced(&'static str),
