@@ -23,6 +23,9 @@ use crate::view::{flags, number, take};
 const CHUNK: u64 = 256 << 10;
 /// What's read first when only the header is wanted: one segment of a sealed object.
 const FIRST: u64 = 64 << 10;
+/// Messages marked as read at once, before their bodies are sent. If the connection breaks, no more
+/// than these are marked without having been seen.
+const MARKED: usize = 20;
 
 /// What's given of a section.
 enum Content {
@@ -116,8 +119,9 @@ impl<'a, S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'a, S> {
                 .any(|piece| !piece.peek);
         let mut missing = false;
         let mut unknown = false;
+        let page = if marks { MARKED } else { PAGE };
         loop {
-            let places = take(&mut ranges, PAGE);
+            let places = take(&mut ranges, page);
             if places.is_empty() {
                 break;
             }

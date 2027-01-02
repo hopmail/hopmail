@@ -310,6 +310,18 @@ async fn macros_and_simple_items() {
     client.say("FETCH 1 UID").await.ends("BAD");
 }
 
+/// Whatever is marked before a connection breaks looks read, and wasn't.
+#[tokio::test]
+async fn few_messages_are_marked_as_read_ahead() {
+    let office = office().await;
+    office.deliver_many(50).await;
+    let mut client = office.ada().await;
+    client.say("SELECT INBOX").await.ok();
+    let answer = client.say("FETCH 1:* BODY[TEXT]").await;
+    assert_eq!(answer.with("FLAGS (\\Seen)").len(), 50);
+    assert_eq!(office.how.changes.load(Ordering::Relaxed), 20);
+}
+
 /// The store refuses an answer that's too long, and the front end asks for less.
 #[tokio::test]
 async fn long_lists_come_page_by_page() {
