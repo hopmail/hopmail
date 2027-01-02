@@ -1,5 +1,7 @@
 //! Reading a record a client wants made or changed, property by property.
 
+use std::collections::BTreeSet;
+
 use serde_json::{Map, Value};
 
 use crate::Failure;
@@ -8,7 +10,7 @@ use crate::Failure;
 /// [`finish`](Self::finish) names every one that was wrong, or that it hasn't got.
 pub(crate) struct Record {
     all: Map<String, Value>,
-    wrong: Vec<String>,
+    wrong: BTreeSet<String>,
 }
 
 impl Record {
@@ -19,7 +21,7 @@ impl Record {
         };
         Ok(Self {
             all,
-            wrong: Vec::new(),
+            wrong: BTreeSet::new(),
         })
     }
 
@@ -44,9 +46,7 @@ impl Record {
 
     /// Remembers that a property is wrong.
     pub(crate) fn wrong(&mut self, name: &str) {
-        if !self.wrong.iter().any(|n| n == name) {
-            self.wrong.push(name.to_owned());
-        }
+        self.wrong.insert(name.to_owned());
     }
 
     /// The names of what wasn't taken yet.

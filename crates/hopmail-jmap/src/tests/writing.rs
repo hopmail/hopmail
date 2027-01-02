@@ -391,6 +391,14 @@ async fn a_bad_email_is_refused_and_says_why() {
     }
 }
 
+/// Looking through those before it for each would take minutes.
+#[tokio::test]
+async fn any_number_of_unknown_properties_is_named() {
+    let email = (0..200_000).map(|n| (n.to_string(), json!(1))).collect();
+    let why = Setup::new().await.draft(email).await.unwrap_err();
+    assert_eq!(why["properties"].as_array().unwrap().len(), 200_000);
+}
+
 #[tokio::test]
 async fn blobs_that_are_not_there_are_named() {
     let setup = Setup::new().await;
