@@ -44,7 +44,7 @@ hopmail-server has no `sandbox` table: its roles are always [confined](../archit
 | `hostname` | required | The name clients connect to. `server.tls` must be for it |
 | `domains` | required | The domains accounts here have addresses in |
 | `volume` | required | The volume's directory |
-| `root_key` | required | The root key's file, alone in its directory or beside other secrets, never on the volume (KEY.1). `init` makes it |
+| `root_key` | required | The root key's file, never on the volume (KEY.1). `init` makes it |
 | `tls.cert`, `tls.key` | required for `imap` and `jmap` | PEM. Reloaded when they change (NET.5) |
 | `service_ca` | required for `lmtp` | The CAs of the certificates LMTP peers present |
 | `control` | `/run/hopmail/server.sock` | The socket of the administrator's commands. Only the server's own user can open it |
@@ -57,6 +57,8 @@ hopmail-server has no `sandbox` table: its roles are always [confined](../archit
 | `[[lmtp.peer]]` `name`, `role` | at least one | Who may deliver, by the one name in its certificate that's listed here, as `edge`, `drain` or `mta` ([INB.30](../mail/inbound.md#bring-your-own-mta) to INB.32) |
 
 Each of the tables `imap`, `jmap` and `lmtp` runs that front end, even when it's empty. There must be one.
+
+Every path is written whole, from `/`. A front end may read all of the directory that each certificate, key and CA file is in, and of the one it leads to if it's a link, so that a renewed file is found. Neither the root key nor the volume may be in one of those, at any depth, nor one of those on the volume: `config check` refuses it (ARC.10). Mount the root key apart from the certificates.
 
 | Command | |
 | --- | --- |

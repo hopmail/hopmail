@@ -15,7 +15,7 @@ use hopmail_core::units::ByteSize;
 use serde::{Deserialize, Serialize};
 
 use self::read::Reader;
-use crate::tls;
+use crate::{sandbox, tls};
 
 /// The whole file.
 #[derive(Clone, Debug)]
@@ -130,6 +130,9 @@ impl fmt::Display for Problems {
 
 impl std::error::Error for Problems {}
 
+/// A process of the server runs in `/`, not where the command was given.
+const WHOLE: &str = "write the whole path, from `/`";
+
 const ANY: std::net::IpAddr = std::net::IpAddr::V6(Ipv6Addr::UNSPECIFIED);
 
 impl Config {
@@ -242,7 +245,7 @@ fn read_all(text: &str, files: bool, problems: &mut Vec<Problem>) -> Option<Conf
         ("control", control.as_ref()),
     ] {
         if path.is_some_and(|p| !p.is_absolute()) {
-            server.wrong(key, "write the whole path, from `/`");
+            server.wrong(key, WHOLE);
         }
     }
     if let Some(volume) = &volume {
@@ -265,7 +268,9 @@ fn read_all(text: &str, files: bool, problems: &mut Vec<Problem>) -> Option<Conf
         server.wrong("max_connections", "between 1 and 10000");
     }
     let service_ca = server.take::<PathBuf>("service_ca");
-    if let (true, Some(ca)) = (files, &service_ca)
+    if service_ca.as_ref().is_some_and(|ca| !ca.is_absolute()) {
+        server.wrong("service_ca", WHOLE);
+    } else if let (true, Some(ca)) = (files, &service_ca)
         && let Err(e) = tls::check_bundle(ca)
     {
         server.wrong("service_ca", &e.to_string());
@@ -277,6 +282,17 @@ fn read_all(text: &str, files: bool, problems: &mut Vec<Problem>) -> Option<Conf
     });
     let own_tls_given = own_tls.is_some();
     let own_tls = own_tls.flatten();
+    let secret = (volume.as_deref(), root_key.as_deref());
+    if let Some(ca) = service_ca.as_ref().filter(|ca| ca.is_absolute())
+        && let Some(e) = shows_secrets([ca], secret)
+    {
+        server.wrong("service_ca", &e);
+    }
+    if let Some(tls) = &own_tls
+        && let Some(e) = shows_secrets([&tls.cert, &tls.key], secret)
+    {
+        server.wrong("tls", &e);
+    }
     if let (true, Some(tls), Some(name)) = (files, &own_tls, &hostname)
         && let Err(e) = tls::check_certificate(tls, name)
     {
@@ -323,6 +339,11 @@ fn read_all(text: &str, files: bool, problems: &mut Vec<Problem>) -> Option<Conf
             && let Err(e) = tls::check_pair(tls)
         {
             reader.wrong("tls", &e.to_string());
+        }
+        if let Some(tls) = &tls
+            && let Some(e) = shows_secrets([&tls.cert, &tls.key], secret)
+        {
+            reader.wrong("tls", &e);
         }
         let peers = peers(&mut reader);
         reader.finish();
@@ -371,15 +392,17 @@ fn cert_files(
     key: Option<PathBuf>,
     mut reader: Reader<'_>,
 ) -> Option<CertFiles> {
-    for (name, missing) in [("cert", cert.is_none()), ("key", key.is_none())] {
-        if missing && !reader.is_wrong(name) {
-            reader.wrong(name, "required");
+    for (name, path) in [("cert", &cert), ("key", &key)] {
+        match path {
+            None if !reader.is_wrong(name) => reader.wrong(name, "required"),
+            Some(path) if !path.is_absolute() => reader.wrong(name, WHOLE),
+            _ => {}
         }
     }
     reader.finish();
     Some(CertFiles {
-        cert: cert?,
-        key: key?,
+        cert: cert.filter(|p| p.is_absolute())?,
+        key: key.filter(|p| p.is_absolute())?,
     })
 }
 
@@ -408,6 +431,27 @@ fn peers(lmtp: &mut Reader<'_>) -> Option<Vec<Peer>> {
         }
     }
     Some(peers)
+}
+
+/// Why a front end can't be given these files, if it can't. It may read the whole directory of each,
+/// and neither the volume nor the root key may be there (ARC.10).
+fn shows_secrets<'a>(
+    files: impl IntoIterator<Item = &'a PathBuf>,
+    (volume, root_key): (Option<&Path>, Option<&Path>),
+) -> Option<String> {
+    sandbox::directories(files).iter().find_map(|directory| {
+        let what = if root_key.is_some_and(|key| is_inside(key, directory)) {
+            "the root key"
+        } else if volume.is_some_and(|v| is_inside(v, directory) || is_inside(directory, v)) {
+            "the volume"
+        } else {
+            return None;
+        };
+        let directory = directory.display();
+        Some(format!(
+            "front ends may read all of {directory}, and {what} is there: keep them apart (ARC.10)"
+        ))
+    })
 }
 
 /// Whether `path` is `directory` or in it. What exists is followed through links.
@@ -569,9 +613,80 @@ mod tests {
         }
     }
 
+    /// ARC.10, through links too.
+    #[test]
+    fn a_front_end_cannot_be_given_the_root_key_or_the_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        for made in ["keys", "tls", "live", "volume/tls"] {
+            std::fs::create_dir_all(dir.path().join(made)).unwrap();
+        }
+        std::fs::write(dir.path().join("keys/c.pem"), "").unwrap();
+        let link = dir.path().join("live/c.pem");
+        std::os::unix::fs::symlink("../keys/c.pem", link).unwrap();
+        for (cert, fine) in [
+            ("tls/c.pem", true),
+            ("keys/c.pem", false),
+            ("c.pem", false),
+            ("live/c.pem", false),
+            ("volume/tls/c.pem", false),
+        ] {
+            let at = |path: &str| dir.path().join(path).display().to_string();
+            let base = SMALL
+                .replace("/var/lib/hopmail/volume", &at("volume"))
+                .replace("/run/secrets/root.key", &at("keys/root.key"));
+            let lmtp = "peer = [{ name = \"mx.example.org\", role = \"edge\" }]";
+            let (cert, other) = (at(cert), at("tls/other.pem"));
+            for (key, text) in [
+                ("server.tls", base.replace("/tls/c.pem", &cert)),
+                ("server.tls", base.replace("/tls/k.pem", &cert)),
+                (
+                    "server.service_ca",
+                    format!("{base}\nservice_ca = \"{cert}\"\nlmtp = {{ {lmtp} }}"),
+                ),
+                (
+                    "server.lmtp.tls",
+                    format!(
+                        "{base}\nservice_ca = \"{other}\"\nlmtp = {{ {lmtp}, tls = {{ cert = \"{cert}\", key = \"{other}\" }} }}"
+                    ),
+                ),
+            ] {
+                if fine {
+                    assert!(Config::parse(&text).is_ok(), "{key} {cert}");
+                    continue;
+                }
+                let found = problems(&text);
+                assert_eq!(found.len(), 1, "{key} {cert}: {found:?}");
+                assert!(
+                    found[0].starts_with(&format!("{key}: front ends")),
+                    "{found:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_is_a_whole_one() {
+        let text = SMALL.replace("/tls/c.pem", "c.pem").replace("/tls/k", "k");
+        let text = format!(
+            "{text}\nservice_ca = \"ca.pem\"\nlmtp = {{ peer = [], tls = {{ cert = \"a\", key = \"b\" }} }}"
+        );
+        let found = problems(&text);
+        for key in [
+            "service_ca",
+            "tls.cert",
+            "tls.key",
+            "lmtp.tls.cert",
+            "lmtp.tls.key",
+        ] {
+            let expected = format!("server.{key}: {WHOLE}");
+            assert!(found.contains(&expected), "{expected} in {found:#?}");
+        }
+        assert_eq!(found.len(), 5, "{found:#?}");
+    }
+
     #[test]
     fn a_service_ca_needs_lmtp_and_lmtp_a_service_ca() {
-        let text = format!("{SMALL}\nservice_ca = \"/ca.pem\"");
+        let text = format!("{SMALL}\nservice_ca = \"/ca/ca.pem\"");
         assert!(problems(&text)[0].starts_with("server.service_ca: only `lmtp` uses it"));
         let text = format!("{SMALL}\nlmtp = {{ peer = [] }}");
         assert_eq!(problems(&text), ["server.service_ca: required"]);

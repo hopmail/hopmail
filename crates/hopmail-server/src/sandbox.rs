@@ -161,13 +161,21 @@ impl Sandbox {
             let Some(number) = call.number(arch) else {
                 continue;
             };
+            let condition = |Bits { arg, mask, is }| {
+                SeccompCondition::new(arg, Qword, SeccompCmpOp::MaskedEq(mask), is)
+            };
+            let one = |bits| SeccompRule::new(vec![condition(bits)?]);
             let rule = match call.only {
                 Only::Any => vec![],
-                Only::Flag { arg, mask, is } => {
-                    let masked = SeccompCmpOp::MaskedEq(mask);
-                    let condition = SeccompCondition::new(arg, Qword, masked, is)?;
-                    vec![SeccompRule::new(vec![condition])?]
+                Only::All(all) => {
+                    let all: Result<_, _> = all.iter().copied().map(condition).collect();
+                    vec![SeccompRule::new(all?)?]
                 }
+                Only::OneOf(arg, these) => {
+                    let these = these.iter().map(|is| one(bits(arg, LOW, *is)));
+                    these.collect::<Result<_, _>>()?
+                }
+                Only::Own(arg) => vec![one(bits(arg, LOW, std::process::id().into()))?],
             };
             rules.insert(number, rule);
         }
@@ -180,17 +188,23 @@ impl Sandbox {
 pub enum Enforced {
     /// All that was asked for.
     Fully,
-    /// It's older: files are confined, and seccomp covers the rest.
+    /// It's older. Files are confined. What else Landlock would do is left to seccomp: no role can
+    /// connect or listen, send to an address, or signal another process. Before Linux 6.2 a role
+    /// can still empty a file that it may read.
     Partly,
 }
 
 /// The directories files are in, once each: a file that's replaced by renaming another over it, as
-/// Kubernetes does with secrets, is then still readable.
-fn directories<'a>(files: impl IntoIterator<Item = &'a PathBuf>) -> Vec<PathBuf> {
-    let mut all: Vec<PathBuf> = files
-        .into_iter()
-        .filter_map(|file| file.parent().map(Path::to_owned))
-        .collect();
+/// Kubernetes does with secrets, is then still readable. For a link that's the directory it's in
+/// and the one it leads to, as with certbot's `live` and `archive`.
+pub(crate) fn directories<'a>(files: impl IntoIterator<Item = &'a PathBuf>) -> Vec<PathBuf> {
+    let mut all: Vec<PathBuf> = Vec::new();
+    for file in files {
+        let real = file.canonicalize().ok();
+        let both = [Some(file.as_path()), real.as_deref()];
+        let both = both.into_iter().flatten().filter_map(Path::parent);
+        all.extend(both.map(Path::to_owned));
+    }
     all.sort();
     all.dedup();
     all
@@ -213,12 +227,24 @@ pub struct Call {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Only {
     Any,
-    /// If the bits of `mask` in argument `arg` are `is`.
-    Flag {
-        arg: u8,
-        mask: u64,
-        is: u64,
-    },
+    /// If every one of these holds.
+    All(&'static [Bits]),
+    /// If this argument, an `int`, is one of these.
+    OneOf(u8, &'static [u64]),
+    /// If this argument is the process's own id.
+    Own(u8),
+}
+
+/// The bits of `mask` in argument `arg` are `is`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Bits {
+    arg: u8,
+    mask: u64,
+    is: u64,
+}
+
+const fn bits(arg: u8, mask: u64, is: u64) -> Bits {
+    Bits { arg, mask, is }
 }
 
 impl Call {
@@ -230,8 +256,8 @@ impl Call {
         }
     }
 
-    const fn only(mut self, arg: u8, mask: u64, is: u64) -> Self {
-        self.only = Only::Flag { arg, mask, is };
+    const fn only(mut self, only: Only) -> Self {
+        self.only = only;
         self
     }
 }
@@ -257,6 +283,20 @@ const fn x86_only(name: &'static str, x86_64: i64) -> Call {
 const PROT_EXEC: u64 = 4;
 const CLONE_THREAD: u64 = 0x0001_0000;
 const AF_UNIX: u64 = 1;
+/// The type of a socket, without its flags.
+const SOCK_TYPE: u64 = 0xf;
+/// A datagram socket could send to any other by its address, which a filter can't see.
+const SOCK_STREAM: u64 = 1;
+/// Copying a descriptor and its flags. Not `F_SETOWN` and `F_SETSIG`, which send any signal to any
+/// process of the same user.
+const FCNTL: &[u64] = &[
+    0,    // F_DUPFD
+    1,    // F_GETFD
+    2,    // F_SETFD
+    3,    // F_GETFL
+    4,    // F_SETFL
+    1030, // F_DUPFD_CLOEXEC
+];
 /// Not waiting for a socket, and nothing else of the many things `ioctl` does.
 const FIONBIO: u64 = 0x5421;
 /// A thread's name, and not whether the process can be dumped.
@@ -273,17 +313,21 @@ pub const BASE: &[Call] = &[
     call("readv", 19, 65),
     call("writev", 20, 66),
     call("close", 3, 57),
-    call("fcntl", 72, 25),
-    call("ioctl", 16, 29).only(1, LOW, FIONBIO),
+    call("fcntl", 72, 25).only(Only::OneOf(1, FCNTL)),
+    call("ioctl", 16, 29).only(Only::All(&[bits(1, LOW, FIONBIO)])),
     call("dup", 32, 23),
     call("fstat", 5, 80),
     call("recvmsg", 47, 212),
     call("recvfrom", 45, 207),
     call("sendmsg", 46, 211),
-    call("sendto", 44, 206),
+    // As `send`, without an address.
+    call("sendto", 44, 206).only(Only::All(&[bits(4, u64::MAX, 0)])),
     call("shutdown", 48, 210),
     call("getsockopt", 55, 209),
-    call("socketpair", 53, 199).only(0, LOW, AF_UNIX),
+    call("socketpair", 53, 199).only(Only::All(&[
+        bits(0, LOW, AF_UNIX),
+        bits(1, SOCK_TYPE, SOCK_STREAM),
+    ])),
     call("epoll_create1", 291, 20),
     call("epoll_ctl", 233, 21),
     x86_only("epoll_wait", 232),
@@ -301,18 +345,18 @@ pub const BASE: &[Call] = &[
     call("nanosleep", 35, 101),
     call("gettimeofday", 96, 169),
     call("getrandom", 318, 278),
-    call("mmap", 9, 222).only(2, PROT_EXEC, 0),
-    call("mprotect", 10, 226).only(2, PROT_EXEC, 0),
+    call("mmap", 9, 222).only(Only::All(&[bits(2, PROT_EXEC, 0)])),
+    call("mprotect", 10, 226).only(Only::All(&[bits(2, PROT_EXEC, 0)])),
     call("munmap", 11, 215),
     call("mremap", 25, 216),
     call("madvise", 28, 233),
     call("brk", 12, 214),
     call("membarrier", 324, 283),
-    call("clone", 56, 220).only(0, CLONE_THREAD, CLONE_THREAD),
+    call("clone", 56, 220).only(Only::All(&[bits(0, CLONE_THREAD, CLONE_THREAD)])),
     call("clone3", CLONE3, CLONE3),
     call("set_robust_list", 273, 99),
     call("rseq", 334, 293),
-    call("prctl", 157, 167).only(0, LOW, PR_SET_NAME),
+    call("prctl", 157, 167).only(Only::All(&[bits(0, LOW, PR_SET_NAME)])),
     call("sigaltstack", 131, 132),
     call("rt_sigaction", 13, 134),
     call("rt_sigprocmask", 14, 135),
@@ -320,7 +364,8 @@ pub const BASE: &[Call] = &[
     call("restart_syscall", 219, 128),
     call("gettid", 186, 178),
     call("getpid", 39, 172),
-    call("tgkill", 234, 131),
+    // To end itself. The store and the supervisor run as the same user.
+    call("tgkill", 234, 131).only(Only::Own(0)),
     call("sysinfo", 99, 179),
     call("exit", 60, 93),
     call("exit_group", 231, 94),
@@ -415,7 +460,11 @@ mod tests {
     }
 
     fn front() -> Sandbox {
-        Sandbox::new(&settings(Own::Front(FrontSettings {
+        Sandbox::new(&settings(Own::Front(front_settings())))
+    }
+
+    fn front_settings() -> FrontSettings {
+        FrontSettings {
             hostname: "mail.example.org".into(),
             domains: vec![],
             tls: CertFiles {
@@ -427,7 +476,7 @@ mod tests {
             },
             peers: vec![],
             max_connections: 1,
-        })))
+        }
     }
 
     fn parse() -> Sandbox {
@@ -500,6 +549,67 @@ mod tests {
                 assert!(BpfProgram::try_from(filter).is_ok());
             }
         }
+    }
+
+    /// Landlock keeps signals in only since Linux 6.12, so the filter does it alone.
+    #[test]
+    fn no_role_can_signal_another_process() {
+        use seccompiler::{SeccompCmpArgLen::Qword, SeccompCmpOp, SeccompCondition, SeccompRule};
+        let only = |arg, is: u64| {
+            let masked = SeccompCmpOp::MaskedEq(LOW);
+            let condition = SeccompCondition::new(arg, Qword, masked, is).unwrap();
+            SeccompRule::new(vec![condition]).unwrap()
+        };
+        for sandbox in [parse(), front(), store(false), store(true)] {
+            let rules = sandbox.rules("x86_64").unwrap();
+            assert_eq!(rules[&234], [only(0, std::process::id().into())], "tgkill");
+            let owner = [8, 10, 15].map(|set| only(1, set)); // F_SETOWN, F_SETSIG, F_SETOWN_EX
+            assert!(!rules[&72].is_empty(), "fcntl");
+            assert!(rules[&72].iter().all(|rule| !owner.contains(rule)));
+            let names = names(&sandbox);
+            for never in [
+                "tkill",
+                "rt_sigqueueinfo",
+                "rt_tgsigqueueinfo",
+                "pidfd_send_signal",
+            ] {
+                assert!(!names.contains(never), "{never}");
+            }
+        }
+    }
+
+    /// certbot's layout: what's configured is a link out of its directory.
+    #[test]
+    fn a_front_end_reads_a_certificate_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (live, archive) = (dir.path().join("live"), dir.path().join("archive"));
+        for made in [&live, &archive] {
+            fs::create_dir(made).unwrap();
+        }
+        let link = |name: &str| {
+            fs::write(archive.join(name), b"x").unwrap();
+            let link = live.join(name);
+            std::os::unix::fs::symlink(Path::new("../archive").join(name), &link).unwrap();
+            link
+        };
+        let mut settings = front_settings();
+        settings.tls = CertFiles {
+            cert: link("cert.pem"),
+            key: link("key.pem"),
+        };
+        let files = settings.tls.clone();
+        let outside = dir.path().join("other");
+        fs::write(&outside, b"x").unwrap();
+        confined(
+            Sandbox::new(&self::settings(Own::Front(settings))),
+            move || {
+                assert_eq!(fs::read(&files.cert).unwrap(), b"x");
+                assert_eq!(fs::read(&files.key).unwrap(), b"x");
+                // Renewed.
+                assert!(fs::read_dir(&archive).is_ok());
+                assert!(fs::read(&outside).is_err());
+            },
+        );
     }
 
     /// Both walls hold for a thread, so each test confines one of its own and then lets it end.
