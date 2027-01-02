@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-Use GitHub's [private vulnerability reporting](https://github.com/justin13888/hopmail/security/advisories/new). Please don't open a public issue. You'll get an answer within a week; fixes go into the next release, and the advisory is published with it.
+Use GitHub's [private vulnerability reporting](https://github.com/hopmail/hopmail/security/advisories/new). Please don't open a public issue. You'll get an answer within a week; fixes go into the next release, and the advisory is published with it.
 
 Only the latest release is supported.
 
@@ -65,4 +65,4 @@ Both binaries set `RLIMIT_CORE` to 0 and `PR_SET_DUMPABLE` to 0 before reading a
 
 ### Supply chain
 
-Every Rust dependency is checked by cargo-deny and cargo-vet, and every direct dependency is justified in [DEPENDENCIES.md](DEPENDENCIES.md). Web packages must be a week old before pnpm installs them, and none may run install scripts. GitHub Actions are pinned by commit and checked by zizmor. Release binaries and images carry build provenance attestations: `gh attestation verify <file> --repo justin13888/hopmail`.
+Every Rust dependency is checked by cargo-deny and cargo-vet, and every direct dependency is justified in [DEPENDENCIES.md](DEPENDENCIES.md). Web packages must be a week old before pnpm installs them, and none may run install scripts. GitHub Actions are pinned by commit and checked by zizmor. Release binaries and images carry build provenance attestations: `gh attestation verify <file> --repo hopmail/hopmail`. Versions up to 0.1.0-alpha.6 were built before the repository moved; verify those with `--owner justin13888 --signer-repo justin13888/hopmail` instead of `--repo`.

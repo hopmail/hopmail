@@ -9,7 +9,7 @@ edition = "2024"
 # `mise run msrv` and only moves when a dependency or language feature needs it.
 rust-version = "1.98"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/justin13888/hopmail"
+repository = "https://github.com/hopmail/hopmail"
 authors = ["Justin Chung"]
 keywords = ["smtp", "email", "mx", "encryption", "relay"]
 categories = ["email", "network-programming"]

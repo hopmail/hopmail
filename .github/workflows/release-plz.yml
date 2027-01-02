@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   pr:
-    if: github.repository_owner == 'justin13888' && vars.HOPMAIL_RELEASES == 'true'
+    if: github.repository == 'hopmail/hopmail' && vars.HOPMAIL_RELEASES == 'true'
     runs-on: ubuntu-24.04
     steps:
       - id: app
@@ -44,7 +44,7 @@ jobs:
         run: release-plz release-pr --git-token "$GITHUB_TOKEN"
 
   release:
-    if: github.repository_owner == 'justin13888' && vars.HOPMAIL_RELEASES == 'true'
+    if: github.repository == 'hopmail/hopmail' && vars.HOPMAIL_RELEASES == 'true'
     runs-on: ubuntu-24.04
     environment: crates-io
     permissions:
