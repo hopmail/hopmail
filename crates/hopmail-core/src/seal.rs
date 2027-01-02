@@ -57,6 +57,10 @@ pub struct Meta {
     pub authentication_results: String,
     /// Set when a `handoff` recipient was accepted: which class vouched, and how.
     pub handoff: Option<String>,
+    /// The message is marked as internationalized (RFC 6531): the client gave `SMTPUTF8`, or an
+    /// address is beyond ASCII. False in metadata sealed before this field existed.
+    #[serde(default)]
+    pub smtputf8: bool,
 }
 
 impl std::fmt::Debug for Meta {
@@ -586,16 +590,38 @@ mod tests {
         let mut v = serde_json::to_value(meta()).unwrap();
         v["added_later"] = serde_json::json!({"x": 1});
         v["recipients"][0]["also_new"] = serde_json::json!(true);
-        let json = serde_json::to_vec(&v).unwrap();
+        let opened = parse_frame(&frame(&v)).unwrap();
+        assert_eq!(&opened.message[..], b"body");
+        assert_eq!(opened.meta.recipients[0].target, "me@mail.internal");
+    }
+
+    #[test]
+    fn frames_from_before_the_smtputf8_mark_still_open() {
+        let marked = Meta {
+            smtputf8: true,
+            ..meta()
+        };
+        let mut v = serde_json::to_value(&marked).unwrap();
+        assert!(parse_frame(&frame(&v)).unwrap().meta == marked);
+        v.as_object_mut().unwrap().remove("smtputf8").unwrap();
+        let old = parse_frame(&frame(&v)).unwrap().meta;
+        let unmarked = Meta {
+            smtputf8: false,
+            ..marked
+        };
+        assert!(old == unmarked, "the rest is as it was sealed");
+    }
+
+    /// A frame around `body`, with this metadata.
+    fn frame(meta: &serde_json::Value) -> SecretVec {
+        let json = serde_json::to_vec(meta).unwrap();
         let mut frame = SecretVec::with_capacity(64 + json.len());
         frame.extend_from_slice(HEAD);
         frame.extend_from_slice(b"body");
         frame.extend_from_slice(&json);
         frame.extend_from_slice(&u32::try_from(json.len()).unwrap().to_be_bytes());
         frame.extend_from_slice(TAIL);
-        let opened = parse_frame(&frame).unwrap();
-        assert_eq!(&opened.message[..], b"body");
-        assert_eq!(opened.meta.recipients[0].target, "me@mail.internal");
+        frame
     }
 
     fn meta() -> Meta {
@@ -616,6 +642,7 @@ mod tests {
             }],
             authentication_results: "mx.example.org; spf=pass".into(),
             handoff: None,
+            smtputf8: false,
         }
     }
 

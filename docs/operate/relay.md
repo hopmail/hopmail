@@ -49,7 +49,7 @@ The rules are those of [Inbound mail](../mail/inbound.md), whose ids and tables 
 
 **What is refused on results.** Every DMARC failure under `p=reject` (`auth.enforce_dmarc_reject`), which is stricter than [the policy it will follow](../mail/inbound.md#why-preject-often-means-junk), and what fails [the check of From](#the-from-check) (`auth.enforce_single_from_domain`). Replies never say why an address was refused, so its state can't be probed. No content scoring, Sieve or blocklists here: that belongs to the server that can read the mail.
 
-**What is recorded.** Every other result travels inside the seal and arrives in `Authentication-Results`: SPF, DKIM, DMARC, ARC, `iprev` (forward-confirmed reverse DNS). A comment beside our name holds the rest: whether the EHLO name resolves to the client, a missing `Date` or `Message-ID`, repeated fields, a line over 998 bytes, raw 8-bit headers without `SMTPUTF8`, and `SMTPUTF8` for internationalized mail. `Authentication-Results` that name our host are removed on arrival; no other byte changes (INB.12).
+**What is recorded.** Every other result travels inside the seal and arrives in `Authentication-Results`: SPF, DKIM, DMARC, ARC, `iprev` (forward-confirmed reverse DNS). A comment beside our name holds the rest: whether the EHLO name resolves to the client, a missing `Date` or `Message-ID`, repeated fields, a line over 998 bytes, and raw 8-bit headers without `SMTPUTF8`. Mail whose sender gave `SMTPUTF8`, or with an address beyond ASCII, is marked as internationalized inside the seal, for [the drain](drain.md) to pass on. `Authentication-Results` that name our host are removed on arrival; no other byte changes (INB.12).
 
 ## The From check
 

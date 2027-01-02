@@ -392,6 +392,7 @@ impl Aliases {
             recipients: vec![],
             authentication_results: String::new(),
             handoff: None,
+            smtputf8: false,
         };
         let sealed = hopmail_core::seal::seal_all(&self.seal, data, &meta)
             .map_err(|e| AliasError::Seal(e.to_string()))?;

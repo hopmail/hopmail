@@ -398,6 +398,7 @@ mod tests {
             recipients: vec![],
             authentication_results: String::new(),
             handoff: None,
+            smtputf8: false,
         }
     }
 

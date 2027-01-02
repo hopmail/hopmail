@@ -705,6 +705,7 @@ mod tests {
             }],
             authentication_results: String::new(),
             handoff: None,
+            smtputf8: false,
         };
         let sealed = seal_all(&to, b"Subject: t\r\n\r\nhello\r\n", &meta).unwrap();
         let addr = downstream(last).await;

@@ -1220,12 +1220,9 @@ async fn envelope_internationalized_mail_stays_marked() {
         assert!(c.reply().await.starts_with("250"));
         let meta = spooled(&q).meta;
         assert_eq!(meta.mail_from, from);
+        assert_eq!(meta.smtputf8, marked, "{from}{params}");
         let results = &meta.authentication_results;
-        assert_eq!(
-            results.contains("SMTPUTF8"),
-            marked,
-            "{from}{params}: {results}"
-        );
+        assert!(!results.contains("SMTPUTF8"), "{results}");
     }
 }
 
@@ -1343,11 +1340,7 @@ async fn message_that_is_odd_is_recorded_and_unchanged() {
             format!("{WHOLE}X: \u{fc}\r\n\r\nhi"),
             " (8-bit header without SMTPUTF8)",
         ),
-        (
-            " SMTPUTF8",
-            format!("{WHOLE}X: \u{fc}\r\n\r\n\u{fc}"),
-            " (SMTPUTF8)",
-        ),
+        (" SMTPUTF8", format!("{WHOLE}X: \u{fc}\r\n\r\n\u{fc}"), ""),
         // Unknown fields, odd MIME and any character set are nothing to note.
         (
             "",
