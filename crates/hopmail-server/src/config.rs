@@ -481,7 +481,7 @@ mod tests {
             colour = "red"
             [log]
             level = "info"
-            formt = "json"
+            colour = "json"
             format = "xml"
             [telemetry]
             listen = 9090
@@ -494,7 +494,7 @@ mod tests {
             volume = "var"
             max_message_size = "25 apples"
             max_connections = 0
-            max_connections = 5
+            max_clients = 5
             imap = { listen = "[::]:993", port = 1 }
             jmap = { listen = "[::]:993" }
             [[server.lmtp.peer]]
@@ -506,7 +506,7 @@ mod tests {
         );
         for expected in [
             "colour: no such setting",
-            "log.formt: ",
+            "log.colour: ",
             "log.format: ",
             "telemetry.listen: ",
             "telemetry.otlp_endpoint: ",
@@ -518,7 +518,7 @@ mod tests {
             "server.root_key: required",
             "server.max_message_size: ",
             "server.max_connections: between",
-            "server.max_connections: no such setting",
+            "server.max_clients: no such setting",
             "server.service_ca: required",
             "server.tls: `imap` needs a certificate",
             "server.imap.port: no such setting",
