@@ -55,6 +55,19 @@ async fn plain_signs_in_with_and_without_an_initial_response() {
     client.say("AUTHENTICATE PLAIN =").await.ends("BAD");
 }
 
+/// All of signing in has one limit, also the wait for a response.
+#[tokio::test(start_paused = true)]
+async fn a_response_that_does_not_come_ends_the_connection() {
+    let office = office().await;
+    let begun = tokio::time::Instant::now();
+    let mut client = office.connect().await;
+    tokio::time::sleep(std::time::Duration::from_secs(100)).await;
+    client.send("a AUTHENTICATE PLAIN\r\n").await;
+    assert_eq!(client.line().await, "+ ");
+    assert!(client.rest().await.starts_with("* BYE"));
+    assert_eq!(begun.elapsed().as_secs(), 120);
+}
+
 #[tokio::test]
 async fn whatever_is_wrong_gets_the_same_answer() {
     let office = office().await;

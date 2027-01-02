@@ -2,6 +2,7 @@
 
 use std::sync::atomic::Ordering;
 
+use base64::Engine as _;
 use hopmail_model::Role;
 use imap_codec::ResponseCodec;
 use imap_codec::decode::Decoder as _;
@@ -177,6 +178,60 @@ async fn an_unknown_encoding_is_refused() {
         .await
         .ends("NO [UNKNOWN-CTE]");
     client.say("FETCH 1 BODY.PEEK[1]").await.ok();
+    // Nobody has read what couldn't be given.
+    client
+        .say("FETCH 1 BINARY[1]")
+        .await
+        .ends("NO [UNKNOWN-CTE]");
+    client
+        .say("FETCH 1 FLAGS")
+        .await
+        .says(["* 1 FETCH (FLAGS ())"]);
+}
+
+/// However many ranges are asked for, a part is decoded and a header looked through once.
+#[tokio::test]
+async fn many_items_are_found_in_one_go() {
+    let office = office().await;
+    let body = base64::engine::general_purpose::STANDARD.encode([b'x'; 3_000]);
+    let fields: Vec<_> = (0..100).map(|n| format!("X-{n}: {n}\r\n")).collect();
+    let fields = fields.concat();
+    let message = format!("{fields}Content-Transfer-Encoding: base64\r\n\r\n{body}");
+    let mut client = with_message(&office, &message).await;
+    let items: Vec<_> = (0..100).map(|n| format!("BINARY.PEEK[1]<{n}.2>")).collect();
+    let answer = client.say(&format!("FETCH 1 ({})", items.join(" "))).await;
+    answer.ok();
+    assert!(answer.lines[0].ends_with("BINARY[1]<99> {2}\r\nxx)"));
+    let decoded = office.how.decoded.load(Ordering::Relaxed);
+    assert!(decoded <= 2 * body.len(), "{decoded}");
+    let items: Vec<_> = (0..100)
+        .map(|n| format!("BODY.PEEK[HEADER.FIELDS (X-{n})]"))
+        .collect();
+    let answer = client.say(&format!("FETCH 1 ({})", items.join(" "))).await;
+    answer.ok();
+    for n in 0..100 {
+        let field = format!("X-{n}: {n}\r\n\r\n");
+        let text = format!("(X-{n})] {{{}}}\r\n{field}", field.len());
+        assert!(answer.lines[0].contains(&text), "{text}");
+    }
+}
+
+/// RFC 7162 section 3.1: once a client has asked for it, every change is told with its MODSEQ.
+#[tokio::test]
+async fn being_read_is_told_with_its_modseq() {
+    let office = office().await;
+    office.deliver("one").await;
+    let mut client = office.ada().await;
+    client.say("SELECT INBOX (CONDSTORE)").await.ok();
+    let answer = client.say("FETCH 1 BODY[TEXT]").await;
+    let now = client.say("NOOP").await;
+    now.says::<&str>([]).ok();
+    let modseq = answer.number("MODSEQ (");
+    answer.has("FLAGS (\\Seen)");
+    client
+        .say("FETCH 1 MODSEQ")
+        .await
+        .has(&format!("MODSEQ ({modseq})"));
 }
 
 #[tokio::test]
