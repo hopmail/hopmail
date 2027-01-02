@@ -66,7 +66,7 @@ impl World {
         let server = match Ledger::create(&whose, Directory::default()) {
             Err(hopmail_journal::Error::Exists) => {
                 whose.term = next_term(&whose)?;
-                Ledger::open(&whose, Directory::default())?.0
+                Ledger::open(&whose, Directory::default(), None)?
             }
             created => created?,
         };
@@ -91,7 +91,7 @@ impl World {
             term: 0,
         };
         whose.term = next_term(&whose)?;
-        let (server, _) = Ledger::open(&whose, Directory::default())?;
+        let server = Ledger::open(&whose, Directory::default(), None)?;
         let volume = server.state().volume;
         let volume = volume.ok_or(hopmail_journal::Error::Malformed("no incarnation"))?;
         let term = whose.term;
@@ -108,7 +108,13 @@ impl World {
                 term,
             };
             let recorded = server.state().positions.get(&id).copied();
-            let account = Account::open(&whose, volume.incarnation, parsers.parser(), recorded);
+            let account = Account::open(
+                &whose,
+                volume.incarnation,
+                parsers.parser(),
+                recorded,
+                held.clone(),
+            );
             let account = account.inspect_err(|error| {
                 tracing::error!(
                     kind = kind::DAMAGE,
@@ -187,7 +193,13 @@ impl World {
                 term: self.term,
             };
             make_dir(&whose.dir).map_err(|e| error::io(&e, "an account's directory"))?;
-            let account = Account::create(&whose, self.incarnation, self.parsers.parser(), now)?;
+            let account = Account::create(
+                &whose,
+                self.incarnation,
+                self.parsers.parser(),
+                now,
+                self.held.clone(),
+            )?;
             let info = AccountInfo {
                 id,
                 name: new.name.clone(),

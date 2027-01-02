@@ -12,11 +12,15 @@ async fn one_process_has_it() {
     let bench = Bench::new().await;
     assert!(matches!(bench.place.open().await, Err(OpenError::Held)));
     // A session may still write, so it keeps the lock.
+    let account = bench.account();
     let Bench { place, store, desk } = bench;
     let session = desk.session.clone();
     drop((store, desk));
     assert!(matches!(place.open().await, Err(OpenError::Held)));
+    // So does a write that nobody waits for any more: all it has is the account.
     drop(session);
+    assert!(matches!(place.open().await, Err(OpenError::Held)));
+    drop(account);
     place.open().await.unwrap();
 }
 

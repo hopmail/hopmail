@@ -4,13 +4,15 @@ use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 
 use hopmail_container::Keyring;
-use hopmail_journal::{Error as Broken, Journal, Opened, Options, Place, Position, Record, Replay};
+use hopmail_core::telemetry::kind;
+use hopmail_journal::{Error as Broken, Journal, Options, Place, Position, Record, Replay};
 use hopmail_model::{AccountId, Commit, Error, Result, Time, WriteId};
 use tokio::sync::watch;
 
 use crate::{error, object, time};
 
-/// Commits after which a checkpoint is worth writing: enough to matter at a start.
+/// Commits after which a checkpoint is worth writing: enough to matter at a start. `journal.md` has
+/// it too.
 const CHECKPOINT: u64 = 1000;
 
 /// What a journal's records add up to.
@@ -76,10 +78,17 @@ impl<S: State> Ledger<S> {
         Ok(Self::new(journal, 0, state))
     }
 
-    /// Opens a journal, and brings the empty `state` up to it.
-    pub fn open(whose: &Whose<'_>, mut state: S) -> Result<(Self, Opened), Broken> {
+    /// Opens a journal that once stood at `recorded`, or later, and brings the empty `state` up to
+    /// it.
+    ///
+    /// It's read before it's opened, since opening writes: one that's refused is left as it is, for
+    /// whoever repairs it (JRN.6).
+    pub fn open(
+        whose: &Whose<'_>,
+        mut state: S,
+        recorded: Option<Position>,
+    ) -> Result<Self, Broken> {
         let (mut since, mut known) = (0, true);
-        let options = Options::default();
         let replay = |replay| {
             // The rest would add up to something else.
             if !known {
@@ -102,14 +111,37 @@ impl<S: State> Ledger<S> {
                 },
             }
         };
-        let opened = Journal::open(&whose.place(), whose.keys, whose.term, options, replay);
-        let (journal, opened) = opened?;
+        let place = whose.place();
+        let found = hopmail_journal::read(&place, whose.keys, replay)?;
         if !known {
             return Err(Broken::Malformed("a record"));
         }
+        // What's missing from the end of both copies shows only here (JRN.11).
+        if let Some(was) = recorded {
+            let is = found.position;
+            if is.commit < was.commit || (is.commit == was.commit && is.chain != was.chain) {
+                tracing::error!(
+                    kind = kind::ROLLBACK,
+                    account = %whose.account,
+                    at = is.commit,
+                    was_at = was.commit,
+                    "the journal went back in time"
+                );
+                return Err(Broken::Lost {
+                    after: is.commit,
+                    findings: found.findings,
+                });
+            }
+        }
+        let options = Options::default();
+        let (journal, opened) = Journal::open(&place, whose.keys, whose.term, options, drop)?;
+        // The volume's lock keeps others out, so the disk gave two answers.
+        if opened.position != found.position {
+            return Err(Broken::Invalid("the journal changed while it was opened"));
+        }
         let last = Commit(opened.position.commit);
         state.settle(last, Commit(opened.oldest.saturating_sub(1)));
-        Ok((Self::new(journal, since, state), opened))
+        Ok(Self::new(journal, since, state))
     }
 
     fn new(journal: Journal, since: u64, state: S) -> Self {

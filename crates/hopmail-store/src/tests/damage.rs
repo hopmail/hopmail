@@ -171,3 +171,39 @@ async fn an_object_nothing_names_is_kept() {
     again.store.world().tidy(Time(i64::MAX / 2));
     assert!(again.place.at(&stray).exists());
 }
+
+/// JRN.6: the second copy is short and the first is damaged at the recorded commit, so what's left
+/// verifies and stands before it. Opening it would cut the first copy down to that.
+#[tokio::test]
+async fn a_refused_account_is_left_as_it_is() {
+    let bench = Bench::new().await;
+    let account = bench.desk.ada.account.to_string();
+    let [first, second] = ["journal", "journal.2"].map(|copy| {
+        let files = bench.place.files_in(&format!("{account}/{copy}/"));
+        assert_eq!(files.len(), 1);
+        files[0].clone()
+    });
+    let short = fs::read(bench.place.at(&second)).unwrap();
+    bench.desk.deliver(&["Subject: lost"], "lost").await;
+    bench.store.world().tidy(Time::now());
+
+    let place = bench.place.copy();
+    let mut damaged = fs::read(place.at(&first)).unwrap();
+    assert!(damaged.len() > short.len());
+    *damaged.last_mut().unwrap() ^= 1;
+    fs::write(place.at(&first), damaged).unwrap();
+    fs::write(place.at(&second), short).unwrap();
+    let bytes = || {
+        let files = place.files_in(&account).into_iter();
+        files
+            .map(|path| (fs::read(place.at(&path)).unwrap(), path))
+            .collect::<Vec<_>>()
+    };
+    let before = bytes();
+    let store = place.open().await.unwrap();
+    let mail = inbound("next", message(&["Subject: next"], "next"));
+    let to = [bench.desk.ada.address.clone()];
+    assert_eq!(store.deliver(&mail, &to).await, [Err(Error::Damaged)]);
+    store.close().await.unwrap();
+    assert!(bytes() == before, "its files were changed");
+}

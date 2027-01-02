@@ -23,6 +23,7 @@ use crate::ledger::{Ledger, Whose};
 use crate::mail::search::{Brief, Content};
 use crate::mail::{Change, Draft, Loose, MailState, New, Seen, SeenKey, Upload, thread_keys};
 use crate::object::{Commitment, Files, said};
+use crate::volume::Held;
 
 /// Where a test can kill the process with [`hopmail_core::crash`] during a delivery, beside the
 /// points the container and the journal have: once the object is durable, and once the commit is,
@@ -38,6 +39,9 @@ pub(crate) struct Account {
     briefs: Mutex<Briefs>,
     /// Whether someone has been alerted that the volume went back in time.
     alerted: AtomicBool,
+    /// Whoever has an account may be writing to it, even after the store was dropped. So each keeps
+    /// the volume's lock (UPG.1). Last, to be let go of last.
+    _held: Arc<Held>,
 }
 
 /// What makes a delivery the same as an earlier one (FLO.3).
@@ -60,9 +64,10 @@ impl Account {
         incarnation: Incarnation,
         parser: Arc<dyn Parser>,
         now: Time,
+        held: Arc<Held>,
     ) -> Result<Self> {
         let ledger = Ledger::create(whose, MailState::new(incarnation));
-        let account = Self::new(whose, ledger.map_err(|e| error::journal(&e))?, parser);
+        let account = Self::new(whose, ledger.map_err(|e| error::journal(&e))?, parser, held);
         account.ledger.commit(now, None, |state, next| {
             let mut draft = Draft::new(state, next, now);
             draft.furnish();
@@ -77,31 +82,20 @@ impl Account {
         incarnation: Incarnation,
         parser: Arc<dyn Parser>,
         recorded: Option<Position>,
+        held: Arc<Held>,
     ) -> Result<Self, Broken> {
-        let (ledger, opened) = Ledger::open(whose, MailState::new(incarnation))?;
-        let account = Self::new(whose, ledger, parser);
-        // What's missing from the end of both copies shows only here (JRN.11).
-        if let Some(recorded) = recorded {
-            let (is, was) = (opened.position, recorded);
-            if is.commit < was.commit || (is.commit == was.commit && is.chain != was.chain) {
-                tracing::error!(
-                    kind = kind::ROLLBACK,
-                    account = %whose.account,
-                    at = is.commit,
-                    was_at = was.commit,
-                    "the journal went back in time"
-                );
-                return Err(Broken::Lost {
-                    after: is.commit,
-                    findings: opened.findings,
-                });
-            }
-        }
+        let ledger = Ledger::open(whose, MailState::new(incarnation), recorded)?;
+        let account = Self::new(whose, ledger, parser, held);
         account.compare_files().map_err(Broken::Io)?;
         Ok(account)
     }
 
-    fn new(whose: &Whose<'_>, ledger: Ledger<MailState>, parser: Arc<dyn Parser>) -> Self {
+    fn new(
+        whose: &Whose<'_>,
+        ledger: Ledger<MailState>,
+        parser: Arc<dyn Parser>,
+        held: Arc<Held>,
+    ) -> Self {
         Self {
             id: whose.account,
             files: Files::new(whose.account, whose.dir.clone(), whose.keys.clone()),
@@ -109,6 +103,7 @@ impl Account {
             parser,
             briefs: Mutex::default(),
             alerted: AtomicBool::new(false),
+            _held: held,
         }
     }
 
