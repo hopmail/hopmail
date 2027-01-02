@@ -259,7 +259,6 @@ async fn one<S: Stream>(
         Ok(peer) => peer,
         Err(names) => {
             refused("name");
-            metrics::count(kind::TLS);
             tracing::warn!(
                 kind = kind::TLS,
                 names = names.join(","),
@@ -275,7 +274,6 @@ async fn one<S: Stream>(
     {
         // Between our own parts there's nothing else (NET.2).
         refused("group");
-        metrics::count(kind::TLS);
         tracing::warn!(
             kind = kind::TLS,
             "the drain offered no post-quantum key exchange"
@@ -348,7 +346,6 @@ pub async fn watch_files(tls: Arc<Tls>, reload: Arc<tokio::sync::Notify>) {
         }
         reminded = Some(tokio::time::Instant::now());
         for (file, until) in soon {
-            metrics::count(kind::CERTIFICATE);
             let days = (until - now()).div_euclid(86_400);
             tracing::error!(
                 kind = kind::CERTIFICATE,

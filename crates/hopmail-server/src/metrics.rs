@@ -7,7 +7,9 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use hopmail_core::telemetry::kind;
+use hopmail_core::telemetry;
+use prometheus_client::collector::Collector;
+use prometheus_client::encoding::{DescriptorEncoder, EncodeMetric as _};
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
@@ -19,7 +21,7 @@ use crate::role::Role;
 /// What a process has counted since it last said.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Counts {
-    /// Logged warnings and errors, by kind (OBS.2).
+    /// Logged warnings and errors, by kind (OBS.2). Only [`take`] fills them in.
     pub errors: BTreeMap<String, u64>,
     /// Connections taken.
     pub accepted: u64,
@@ -47,39 +49,23 @@ pub fn with<T>(change: impl FnOnce(&mut Counts) -> T) -> T {
     change(&mut COUNTS.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
-/// Counts a logged warning or error.
-pub fn count(kind: &str) {
-    with(|c| *c.errors.entry(kind.to_owned()).or_default() += 1);
-}
-
-/// What's been counted since the last call.
+/// What's been counted since the last call, and logged.
 pub fn take() -> Counts {
-    with(|c| {
+    let errors = telemetry::take_errors();
+    let errors = errors.into_iter().map(|(kind, n)| (kind.to_owned(), n));
+    let counted = with(|c| {
         let now = Counts {
             open: c.open,
             certificate_expires: c.certificate_expires,
             ..Counts::default()
         };
         std::mem::replace(c, now)
-    })
+    });
+    Counts {
+        errors: errors.collect(),
+        ..counted
+    }
 }
-
-const KINDS: &[&str] = &[
-    kind::SPOOL_IO,
-    kind::LOST,
-    kind::STATE_DB,
-    kind::SEAL,
-    kind::OPEN,
-    kind::DELIVERY,
-    kind::TLS,
-    kind::PANIC,
-    kind::SANDBOX,
-    kind::MEMORY,
-    kind::DAMAGE,
-    kind::ROLLBACK,
-    kind::CERTIFICATE,
-    kind::PARSE,
-];
 
 /// Why a connection was closed before it got anywhere.
 pub const REFUSED: &[&str] = &["handshake", "name", "group"];
@@ -93,6 +79,23 @@ fn known(label: &str, all: &[&str]) -> String {
 }
 
 type Labels = Vec<(&'static str, String)>;
+
+/// Logged warnings and errors: what the roles said, and what this process logged itself, which is
+/// added when somebody looks.
+#[derive(Debug)]
+struct Errors(Family<Labels, Counter>);
+
+impl Collector for Errors {
+    fn encode(&self, mut encoder: DescriptorEncoder<'_>) -> std::fmt::Result {
+        for (kind, n) in telemetry::take_errors() {
+            let kind = vec![("kind", kind.to_owned())];
+            self.0.get_or_create(&kind).inc_by(n);
+        }
+        let (name, help) = ("hopmail_errors", "Logged warnings and errors, by kind");
+        let encoder = encoder.encode_descriptor(name, help, None, self.0.metric_type())?;
+        self.0.encode(encoder)
+    }
+}
 
 /// What `/metrics` shows.
 #[derive(Clone, Default)]
@@ -111,8 +114,7 @@ impl ServerMetrics {
     /// Creates and registers them.
     pub fn new(r: &mut Registry) -> Self {
         let m = Self::default();
-        let (name, help) = ("hopmail_errors", "Logged errors, by kind");
-        r.register(name, help, m.errors.clone());
+        r.register_collector(Box::new(Errors(m.errors.clone())));
         let (name, help) = ("hopmail_server_role_up", "Whether a role is ready");
         r.register(name, help, m.up.clone());
         let (name, help) = ("hopmail_server_role_starts", "Processes started, by role");
@@ -143,7 +145,7 @@ impl ServerMetrics {
     pub fn add(&self, role: Role, counts: &Counts) {
         let role = ("role", role.to_string());
         for (kind, n) in &counts.errors {
-            let kind = vec![("kind", known(kind, KINDS))];
+            let kind = vec![("kind", known(kind, telemetry::kind::ALL))];
             self.errors.get_or_create(&kind).inc_by(*n);
         }
         for (reason, n) in &counts.refused {
@@ -165,13 +167,6 @@ impl ServerMetrics {
         if let Some(at) = counts.certificate_expires {
             self.certificate_expires.get_or_create(&labels).set(at);
         }
-    }
-
-    /// Counts a warning or error the supervisor logged itself.
-    pub fn count(&self, kind: &'static str) {
-        self.errors
-            .get_or_create(&vec![("kind", kind.into())])
-            .inc();
     }
 
     /// A process of `role` was started.
@@ -217,8 +212,22 @@ impl Readiness {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use hopmail_core::config::{LogConfig, TelemetryConfig};
+    use hopmail_core::telemetry::kind;
+
     use super::*;
+
+    /// Counts what this test logs. nextest runs each in a process of its own.
+    pub fn log() -> telemetry::Guard {
+        telemetry::init(
+            &LogConfig::default(),
+            &TelemetryConfig::default(),
+            0,
+            "test",
+        )
+        .unwrap()
+    }
 
     fn shown(r: &Registry) -> String {
         let mut out = String::new();
@@ -257,6 +266,26 @@ mod tests {
         metrics.up(Role::Imap, false);
         let text = shown(&registry);
         assert!(text.contains("connections_open{role=\"imap\"} 0"), "{text}");
+    }
+
+    /// OBS.2: whichever process logged it, and whenever somebody looks.
+    #[test]
+    fn a_logged_line_is_shown_once() {
+        let _guard = log();
+        let mut registry = Registry::default();
+        let metrics = ServerMetrics::new(&mut registry);
+        tracing::warn!(kind = kind::CONFIG, "in a role");
+        let counts = take();
+        assert_eq!(counts.errors, [("config".to_owned(), 1)].into());
+        metrics.add(Role::Imap, &counts);
+        metrics.add(Role::Imap, &take());
+        tracing::error!(kind = kind::CONFIG, "in the supervisor");
+        for _ in 0..2 {
+            let text = shown(&registry);
+            let line = "hopmail_errors_total{kind=\"config\"} 2\n";
+            assert!(text.contains(line), "{text}");
+            assert_eq!(text.matches("# TYPE hopmail_errors counter").count(), 1);
+        }
     }
 
     #[test]

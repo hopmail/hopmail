@@ -66,7 +66,6 @@ pub fn main(role: Role) -> Result<(), String> {
         let _guard =
             hopmail_core::telemetry::init(&log, &none, settings.verbosity, "hopmail-server")?;
         if enforced == Enforced::Partly {
-            metrics::count(kind::SANDBOX);
             tracing::warn!(
                 kind = kind::SANDBOX,
                 %role,
@@ -141,7 +140,6 @@ pub(crate) async fn run_with<O: Future<Output = Opened>>(
     // Before the last count is sent, so that it's in there.
     if let Err(error) = close.await {
         // Like a crash, that's safe.
-        metrics::count(kind::STATE_DB);
         tracing::error!(kind = kind::STATE_DB, %error, "closing the volume: the next start repairs it");
     }
     let _ = channel.send(&Up::Counted(metrics::take()), None).await;
@@ -385,6 +383,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_supervisor_hears_that_the_volume_was_not_closed() {
+        let _guard = metrics::tests::log();
         let (ours, theirs) = channel::pair().unwrap();
         let (ours, theirs) = (Channel::new(ours).unwrap(), Channel::new(theirs).unwrap());
         ours.send(&Down::Stop, None).await.unwrap();

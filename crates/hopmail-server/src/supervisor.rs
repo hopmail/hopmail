@@ -451,7 +451,6 @@ impl Supervisor {
                 self.failures.remove(&Role::Parse);
             } else {
                 // The store says which message it was, if it's one that's stored.
-                self.metrics.count(kind::PARSE);
                 tracing::warn!(kind = kind::PARSE, how = exit.how, "a parser died");
             }
             self.give_parsers(asker);
@@ -462,7 +461,6 @@ impl Supervisor {
         }
         if member.dismissed {
             if !exit.clean {
-                self.metrics.count(kind::PANIC);
                 let (role, how) = (member.role, &exit.how);
                 tracing::warn!(kind = kind::PANIC, %role, how, "a process didn't stop cleanly");
             }
@@ -486,7 +484,6 @@ impl Supervisor {
         let wait = AGAIN.saturating_mul(1 << (*failures).min(20));
         let wait = wait.min(AGAIN_AT_MOST);
         *failures += 1;
-        self.metrics.count(kind::PANIC);
         tracing::error!(
             kind = kind::PANIC,
             %role,
@@ -506,7 +503,6 @@ impl Supervisor {
 
     fn report(&self, kind: &'static str, id: Id, what: &str) {
         let role = self.members.get(&id).map(|m| m.role.name());
-        self.metrics.count(kind);
         tracing::error!(kind, role, "{what}");
     }
 
@@ -1023,6 +1019,7 @@ pub(crate) mod tests {
     /// ARC.16.
     #[tokio::test(start_paused = true)]
     async fn a_front_end_that_dies_is_started_again_alone() {
+        let _guard = crate::metrics::tests::log();
         let mut server = start(false, false, false);
         let lmtp = server.link(Role::Lmtp).await;
         server.ready().await;

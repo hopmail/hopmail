@@ -165,7 +165,6 @@ impl Tls {
                 tracing::info!(ca = %ca.display(), "CA bundle reloaded");
             }
             Err(e) => {
-                crate::metrics::count(kind::TLS);
                 tracing::error!(kind = kind::TLS, error = %e, "CA bundle reload failed; keeping the old one");
             }
         }
@@ -540,6 +539,35 @@ pub(crate) mod tests {
         assert!(shake(&tls, drain()).await.0.is_err());
         let moved = ca.client(Some((&ca, "drain.example.org")));
         assert!(shake(&tls, moved).await.0.is_ok());
+    }
+
+    /// OBS.2, CRT.5: the certificate's failure is logged by `hopmail-core`, the bundle's here.
+    #[test]
+    fn a_file_that_cannot_be_reloaded_is_counted_once() {
+        let _guard = crate::metrics::tests::log();
+        let (ca, dir) = (Ca::new(), TempDir::new().unwrap());
+        let files = ca.write(&dir, MAIL, (-1, 90));
+        let bundle = dir.path().join("service-ca.pem");
+        std::fs::write(&bundle, &ca.pem).unwrap();
+        let clients = Clients::WithCertificate { ca: bundle.clone() };
+        let tls = Tls::new(&files, clients).unwrap();
+        tls.reload();
+        assert_eq!(crate::metrics::take().errors, [].into());
+        for file in [&files.cert, &bundle] {
+            let good = std::fs::read(file).unwrap();
+            let change = |text: &[u8], seconds| {
+                std::fs::write(file, text).unwrap();
+                let file = std::fs::File::options().write(true).open(file).unwrap();
+                let at = SystemTime::now() + Duration::from_secs(seconds);
+                file.set_modified(at).unwrap();
+                tls.reload();
+            };
+            change(b"nothing", 10);
+            let counted = crate::metrics::take().errors;
+            assert_eq!(counted, [("tls".to_owned(), 1)].into());
+            change(&good, 20);
+            assert_eq!(crate::metrics::take().errors, [].into());
+        }
     }
 
     #[test]

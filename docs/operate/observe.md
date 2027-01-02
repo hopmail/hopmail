@@ -13,7 +13,9 @@
 | **OBS.5** | Metrics and health need no sign-in, and listen only on a private address | |
 | **OBS.6** | No metric label holds an address, account or anything a stranger can choose | Unbounded, and personal |
 
-**Kinds:** `spool_io` `state_db` `seal` `open` `pinning` `delivery` `fallback` `handoff` `tls` `dns` `oidc` `queue_age` `queue_full` `panic` `sandbox` `lost` `memory` `damage` `rollback` `certificate` `parse`
+**Kinds:** `spool_io` `state_db` `seal` `open` `pinning` `delivery` `fallback` `handoff` `tls` `dns` `oidc` `queue_age` `queue_full` `panic` `sandbox` `lost` `memory` `damage` `rollback` `certificate` `parse` `config` `signal`
+
+`hopmail-server` counts a line by its `kind` as it's logged, whichever part logs it, and also when `log.level` hides it. A line of hopmail's without one of these kinds counts as `other`. What its libraries log has no kind and isn't counted.
 
 Each SMTP refusal is a `refused` line with `stage`, `code` and `reason`; `suppressed` counts those left out while a source was over its budget. A panic logs its location only; the process exits and the orchestrator restarts it. Traces (OTLP) cover each SMTP session and delivery.
 
