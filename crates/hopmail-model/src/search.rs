@@ -2,7 +2,13 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::debug::debug_shows_only;
 use crate::{Commit, Error, Keyword, MailboxId, MessageId, Result, State, Time, UidSet};
+
+debug_shows_only! {
+    Filter {}
+    Marked {}
+}
 
 /// Which messages.
 ///
@@ -13,7 +19,7 @@ use crate::{Commit, Error, Keyword, MailboxId, MessageId, Result, State, Time, U
 /// | `text`, `TEXT` | `Anywhere`, `Words` | `Anywhere`, `Substring` |
 /// | `minSize: n`, `LARGER n` | `SizeAtLeast(n)` | `SizeAtLeast(n + 1)` |
 /// | `NOT` of several | `Not(Or(…))` | – |
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum Filter {
     /// Those that match every one. With none, all messages.
@@ -224,7 +230,7 @@ pub struct QueryAnswer {
 }
 
 /// Text with matches in it. Nothing in it is escaped.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Marked {
     /// The text.
     pub text: String,

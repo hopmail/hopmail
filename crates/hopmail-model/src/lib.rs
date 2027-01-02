@@ -22,6 +22,9 @@
 //! added; types only a store or a parser fills in are plain, so a new field shows every place that
 //! must supply it.
 //!
+//! A type that may hold an address, a subject, a query or content doesn't show it through `Debug`
+//! (OBS.4, SEA.9).
+//!
 //! # Features
 //!
 //! `memory` has [`memory::MemoryStore`] and a fake parser. `contract` has the tests every
@@ -30,6 +33,7 @@
 mod address;
 mod admin;
 mod changes;
+mod debug;
 mod delivery;
 mod error;
 mod id;

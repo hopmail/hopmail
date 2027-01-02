@@ -99,7 +99,7 @@ pub async fn finds_by_place_and_state(store: Arc<dyn Store>) {
     desk.changed_message(MailChange::UpdateMessage(update))
         .await;
     let uid = |n| crate::Uid::new(n).unwrap();
-    for (filter, expected) in [
+    for (n, (filter, expected)) in [
         (Filter::ALL, vec![0, 1, 2]),
         (Filter::InMailbox(drafts), vec![0, 1, 2]),
         (Filter::InMailbox(work), vec![1]),
@@ -116,16 +116,19 @@ pub async fn finds_by_place_and_state(store: Arc<dyn Store>) {
         (Filter::Visible, vec![1, 2]),
         (Filter::Keyword(keyword(Keyword::FLAGGED)), vec![2]),
         (Filter::ChangedAfter(before.next()), vec![0, 2]),
-    ] {
-        let found = desk.found(&ids, filter.clone()).await;
-        assert_eq!(found, expected, "{filter:?}");
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let found = desk.found(&ids, filter).await;
+        assert_eq!(found, expected, "filter {n}");
     }
 }
 
 pub async fn finds_by_time_size_and_attachment(store: Arc<dyn Store>) {
     let (desk, ids) = three(store).await;
     let size = desk.message(ids[1]).await.size;
-    for (filter, expected) in [
+    for (n, (filter, expected)) in [
         (Filter::ReceivedBefore(Time(2000)), vec![0]),
         (Filter::ReceivedSince(Time(2000)), vec![1, 2]),
         (Filter::SentBefore(Time(8000)), vec![1]),
@@ -135,9 +138,12 @@ pub async fn finds_by_time_size_and_attachment(store: Arc<dyn Store>) {
         (Filter::SizeBelow(size), vec![]),
         (Filter::SizeBelow(size + 1), vec![1]),
         (Filter::HasAttachment, vec![2]),
-    ] {
-        let found = desk.found(&ids, filter.clone()).await;
-        assert_eq!(found, expected, "{filter:?}");
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let found = desk.found(&ids, filter).await;
+        assert_eq!(found, expected, "filter {n}");
     }
     let undated = desk.deliver(&["Subject: hi"], "").await;
     for filter in [Filter::SentBefore(Time(0)), Filter::SentSince(Time(0))] {
@@ -243,7 +249,7 @@ pub async fn combines_filters(store: Arc<dyn Store>) {
     let (desk, ids) = three(store).await;
     let green = || words(TextField::Anywhere, "green");
     let kettle = || words(TextField::Body, "kettle");
-    for (filter, expected) in [
+    for (n, (filter, expected)) in [
         (Filter::And(vec![green(), kettle()]), vec![0]),
         (Filter::Or(vec![green(), kettle()]), vec![0, 1, 2]),
         (Filter::Or(vec![]), vec![]),
@@ -253,9 +259,12 @@ pub async fn combines_filters(store: Arc<dyn Store>) {
             vec![],
         ),
         (Filter::And(vec![kettle(), not(green())]), vec![2]),
-    ] {
-        let found = desk.found(&ids, filter.clone()).await;
-        assert_eq!(found, expected, "{filter:?}");
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let found = desk.found(&ids, filter).await;
+        assert_eq!(found, expected, "filter {n}");
     }
 }
 

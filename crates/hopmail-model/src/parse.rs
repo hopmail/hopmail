@@ -9,7 +9,21 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+use crate::debug::debug_shows_only;
 use crate::{ByteRange, Plaintext, TextField, Time};
+
+debug_shows_only! {
+    Summary {}
+    AddressGroup {}
+    EmailAddress {}
+    Part { id, header, body, inside }
+    Header { field, value }
+    Disposition {}
+    HeaderValue {}
+    ThreadKeys {}
+    SearchText { field }
+    AuthResults {}
+}
 
 /// Reads messages. One belongs to one account.
 ///
@@ -84,7 +98,7 @@ pub struct Parsed {
 }
 
 /// What a list of messages shows of one.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
     /// `From`.
     pub from: Vec<AddressGroup>,
@@ -115,7 +129,7 @@ pub struct Summary {
 }
 
 /// Addresses that stand together in a header: a named group, or those outside any.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddressGroup {
     /// The group's name. `None` for addresses outside one.
     pub name: Option<String>,
@@ -124,7 +138,7 @@ pub struct AddressGroup {
 }
 
 /// An address as a header has it. It may be no valid one.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmailAddress {
     /// The name beside it, decoded.
     pub name: Option<String>,
@@ -155,7 +169,7 @@ impl fmt::Display for PartId {
 
 /// A part of a message: what IMAP's `BODYSTRUCTURE` and JMAP's `bodyStructure` say of it. Ranges
 /// count from the start of the whole message and lie inside it.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Part {
     /// Its number.
     pub id: PartId,
@@ -232,7 +246,7 @@ pub struct Nested {
 }
 
 /// Where a header field is. Its value is read from there: [`Parser::header`] understands it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Header {
     /// Its name, as written.
     pub name: String,
@@ -243,7 +257,7 @@ pub struct Header {
 }
 
 /// `Content-Disposition`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Disposition {
     /// `attachment`, `inline` or anything else, in lower case.
     pub kind: String,
@@ -296,7 +310,7 @@ pub enum HeaderForm {
 }
 
 /// A header field, read. `None` if it isn't what it was to be read as.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HeaderValue {
     /// As [`HeaderForm::Text`].
     Text(String),
@@ -312,7 +326,7 @@ pub enum HeaderValue {
 
 /// What decides which thread a message joins: one that shares an id and has the same subject (RFC
 /// 8621 section 3).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadKeys {
     /// The ids in `Message-ID`, `In-Reply-To` and `References`, without repeats.
     pub ids: Vec<String>,
@@ -321,7 +335,7 @@ pub struct ThreadKeys {
 }
 
 /// Some of a message's text.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchText {
     /// Where it's from. Never [`TextField::Anywhere`].
     pub field: TextField,
@@ -345,7 +359,7 @@ pub struct Facts {
 }
 
 /// An `Authentication-Results` field.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthResults {
     /// The name of whoever wrote it, if it can be believed.
     pub server: String,

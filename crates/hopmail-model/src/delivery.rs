@@ -6,7 +6,14 @@ use std::fmt;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+use crate::debug::debug_shows_only;
 use crate::{Address, Plaintext, Result, Time};
+
+// An edge's results name the addresses it checked.
+debug_shows_only! {
+    Inbound { edge, edge_id, message, tls, internationalized, junk }
+    DeliveryFacts { edge, edge_id, tls, internationalized }
+}
 
 /// An inbound edge, by the name in its certificate.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -20,7 +27,7 @@ impl fmt::Display for EdgeName {
 }
 
 /// A message as an edge hands it over.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Inbound {
     /// Who delivers it.
@@ -67,7 +74,7 @@ pub struct Delivered {
 
 /// What's kept beside a delivered message: what the edge said, and nothing the message says of
 /// itself.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryFacts {
     /// Who delivered it.
     pub edge: EdgeName,

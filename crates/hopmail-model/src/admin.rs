@@ -6,7 +6,14 @@ use std::collections::BTreeSet;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+use crate::debug::debug_shows_only;
 use crate::{AccountId, Address, Protocol, Result, SecretText, Time};
+
+// An account's name is often an address.
+debug_shows_only! {
+    NewAccount {}
+    AccountInfo { id, suspended, created }
+}
 
 /// How far a volume is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,7 +55,7 @@ pub trait Volumes: Send + Sync {
 }
 
 /// An account to make.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct NewAccount {
     /// What it's called, and what its owner can sign in as. No other account has the same, in any
@@ -69,7 +76,7 @@ impl NewAccount {
 }
 
 /// An account, as an administrator sees it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountInfo {
     /// Its id.
     pub id: AccountId,

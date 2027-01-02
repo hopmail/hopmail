@@ -6,7 +6,14 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+use crate::debug::debug_shows_only;
 use crate::{AccountId, Address, Commit, Error, Mail, Objects, Result, SecretText, State};
+
+// What someone signs in as is often an address.
+debug_shows_only! {
+    Credential {}
+    Profile { account }
+}
 
 /// What an app password can be for (PWD.5), and what one session serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -23,7 +30,7 @@ pub enum Protocol {
 }
 
 /// What a client presents. The store checks it, not the front end (ARC.11).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum Credential {
     /// An app password, by `PLAIN` or HTTP Basic (PWD.11).
@@ -96,7 +103,7 @@ pub trait SignIn: Send + Sync {
 }
 
 /// Who a session is for.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Profile {
     /// The account. To show to clients that want one (JMAP's `accountId`); no call takes it.
     pub account: AccountId,
