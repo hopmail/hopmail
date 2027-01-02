@@ -871,6 +871,35 @@ async fn connection_bare_cr_or_lf_in_a_command_closes() {
     assert!(c.reply().await.starts_with("250"));
 }
 
+/// A command that is too long is one refusal, however it is cut up, and its end is looked at too.
+#[tokio::test]
+async fn connection_an_overlong_command_is_one_refusal() {
+    let long = format!("NOOP {}", "x".repeat(5000));
+    for (end, bare) in [("NOOP\r\n", false), ("\nNOOP\r\n", true)] {
+        let q = start("", Offline::default()).await;
+        let mut c = Client::connect(&q).await;
+        for piece in [&long[..3000], &long[3000..], end] {
+            c.w.write_all(piece.as_bytes()).await.unwrap();
+            c.w.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let r = c.reply().await;
+        assert!(r.starts_with("500"), "{r}");
+        if bare {
+            let r = c.rest().await;
+            assert!(r.starts_with("500 5.5.2 Bare"), "{r}");
+            assert_eq!(r.lines().count(), 1, "{r}");
+        } else {
+            let r = c.cmd("RSET").await;
+            assert!(r.starts_with("250"), "{r}");
+            assert!(
+                c.cmd("QUIT").await.starts_with("221"),
+                "no reply was left over"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn connection_bare_cr_or_lf_in_a_chunk_closes() {
     let q = start("", Offline::default()).await;

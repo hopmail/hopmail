@@ -35,6 +35,8 @@ const MAX_HEADER_BYTES: usize = 1 << 20;
 const MAX_LINE: usize = 998;
 /// The reply when DNS fails where its answer decides (INB.2).
 const DNS_FAILED: &str = "Can't look up the sender's domain, try again later";
+/// The reply to a command line with a bare CR or LF in it.
+const BARE_EOL: &str = "Bare CR or LF; end lines with CRLF";
 /// The reply to AUTH.
 const NO_AUTH: &str = "AUTH not available: this server only receives";
 /// What a client may add to MAIL: the parameters of the extensions offered to it. RCPT has none (INB.5).
@@ -198,6 +200,8 @@ enum Ended {
 
 enum Phase {
     Command,
+    /// The rest of a command line that was refused before its end.
+    SkipLine,
     Data(DataReceiver),
     Bdat(BdatReceiver),
     /// BDAT after a refused transaction: discard the chunk.
@@ -668,12 +672,7 @@ impl Session {
                             .iter()
                             .any(|&b| bare(std::mem::replace(&mut last, b), b));
                         if broken {
-                            self.close(
-                                500,
-                                "5.5.2",
-                                "Bare CR or LF; end lines with CRLF",
-                                "bare_eol",
-                            );
+                            self.close(500, "5.5.2", BARE_EOL, "bare_eol");
                             break;
                         }
                         line.extend_from_slice(taken);
@@ -689,12 +688,8 @@ impl Session {
                             Err(ProtoError::NeedsMoreData { .. }) => break,
                             Err(e) => {
                                 // The parser can stop before the end of a line it refuses.
-                                if line.last() != Some(&b'\n')
-                                    && let Some(end) =
-                                        it.as_slice().iter().position(|b| *b == b'\n')
-                                {
-                                    it = it.as_slice()[end + 1..].iter();
-                                    last = b'\n';
+                                if line.last() != Some(&b'\n') {
+                                    phase = Phase::SkipLine;
                                 }
                                 self.protocol_error(&e);
                             }
@@ -703,6 +698,23 @@ impl Session {
                         if self.starttls || self.quit || self.disconnect {
                             break; // anything after these is discarded
                         }
+                    }
+                    Phase::SkipLine => {
+                        let rest = it.as_slice();
+                        let end = rest.iter().position(|b| *b == b'\n').map(|i| i + 1);
+                        let (skipped, rest) = rest.split_at(end.unwrap_or(rest.len()));
+                        it = rest.iter();
+                        if skipped
+                            .iter()
+                            .any(|&b| bare(std::mem::replace(&mut last, b), b))
+                        {
+                            self.close(500, "5.5.2", BARE_EOL, "bare_eol");
+                            break;
+                        }
+                        if end.is_none() {
+                            break;
+                        }
+                        phase = Phase::Command;
                     }
                     Phase::Data(dr) => {
                         // Unescaping only shrinks, so this never reallocates.
