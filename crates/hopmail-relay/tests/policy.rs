@@ -598,6 +598,60 @@ async fn handoff_needs_the_class_sender() {
     assert_eq!(refused[0]["dkim_pass"], "other.example");
 }
 
+/// INB.2: when DNS fails where its answer decides, the sender is asked to come back.
+#[tokio::test]
+async fn inb_02_a_handoff_dns_cannot_decide_is_deferred() {
+    let unsure = |domain: &str| Spf {
+        result: "temperror",
+        domain: domain.into(),
+        clause: "spf=temperror".into(),
+        raw: None,
+    };
+    for (to, verify) in [
+        (
+            "duck@example.org",
+            Offline {
+                dkim_unsure: vec!["duck.com".into()],
+                ..Offline::default()
+            },
+        ),
+        (
+            "duck@example.org",
+            Offline {
+                spf: Some(unsure("duck.com")),
+                ..Offline::default()
+            },
+        ),
+        (
+            "fwd@example.org",
+            Offline {
+                spf: Some(unsure("fwd.example")),
+                ..Offline::default()
+            },
+        ),
+    ] {
+        let q = start("", verify).await;
+        let mut c = Client::connect(&q).await;
+        let r = c.send("a@shop.test", to, MSG).await;
+        assert!(r.starts_with("451 4.4.3"), "{to}: {r}");
+        assert_eq!(q.spool.usage().messages, 0);
+    }
+}
+
+/// INB.11: a message whose checks take too long is neither accepted nor refused for good.
+#[tokio::test]
+async fn inb_11_checks_that_run_out_of_time_defer_the_message() {
+    let verify = Offline {
+        out_of_time: true,
+        ..Offline::default()
+    };
+    let q = start("", verify).await;
+    let mut c = Client::connect(&q).await;
+    let r = c.send("a@shop.test", "shop@example.org", MSG).await;
+    assert!(r.starts_with("451 4.4.3"), "{r}");
+    assert_eq!(q.spool.usage().messages, 0);
+}
+
 /// A forwarder qualifies on its MAIL FROM domain's SPF even when its HELO name's SPF fails.
 #[cfg(feature = "fuzzing")]
 #[tokio::test]

@@ -7,14 +7,24 @@
 
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
+use mail_auth::crypto::Algorithm;
 use mail_auth::spf::verify::SpfParameters;
 use mail_auth::stream::MessageStream;
 use mail_auth::{
-    AuthenticationResults, DkimResult, DmarcResult, DnsCache, MessageAuthenticator, SpfResult,
+    AuthenticationResults, DkimOutput, DkimResult, DmarcResult, DnsCache, MessageAuthenticator,
+    SpfOutput, SpfResult,
 };
 
 use crate::author::{self, Authors};
+use crate::bounds::{Bounded, MAX_SIGNATURES, Purse};
+
+/// How long the lookups at MAIL may take: SPF's, and the sender domain's MX (INB.11; RFC 7208, 4.6.4
+/// asks for 20 seconds at least).
+const SENDER_TIME: Duration = Duration::from_secs(20);
+/// How long the checks of a message may take, all together (INB.11).
+const MESSAGE_TIME: Duration = Duration::from_mins(1);
 
 /// SPF's verdict on a session's MAIL FROM, or its HELO for the null sender.
 #[derive(Clone, Debug)]
@@ -34,13 +44,22 @@ impl Spf {
     pub fn passes_for(&self, domain: &str) -> bool {
         self.result == "pass" && domain_within(&self.domain, domain)
     }
+
+    /// True when DNS failed before SPF could say whether it passes for `domain`.
+    pub fn unsure_for(&self, domain: &str) -> bool {
+        self.result == "temperror" && domain_within(&self.domain, domain)
+    }
 }
 
 /// Everything decided at the end of DATA.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Verdict {
-    /// `d=` of every DKIM signature that verified.
+    /// `d=` of every DKIM signature that verified and counts (INB.10).
     pub dkim_pass: Vec<String>,
+    /// `d=` of every DKIM signature whose key DNS failed to give.
+    pub dkim_unsure: Vec<String>,
+    /// The checks took too long, so nothing here says anything about the message.
+    pub out_of_time: bool,
     /// DMARC failed under `p=reject`.
     pub dmarc_reject: bool,
     /// From doesn't name exactly one valid author domain, as RFC 9989 needs. A bounce whose From is
@@ -58,6 +77,26 @@ impl Verdict {
     /// True when a DKIM signature from `domain` (or a subdomain) verified.
     pub fn dkim_passes_for(&self, domain: &str) -> bool {
         self.dkim_pass.iter().any(|d| domain_within(d, domain))
+    }
+
+    /// True when DNS failed for a DKIM signature from `domain` (or a subdomain).
+    pub fn dkim_unsure_for(&self, domain: &str) -> bool {
+        self.dkim_unsure.iter().any(|d| domain_within(d, domain))
+    }
+
+    /// Records `facts` about the message in the header, as a comment beside our name: no registered
+    /// method covers them, and a comment changes no result.
+    pub fn record(&mut self, facts: &[String]) {
+        if facts.is_empty() {
+            return;
+        }
+        let facts = facts.join(", ");
+        let end = self.header.find(';').unwrap_or(self.header.len());
+        if self.header[..end].ends_with(')') {
+            self.header.insert_str(end - 1, &format!(", {facts}"));
+        } else {
+            self.header.insert_str(end, &format!(" ({facts})"));
+        }
     }
 }
 
@@ -212,6 +251,15 @@ pub trait Verify: Send + Sync + 'static {
         message: Accumulator,
     ) -> std::pin::Pin<Box<dyn Future<Output = Verdict> + Send + 'a>>;
 
+    /// Whether `domain` says that it takes no mail (a null MX, RFC 7505). `Err` when DNS fails.
+    fn takes_no_mail<'a>(
+        &'a self,
+        domain: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+        let _ = domain;
+        Box::pin(async { Ok(false) })
+    }
+
     /// TLSA records at `name`, for the DANE check; `Ok(vec![])` when there are none.
     fn tlsa<'a>(
         &'a self,
@@ -236,6 +284,8 @@ pub struct Dns {
     hostname: String,
     /// Answers every lookup in place of DNS; set only by [`Dns::fixed`].
     records: Option<Arc<Records>>,
+    /// [`SENDER_TIME`] and [`MESSAGE_TIME`], except in tests.
+    time: (Duration, Duration),
 }
 
 impl Dns {
@@ -257,6 +307,7 @@ impl Dns {
             auth: Arc::new(auth),
             hostname: hostname.to_owned(),
             records: None,
+            time: (SENDER_TIME, MESSAGE_TIME),
         })
     }
 
@@ -278,7 +329,38 @@ impl Dns {
             auth: Arc::new(auth),
             hostname: hostname.to_owned(),
             records: Some(Arc::new(fixed::Records::new(txt))),
+            time: (SENDER_TIME, MESSAGE_TIME),
         }
+    }
+
+    /// Adds MX records to [`Dns::fixed`]: (name, preference, exchange).
+    #[cfg(feature = "fuzzing")]
+    #[must_use]
+    pub fn with_mx(mut self, mx: &[(&str, u16, &str)]) -> Self {
+        if let Some(r) = self.records.as_mut().and_then(Arc::get_mut) {
+            r.add_mx(mx);
+        }
+        self
+    }
+
+    /// Adds addresses to [`Dns::fixed`]: (name, A or AAAA record).
+    #[cfg(feature = "fuzzing")]
+    #[must_use]
+    pub fn with_addresses(mut self, addresses: &[(&str, IpAddr)]) -> Self {
+        if let Some(r) = self.records.as_mut().and_then(Arc::get_mut) {
+            r.add_addresses(addresses);
+        }
+        self
+    }
+
+    /// Adds reverse DNS to [`Dns::fixed`]: (address, name).
+    #[cfg(feature = "fuzzing")]
+    #[must_use]
+    pub fn with_ptr(mut self, ptr: &[(IpAddr, &str)]) -> Self {
+        if let Some(r) = self.records.as_mut().and_then(Arc::get_mut) {
+            r.add_ptr(ptr);
+        }
+        self
     }
 
     /// `input` with the fixed records as its cache, when there are any.
@@ -287,6 +369,42 @@ impl Dns {
             input,
             cache: self.records.as_deref(),
         }
+    }
+
+    /// SPF for `env`, within its bounds: 10 lookups, 2 empty ones and [`SENDER_TIME`] (INB.11).
+    async fn check_spf(&self, env: &Envelope<'_>) -> SpfOutput {
+        let params = spf_params(env, &self.hostname);
+        let purse = Purse::spf(env.ip);
+        let cache = Bounded::new(self.records.as_deref(), &purse);
+        let check = self
+            .auth
+            .verify_spf(mail_auth::Parameters::new(params).with_cache(&cache));
+        let Ok(out) = tokio::time::timeout(self.time.0, check).await else {
+            let domain = env.mail_from.rsplit_once('@').map_or(env.helo, |(_, d)| d);
+            return SpfOutput::new(domain.to_owned()).with_result(SpfResult::TempError);
+        };
+        if purse.too_many_voids(out.result()) {
+            return out.with_result(SpfResult::PermError);
+        }
+        out
+    }
+}
+
+/// Why a DKIM signature that verified doesn't count (INB.10), or `None` if it does. Two more reasons
+/// never get here: mail-auth reads no signature with a body length, and aws-lc verifies with no RSA
+/// key under 1024 bits.
+fn too_weak(o: &DkimOutput<'_>) -> Option<&'static str> {
+    let s = o.signature()?;
+    if *o.result() != DkimResult::Pass {
+        None
+    } else if !matches!(s.a, Algorithm::RsaSha256 | Algorithm::Ed25519Sha256) {
+        Some("not SHA-256 with RSA or Ed25519")
+    } else if !s.h.iter().any(|h| h.trim().eq_ignore_ascii_case("from")) {
+        Some("From isn't signed")
+    } else if s.l != 0 {
+        Some("signs only part of the body")
+    } else {
+        None
     }
 }
 
@@ -390,7 +508,7 @@ impl Verify for Dns {
     ) -> std::pin::Pin<Box<dyn Future<Output = Spf> + Send + 'a>> {
         Box::pin(async move {
             let params = spf_params(&env, &self.hostname);
-            let out = self.auth.verify_spf(self.params(params)).await;
+            let out = self.check_spf(&env).await;
             let clause = AuthenticationResults::new(&self.hostname)
                 .with_spf_result(&out, &params)
                 .to_string();
@@ -402,6 +520,29 @@ impl Verify for Dns {
                 domain: out.domain().to_owned(),
                 clause,
                 raw: Some(Arc::new(out)),
+            }
+        })
+    }
+
+    fn takes_no_mail<'a>(
+        &'a self,
+        domain: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let cache = self.records.as_deref().and_then(DnsCache::mx);
+            match tokio::time::timeout(self.time.0, self.auth.mx_lookup(domain, cache)).await {
+                Ok(Ok(mx)) => {
+                    let mut names = mx
+                        .records
+                        .iter()
+                        .flat_map(|r| r.exchanges.iter())
+                        .peekable();
+                    Ok(names.peek().is_some() && names.all(|n| matches!(&**n, "." | "")))
+                }
+                Ok(Err(mail_auth::Error::Dns(mail_auth::DnsError::Resolver(e)))) => Err(e),
+                // No MX records, or a name that can't have any.
+                Ok(Err(_)) => Ok(false),
+                Err(_) => Err("no answer in time".into()),
             }
         })
     }
@@ -444,103 +585,149 @@ impl Verify for Dns {
         message: Accumulator,
     ) -> std::pin::Pin<Box<dyn Future<Output = Verdict> + Send + 'a>> {
         Box::pin(async move {
-            let (from_lines, from_controls) = (message.1.count, message.1.controls);
-            let Ok(streamed) = message.0.finish() else {
-                return Verdict {
-                    header: format!(
-                        "{}; dkim=none; dmarc=none (no header section)",
-                        self.hostname
-                    ),
-                    from_unusable: true,
-                    from_lines_differ: false,
+            let checks = self.check_message(env, spf, message);
+            tokio::time::timeout(self.time.1, checks)
+                .await
+                .unwrap_or_else(|_| Verdict {
+                    out_of_time: true,
+                    header: format!("{}; none", self.hostname),
                     ..Verdict::default()
-                };
+                })
+        })
+    }
+}
+
+impl Dns {
+    /// The clause for a signature that verified but doesn't count: RFC 8601's `policy`, and why.
+    fn policy_clause(&self, o: &DkimOutput<'_>, from: &str) -> String {
+        let clause = AuthenticationResults::new(&self.hostname)
+            .with_dkim_result(o, from)
+            .to_string();
+        let why = too_weak(o).unwrap_or_default();
+        clause
+            .strip_prefix(self.hostname.as_str())
+            .unwrap_or_default()
+            .replacen("=pass", &format!("=policy ({why})"), 1)
+    }
+
+    /// DKIM, ARC and DMARC over the streamed message, for as long as it takes.
+    async fn check_message(&self, env: Envelope<'_>, spf: &Spf, message: Accumulator) -> Verdict {
+        let (from_lines, from_controls) = (message.1.count, message.1.controls);
+        let Ok(streamed) = message.0.finish() else {
+            return Verdict {
+                header: format!(
+                    "{}; dkim=none; dmarc=none (no header section)",
+                    self.hostname
+                ),
+                from_unusable: true,
+                from_lines_differ: false,
+                ..Verdict::default()
             };
-            let msg = streamed.message();
-            let (iprev, helo_note) = tokio::join!(
-                self.auth.verify_iprev(self.params(env.ip)),
-                helo_matches(self, env.helo, env.ip)
-            );
-            let dkim = self.auth.verify_dkim(self.params(&msg)).await;
-            let arc = self.auth.verify_arc(self.params(&msg)).await;
-            let mail_from_domain = env.mail_from.rsplit_once('@').map_or(env.helo, |(_, d)| d);
-            let spf_out = match &spf.raw {
-                Some(raw) => (**raw).clone(),
-                None => {
-                    self.auth
-                        .verify_spf(self.params(spf_params(&env, &self.hostname)))
-                        .await
-                }
-            };
-            let dmarc = self
-                .auth
-                .verify_dmarc(self.params(mail_from_dmarc_params(
-                    &msg,
-                    &dkim,
-                    mail_from_domain,
-                    &spf_out,
-                )))
-                .await;
-            let header = AuthenticationResults::new(&self.hostname)
-                .with_dkim_results(&dkim, msg.first_from_address())
-                .with_arc_result(&arc, env.ip)
-                .with_dmarc_result(&dmarc)
-                .with_iprev_result(&iprev, env.ip)
-                .to_string();
-            // The note goes after the authserv-id, where it reads as a comment on the whole
-            // header: at the end it would read as iprev's reason, which is about the PTR instead.
-            let header = format!(
-                "{} ({helo_note}){}",
-                self.hostname,
-                header
-                    .strip_prefix(self.hostname.as_str())
-                    .unwrap_or(&header)
-            );
-            let header = if spf.clause.is_empty() {
-                header
-            } else {
-                format!("{header}; {}", spf.clause)
-            };
-            let dkim_pass = dkim
-                .iter()
-                .filter(|o| *o.result() == DkimResult::Pass)
-                .filter_map(|o| o.signature().map(|s| s.d.to_ascii_lowercase()))
-                .collect();
-            let mut results: Vec<(&'static str, &'static str)> = dkim
-                .iter()
-                .map(|o| ("dkim", dkim_name(o.result())))
-                .collect();
-            if dkim.is_empty() {
-                results.push(("dkim", "none"));
-            }
-            results.push(("dmarc", dmarc_name(&dmarc.result())));
-            results.push(("arc", arc_name(arc.result())));
-            results.push(("iprev", iprev_name(&iprev.result)));
-            let dmarc_reject = matches!(dmarc.result(), DmarcResult::Fail(_))
-                && dmarc.policy() == mail_auth::dmarc::Policy::Reject;
-            let judged: Vec<&[u8]> = msg
-                .headers()
-                .iter()
-                .filter(|(name, _)| is_from(name))
-                .map(|(_, value)| *value)
-                .collect();
-            let from_lines_differ = from_controls || judged.len() != from_lines;
-            // A bounce may have no author domain: DMARC doesn't apply to it then, and its result
-            // stays `none`. Nobody else may.
-            let from_unusable = match author::read(&judged, msg.from_addresses()) {
+        };
+        let msg = streamed.message();
+        let (iprev, helo_note) = tokio::join!(
+            self.auth.verify_iprev(self.params(env.ip)),
+            helo_matches(self, env.helo, env.ip)
+        );
+        // The first ten signatures, and no more than ten keys for an ARC chain.
+        let (dkim_purse, arc_purse) = (Purse::signatures(), Purse::signatures());
+        let cache = Bounded::new(self.records.as_deref(), &dkim_purse);
+        let mut dkim = self
+            .auth
+            .verify_dkim(mail_auth::Parameters::new(&msg).with_cache(&cache))
+            .await;
+        dkim.truncate(MAX_SIGNATURES);
+        let (weak, dkim): (Vec<_>, Vec<_>) = dkim.into_iter().partition(|o| too_weak(o).is_some());
+        let cache = Bounded::new(self.records.as_deref(), &arc_purse);
+        let arc = self
+            .auth
+            .verify_arc(mail_auth::Parameters::new(&msg).with_cache(&cache))
+            .await;
+        let mail_from_domain = env.mail_from.rsplit_once('@').map_or(env.helo, |(_, d)| d);
+        let spf_out = match &spf.raw {
+            Some(raw) => (**raw).clone(),
+            None => self.check_spf(&env).await,
+        };
+        let dmarc = self
+            .auth
+            .verify_dmarc(self.params(mail_from_dmarc_params(
+                &msg,
+                &dkim,
+                mail_from_domain,
+                &spf_out,
+            )))
+            .await;
+        let header = AuthenticationResults::new(&self.hostname)
+            .with_dkim_results(&dkim, msg.first_from_address())
+            .with_arc_result(&arc, env.ip)
+            .with_dmarc_result(&dmarc)
+            .with_iprev_result(&iprev, env.ip)
+            .to_string();
+        // The note goes after the authserv-id, where it reads as a comment on the whole
+        // header: at the end it would read as iprev's reason, which is about the PTR instead.
+        let header = format!(
+            "{} ({helo_note}){}",
+            self.hostname,
+            header
+                .strip_prefix(self.hostname.as_str())
+                .unwrap_or(&header)
+        );
+        let header = weak.iter().fold(header, |header, o| {
+            header + &self.policy_clause(o, msg.first_from_address())
+        });
+        let header = if spf.clause.is_empty() {
+            header
+        } else {
+            format!("{header}; {}", spf.clause)
+        };
+        let dkim_pass = dkim
+            .iter()
+            .filter(|o| *o.result() == DkimResult::Pass)
+            .filter_map(|o| o.signature().map(|s| s.d.to_ascii_lowercase()))
+            .collect();
+        let dkim_unsure = dkim
+            .iter()
+            .filter(|o| matches!(o.result(), DkimResult::TempError(_)))
+            .filter_map(|o| o.signature().map(|s| s.d.to_ascii_lowercase()))
+            .collect();
+        let mut results: Vec<(&'static str, &'static str)> = dkim
+            .iter()
+            .map(|o| ("dkim", dkim_name(o.result())))
+            .chain(weak.iter().map(|_| ("dkim", "policy")))
+            .collect();
+        if results.is_empty() {
+            results.push(("dkim", "none"));
+        }
+        results.push(("dmarc", dmarc_name(&dmarc.result())));
+        results.push(("arc", arc_name(arc.result())));
+        results.push(("iprev", iprev_name(&iprev.result)));
+        let dmarc_reject = matches!(dmarc.result(), DmarcResult::Fail(_))
+            && dmarc.policy() == mail_auth::dmarc::Policy::Reject;
+        let judged: Vec<&[u8]> = msg
+            .headers()
+            .iter()
+            .filter(|(name, _)| is_from(name))
+            .map(|(_, value)| *value)
+            .collect();
+        let from_lines_differ = from_controls || judged.len() != from_lines;
+        // A bounce may have no author domain: DMARC doesn't apply to it then, and its result
+        // stays `none`. Nobody else may. Nobody may have a second From, whatever it says.
+        let from_unusable = from_lines != 1
+            || match author::read(&judged, msg.from_addresses()) {
                 Authors::Addresses => !usable_domain(dmarc.domain()),
                 Authors::Names => !env.mail_from.is_empty(),
                 Authors::Unclear => true,
             };
-            Verdict {
-                dkim_pass,
-                dmarc_reject,
-                from_unusable,
-                from_lines_differ,
-                header,
-                results,
-            }
-        })
+        Verdict {
+            dkim_pass,
+            dkim_unsure,
+            out_of_time: false,
+            dmarc_reject,
+            from_unusable,
+            from_lines_differ,
+            header,
+            results,
+        }
     }
 }
 
@@ -577,6 +764,12 @@ pub struct Offline {
     pub spf: Option<Spf>,
     /// DKIM domains to report as passing.
     pub dkim_pass: Vec<String>,
+    /// DKIM domains to report as unknown, for want of DNS.
+    pub dkim_unsure: Vec<String>,
+    /// Report that the checks ran out of time.
+    pub out_of_time: bool,
+    /// What to say about whether a sender domain takes mail.
+    pub takes_no_mail: Option<Result<bool, String>>,
     /// Report a DMARC reject.
     pub dmarc_reject: bool,
     /// Report a From without exactly one usable domain.
@@ -604,6 +797,14 @@ impl Verify for Offline {
         Box::pin(async move { out })
     }
 
+    fn takes_no_mail<'a>(
+        &'a self,
+        _domain: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+        let out = self.takes_no_mail.clone().unwrap_or(Ok(false));
+        Box::pin(async move { out })
+    }
+
     fn verify<'a>(
         &'a self,
         _env: Envelope<'a>,
@@ -612,6 +813,8 @@ impl Verify for Offline {
     ) -> std::pin::Pin<Box<dyn Future<Output = Verdict> + Send + 'a>> {
         let v = Verdict {
             dkim_pass: self.dkim_pass.clone(),
+            dkim_unsure: self.dkim_unsure.clone(),
+            out_of_time: self.out_of_time,
             dmarc_reject: self.dmarc_reject,
             from_unusable: self.from_unusable,
             from_lines_differ: self.from_lines_differ,
@@ -635,10 +838,11 @@ mod fixed {
     use std::borrow::Borrow;
     use std::collections::HashMap;
     use std::hash::Hash;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-    use mail_auth::dns::TxtRecordParser;
+    use mail_auth::dns::{DnssecStatus, TxtRecordParser};
     use mail_auth::hickory_resolver::proto::op::ResponseCode;
-    use mail_auth::{DnsCache, Negative, RecordSet, ResolverCache, TxtRecord};
+    use mail_auth::{DnsCache, Mx, Negative, RecordSet, ResolverCache, TxtRecord};
 
     const NXDOMAIN: Negative = Negative {
         code: ResponseCode::NXDomain,
@@ -672,16 +876,21 @@ mod fixed {
         fn insert(&self, _: Box<str>, _: TxtRecord, _: std::time::Instant) {}
     }
 
-    /// Every MX, A, AAAA and PTR name is NXDOMAIN.
-    pub struct Nxdomain;
+    /// The fixed records of any other type; a name they don't hold is NXDOMAIN.
+    pub struct Set<K, V>(HashMap<K, Vec<V>>);
 
-    impl<K, V> ResolverCache<K, Result<RecordSet<V>, Negative>> for Nxdomain {
-        fn get<Q>(&self, _: &Q) -> Option<Result<RecordSet<V>, Negative>>
+    impl<K: Hash + Eq, V: Clone> ResolverCache<K, Result<RecordSet<V>, Negative>> for Set<K, V> {
+        fn get<Q>(&self, name: &Q) -> Option<Result<RecordSet<V>, Negative>>
         where
             K: Borrow<Q>,
             Q: Hash + Eq + ?Sized,
         {
-            Some(Err(NXDOMAIN))
+            Some(self.0.get(name).map_or(Err(NXDOMAIN), |records| {
+                Ok(RecordSet {
+                    records: records.clone().into(),
+                    dnssec_status: DnssecStatus::default(),
+                })
+            }))
         }
 
         fn remove<Q>(&self, _: &Q) -> Option<Result<RecordSet<V>, Negative>>
@@ -695,10 +904,18 @@ mod fixed {
         fn insert(&self, _: K, _: Result<RecordSet<V>, Negative>, _: std::time::Instant) {}
     }
 
+    /// A name as mail-auth looks it up: lowercased and fully qualified.
+    fn fqdn(name: &str) -> Box<str> {
+        format!("{}.", name.trim_end_matches('.').to_ascii_lowercase()).into_boxed_str()
+    }
+
     /// Answers every lookup mail-auth makes from its cache, so none reaches the resolver.
     pub struct Records {
         txt: Txt,
-        nx: Nxdomain,
+        mx: Set<Box<str>, Mx>,
+        ipv4: Set<Box<str>, Ipv4Addr>,
+        ipv6: Set<Box<str>, Ipv6Addr>,
+        ptr: Set<IpAddr, Box<str>>,
     }
 
     impl Records {
@@ -714,39 +931,65 @@ mod fixed {
                     } else {
                         mail_auth::spf::SpfRecord::parse_records(&raw).into()
                     };
-                    // mail-auth looks names up lowercased and fully qualified.
-                    let fqdn = format!("{}.", name.trim_end_matches('.').to_ascii_lowercase());
-                    (fqdn.into_boxed_str(), parsed)
+                    (fqdn(name), parsed)
                 })
                 .collect();
             Self {
                 txt: Txt(txt),
-                nx: Nxdomain,
+                mx: Set(HashMap::new()),
+                ipv4: Set(HashMap::new()),
+                ipv6: Set(HashMap::new()),
+                ptr: Set(HashMap::new()),
+            }
+        }
+
+        pub fn add_mx(&mut self, records: &[(&str, u16, &str)]) {
+            for &(name, preference, exchange) in records {
+                let exchanges = [fqdn(exchange)].into();
+                self.mx.0.entry(fqdn(name)).or_default().push(Mx {
+                    exchanges,
+                    preference,
+                });
+            }
+        }
+
+        pub fn add_addresses(&mut self, records: &[(&str, IpAddr)]) {
+            for &(name, ip) in records {
+                match ip {
+                    IpAddr::V4(v4) => self.ipv4.0.entry(fqdn(name)).or_default().push(v4),
+                    IpAddr::V6(v6) => self.ipv6.0.entry(fqdn(name)).or_default().push(v6),
+                }
+            }
+        }
+
+        pub fn add_ptr(&mut self, records: &[(IpAddr, &str)]) {
+            for &(ip, name) in records {
+                self.ptr.0.entry(ip).or_default().push(fqdn(name));
             }
         }
     }
 
     impl DnsCache for Records {
         type Txt = Txt;
-        type Mx = Nxdomain;
-        type Ipv4 = Nxdomain;
-        type Ipv6 = Nxdomain;
-        type Ptr = Nxdomain;
+        type Mx = Set<Box<str>, Mx>;
+        type Ipv4 = Set<Box<str>, Ipv4Addr>;
+        type Ipv6 = Set<Box<str>, Ipv6Addr>;
+        type Ptr = Set<IpAddr, Box<str>>;
 
-        fn txt(&self) -> Option<&Txt> {
+        fn txt(&self) -> Option<&Self::Txt> {
             Some(&self.txt)
         }
-        fn mx(&self) -> Option<&Nxdomain> {
-            Some(&self.nx)
+        fn mx(&self) -> Option<&Self::Mx> {
+            Some(&self.mx)
         }
-        fn ipv4(&self) -> Option<&Nxdomain> {
-            Some(&self.nx)
+        fn ipv4(&self) -> Option<&Self::Ipv4> {
+            Some(&self.ipv4)
         }
-        fn ipv6(&self) -> Option<&Nxdomain> {
-            Some(&self.nx)
+        fn ipv6(&self) -> Option<&Self::Ipv6> {
+            Some(&self.ipv6)
         }
-        fn ptr(&self) -> Option<&Nxdomain> {
-            Some(&self.nx)
+        fn ptr(&self) -> Option<&Self::Ptr> {
+            Some(&self.ptr)
         }
     }
 }
@@ -857,7 +1100,6 @@ Joe.\r
         for from in [
             format!("From: {joe}\r\n"),
             format!("From: {joe}, <ann@football.example.com>\r\n"),
-            format!("From: {joe}\r\nFrom: {joe}\r\n"),
             format!("From: team: {joe};\r\n"),
         ] {
             let v = fixed_verdict(&headers(&from)).await;
@@ -988,7 +1230,7 @@ Joe.\r
                 }
             }
         }
-        // Such a line alone is no reason to refuse; nor is a From in a folded field, in the body
+        // Such a line alone says nothing about From; nor does a From in a folded field, in the body
         // or in a message the body quotes, nor the separator line of an mbox file.
         for (env, message) in [
             (
@@ -1538,6 +1780,7 @@ Joe.\r
             ),
             hostname: "mx.example.org".to_owned(),
             records: None,
+            time: (SENDER_TIME, MESSAGE_TIME),
         }
     }
 
@@ -1672,5 +1915,301 @@ Joe.\r
         );
         let iprev = v.header.split(';').find(|r| r.contains("iprev=")).unwrap();
         assert!(!iprev.contains("helo"), "{iprev}");
+    }
+
+    /// One message signed in every way INB.10 tells apart, with throwaway keys. Each signature
+    /// verifies.
+    #[cfg(feature = "fuzzing")]
+    const RSA_2048: &str = "v=1; a=rsa-sha256; c=relaxed/relaxed; d=football.example.com; s=big; h=from:to:subject; bh=UrA8rmgY3eNBotmDWtzAmHyn5RyZv8Gea45sNGsP0zw=; b=UWAUpLuxtYvpliusSArlvyjk4NtstUqzMuc7qGclGogOf87TiY1lt3wJrlVZGr25xy5zS1yO9uwo3aMCd8p9d34PL3bWqUL8vP/TQEh1NNA5b+n8q2m+mNsSopcKoAmnV9av3tycrbWwCqmek8tbH42Vi+ZUpDjYlBgJlELYjIi0IKns5otVsPi1C6c2MtruyO5qxuJDKf2bYe3n1S/VUXwV/UcOmtU+yq4m/703mn3+KrXVjr4dDYAfydthAfCoz1nR/jEXg3SHTUBH/s9I8KohlSR3OG/IzbKXijOfrI2veVWxmsOi+TgKhqpW3IN187K7ir7UN89OjDrzCmORww==";
+    #[cfg(feature = "fuzzing")]
+    const RSA_1024: &str = "v=1; a=rsa-sha256; c=relaxed/relaxed; d=football.example.com; s=least; h=from:to:subject; bh=UrA8rmgY3eNBotmDWtzAmHyn5RyZv8Gea45sNGsP0zw=; b=JWCZUWS6f5l7wtHYvSwW8JoWzkYkEWtTz1LwO0fzMtYM0DY+4WQcxuDEdC2ymGFW53mHld9GIMzgseR+AP9470UsgPRIMoUnpxYylIA77XDpaRKCQVjQylxvsY10pWcf8z8SydcJh1pc2WEysJ7LAq4XMZ3elEMwy2K1GxSC8Z8=";
+    #[cfg(feature = "fuzzing")]
+    const RSA_768: &str = "v=1; a=rsa-sha256; c=relaxed/relaxed; d=football.example.com; s=small; h=from:to:subject; bh=UrA8rmgY3eNBotmDWtzAmHyn5RyZv8Gea45sNGsP0zw=; b=PeI69be7jSvWPtaDiA/ffeN0zaMI+B918jgfi5A8QM8LmijsT4lZfhaTBhxYIYm3Zqc1IpPHniaqFhXGhDQwi1bIXiSQeIKNZ/8hbzsh4DLKatKUwtMJ3+viKQm2K/rc";
+    #[cfg(feature = "fuzzing")]
+    const RSA_SHA1: &str = "v=1; a=rsa-sha1; c=relaxed/relaxed; d=football.example.com; s=big; h=from:to:subject; bh=xm5+S+1pD83h2S7N/hIJHs4cack=; b=HKasm2zt6Wly4EldtlOQUzpfnE3ib+XApISek1vanX/fHfVjquL0eY2wkysr54PR1F8lsF4BrfIcs7QWWAW8cj+3U/rleAUh03tyJWJcdWP6BaXEfzVRbglFHaMHsLmmUcGnCIfC+YrzDrauM7kh7epfvwjPEzSnytquW70kIrYNFu+1CNVE6YNwoItMD7kjlrnjaEn5UgQIkMXSAGun5BCKfdC1gKM1e82vjTJYuDyjzvrxw6xHkulakf6Cf0eeJ94OVCrjZsxcLJb6MO1VENF9HbVktLe50T6Zn5BfJt6OjkU6NZSzb3YIqJeDo0RRm5wZV20CsR0ESMZwYnihlw==";
+    #[cfg(feature = "fuzzing")]
+    const ED25519: &str = "v=1; a=ed25519-sha256; c=relaxed/relaxed; d=football.example.com; s=brisbane; h=from:to:subject; bh=UrA8rmgY3eNBotmDWtzAmHyn5RyZv8Gea45sNGsP0zw=; b=VZgwFJNb9e6V8t09zkL9IsGYQxHPcyXhBaSPNBiKIjKynC30aTT1OopXHx403UUnngaBq4xX1z4HxYXrOthvCA==";
+    #[cfg(feature = "fuzzing")]
+    const NO_FROM: &str = "v=1; a=ed25519-sha256; c=relaxed/relaxed; d=football.example.com; s=brisbane; h=to:subject; bh=UrA8rmgY3eNBotmDWtzAmHyn5RyZv8Gea45sNGsP0zw=; b=u3LRLIQSV8UzABDWDLSY4zwSAsr2ulWQKOVDGQoKCEoNaaHL2dtM/ei9uCZu324YRlob+cuaCppufnOd82dYBQ==";
+    #[cfg(feature = "fuzzing")]
+    const LENGTH: &str = "v=1; a=ed25519-sha256; c=relaxed/relaxed; d=football.example.com; s=brisbane; h=from:to:subject; l=5; bh=UrA8rmgY3eNBotmDWtzAmHyn5RyZv8Gea45sNGsP0zw=; b=5JRIWBF7RqvKmKK1zYXpTDXFggAkOFHJm9dQ96UlV894uELYWtdU8JRICEpIotJMNALEqp+bvZIqb04o0de1Bw==";
+
+    /// The message those signatures are for, with `signatures` on top.
+    #[cfg(feature = "fuzzing")]
+    fn signed(signatures: &[&str]) -> String {
+        let fields: Vec<String> = signatures
+            .iter()
+            .map(|s| format!("DKIM-Signature: {s}\r\n"))
+            .collect();
+        fields.concat() + &headers("From: <joe@football.example.com>\r\n")
+    }
+
+    #[cfg(feature = "fuzzing")]
+    fn signers() -> Dns {
+        Dns::fixed(
+            "mx.example.org",
+            &[
+                (
+                    "big._domainkey.football.example.com",
+                    "v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA+nFZ7KzJqoaobYfqpDb5utLwcjSFtix3P9gbJBWgyUrF69UxqLgWBGDoPqxr+Po/XbTuxSOcPVDzWPHrS6/8v9815Khht6bKcpWc0onz2IjGL2AOKm+rOSMOUCcU6SRvil80CIDBpkKMavLWAJsoKiNJJF34x0g7+teXJ7+OTvy8dVwBP19OBZTFn1ZMoclvcmdJDj8Aq2AxUo6pzfJOuVZyqAACoXVqSq1q5cXUMJhNJTHjqaj6E2Ra+7IgNF5zo/v4fv3JdZ1Cffp8gk3jK3X5BuNWrz7yh0kN8x8tqARkhxLx4Z/opt0KsNbzx87mnDhRLM4SKM6uJ2PblVULfwIDAQAB",
+                ),
+                (
+                    "least._domainkey.football.example.com",
+                    "v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCxuXfY1ZgPVDxSnImV1hse8LTubAhvk9v2XKkvJhKxCuODgUXD/X0JDXSOycG4wb4tYGNFVX9TrKW7kcw779YUmdL2oNs+4IMuoFPwWXLVeIP83knn7DmRyBYZ8zpJkicyVT7GY2HV2X/g3v4RG5sYiZFqkD5w6+gOgMUYH5VKkwIDAQAB",
+                ),
+                (
+                    "small._domainkey.football.example.com",
+                    "v=DKIM1; k=rsa; p=MHwwDQYJKoZIhvcNAQEBBQADawAwaAJhAMZ5W/v4FE6CyA07j5EsFqIeEU5THIi1yUPrDHK2/jBt7nfmhqL5+82Wj2qQCEtzC4p7qTM6jEjIgkeHU8gX5sM8IHBCEKRD90kem5T4QEZhGn9bdHFkwjbJ9ryWKdIG7QIDAQAB",
+                ),
+                (
+                    "brisbane._domainkey.football.example.com",
+                    "v=DKIM1; k=ed25519; p=11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=",
+                ),
+                ("_dmarc.football.example.com", "v=DMARC1; p=reject"),
+            ],
+        )
+    }
+
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn inb_10_sha256_with_rsa_or_ed25519_over_from_counts() {
+        for s in [RSA_2048, RSA_1024, ED25519] {
+            let v = verdict_by(&signers(), "x@other.example", signed(&[s])).await;
+            assert_eq!(v.dkim_pass, ["football.example.com"], "{s}: {v:?}");
+            assert!(v.header.contains("dkim=pass"), "{v:?}");
+            assert!(v.results.contains(&("dmarc", "pass")), "{v:?}");
+        }
+    }
+
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn inb_10_any_other_signature_proves_nothing() {
+        for (s, result) in [
+            (RSA_768, "dkim=fail"),
+            (RSA_SHA1, "dkim=policy (not SHA-256 with RSA or Ed25519)"),
+            (NO_FROM, "dkim=policy (From isn't signed)"),
+            (LENGTH, "dkim=neutral"),
+        ] {
+            let v = verdict_by(&signers(), "x@other.example", signed(&[s])).await;
+            assert_eq!(v.dkim_pass, Vec::<String>::new(), "{s}: {v:?}");
+            assert!(v.header.contains(result), "{result}: {v:?}");
+            assert!(!v.header.contains("dkim=pass"), "{v:?}");
+            assert!(v.results.contains(&("dmarc", "fail")), "{v:?}");
+            // Beside one that counts, it takes nothing away.
+            let v = verdict_by(&signers(), "x@other.example", signed(&[s, ED25519])).await;
+            assert_eq!(v.dkim_pass, ["football.example.com"], "{s}: {v:?}");
+        }
+    }
+
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn inb_11_the_first_ten_signatures_are_checked() {
+        let broken = ED25519.replace("b=VZ", "b=VY");
+        assert_ne!(broken, ED25519);
+        let mut signatures = vec![broken.as_str(); MAX_SIGNATURES - 1];
+        signatures.push(ED25519);
+        let v = verdict_by(&signers(), "x@other.example", signed(&signatures)).await;
+        assert_eq!(v.dkim_pass, ["football.example.com"], "the tenth: {v:?}");
+        signatures.insert(0, &broken);
+        let v = verdict_by(&signers(), "x@other.example", signed(&signatures)).await;
+        assert_eq!(v.dkim_pass, Vec::<String>::new(), "the eleventh: {v:?}");
+        assert_eq!(v.header.matches("dkim=").count(), MAX_SIGNATURES);
+    }
+
+    /// SPF's result for `other.example`, whose record is `record`, among others.
+    #[cfg(feature = "fuzzing")]
+    async fn spf_of(record: &str, others: &[(String, &str)]) -> Spf {
+        let mut txt = vec![("other.example", record)];
+        txt.extend(others.iter().map(|(n, r)| (n.as_str(), *r)));
+        let found = [1, 2, 3].map(|n| (format!("a{n}.example"), IpAddr::from([198, 51, 100, n])));
+        let found: Vec<(&str, IpAddr)> = found.iter().map(|(n, ip)| (n.as_str(), *ip)).collect();
+        Dns::fixed("mx.example.org", &txt)
+            .with_addresses(&found)
+            .spf(Envelope {
+                ip: "192.0.2.1".parse().unwrap(),
+                helo: "mail.other.example",
+                mail_from: "x@other.example",
+            })
+            .await
+    }
+
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn inb_11_spf_stops_after_ten_lookups() {
+        let others: Vec<(String, &str)> = (0..11)
+            .map(|n| (format!("i{n}.example"), "v=spf1 ?all"))
+            .collect();
+        for (n, result) in [(10, "pass"), (11, "permerror")] {
+            let includes: Vec<String> = (0..n).map(|n| format!("include:i{n}.example")).collect();
+            let includes = includes.join(" ");
+            let spf = spf_of(&format!("v=spf1 {includes} ip4:192.0.2.1 -all"), &others).await;
+            assert_eq!(spf.result, result, "{n}: {}", spf.clause);
+        }
+    }
+
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn inb_11_spf_stops_after_two_empty_lookups() {
+        for (mechanisms, result) in [
+            ("a:no1.example a:no2.example", "pass"),
+            ("a:no1.example a:no2.example mx:no3.example", "permerror"),
+            (
+                "a:no1.example mx:no2.example exists:no3.example",
+                "permerror",
+            ),
+            ("ptr:no1.example a:no2.example", "pass"),
+            ("a:a1.example a:a2.example a:a3.example", "pass"),
+            (
+                "a:a1.example a:no1.example a:a2.example a:no2.example",
+                "pass",
+            ),
+        ] {
+            let spf = spf_of(&format!("v=spf1 {mechanisms} ip4:192.0.2.1 -all"), &[]).await;
+            assert_eq!(spf.result, result, "{mechanisms}: {}", spf.clause);
+            assert!(
+                spf.clause.contains(&format!("spf={result}")),
+                "{}",
+                spf.clause
+            );
+        }
+    }
+
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn inb_11_the_checks_end_in_time() {
+        let mut dns = failing_dns(false).await;
+        dns.time = (Duration::from_millis(5), Duration::from_millis(5));
+        let env = Envelope {
+            ip: "192.0.2.1".parse().unwrap(),
+            helo: "mail.other.example",
+            mail_from: "x@other.example",
+        };
+        let spf = dns.spf(env.clone()).await;
+        assert_eq!(spf.result, "temperror", "{}", spf.clause);
+        assert!(spf.unsure_for("other.example"));
+        assert!(dns.takes_no_mail("other.example").await.is_err());
+        let mut acc = Accumulator::new();
+        acc.write(signed(&[ED25519]).as_bytes());
+        let v = dns.verify(env, &spf, acc).await;
+        assert!(v.out_of_time && v.dkim_pass.is_empty(), "{v:?}");
+    }
+
+    /// INB.2: a signature whose key can't be had is unknown, not wrong.
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn inb_02_a_failed_key_lookup_leaves_a_signature_unknown() {
+        let dns = failing_dns(true).await;
+        let v = verdict_by(&dns, "x@other.example", signed(&[ED25519])).await;
+        assert!(v.dkim_unsure_for("football.example.com"), "{v:?}");
+        assert!(!v.dkim_passes_for("football.example.com") && !v.out_of_time);
+        assert!(dns.takes_no_mail("other.example").await.is_err());
+    }
+
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn envelope_a_null_mx_is_a_lone_dot() {
+        let dns = Dns::fixed("mx.example.org", &[]).with_mx(&[
+            ("null.example", 0, "."),
+            ("mail.example", 10, "mx.mail.example"),
+            ("both.example", 0, "."),
+            ("both.example", 10, "mx.both.example"),
+        ]);
+        for (domain, none) in [
+            ("null.example", true),
+            ("NULL.example", true),
+            ("mail.example", false),
+            ("both.example", false),
+            ("unknown.example", false),
+        ] {
+            assert_eq!(dns.takes_no_mail(domain).await, Ok(none), "{domain}");
+        }
+    }
+
+    /// Reverse DNS and the EHLO name are written down, whatever they say.
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn connection_reverse_dns_and_ehlo_name_are_recorded() {
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let other: IpAddr = "192.0.2.9".parse().unwrap();
+        let message = headers("From: <x@other.example>\r\n");
+        for (helo, forward, iprev, note) in [
+            (
+                "mail.other.example",
+                ip,
+                "pass",
+                "helo name resolves to the client",
+            ),
+            (
+                "mail.other.example",
+                other,
+                "fail",
+                "helo name resolves elsewhere",
+            ),
+            ("nowhere.example", ip, "pass", "helo name doesn't resolve"),
+            (
+                "[192.0.2.1]",
+                ip,
+                "pass",
+                "helo is the client's address literal",
+            ),
+            ("[192.0.2.9]", ip, "pass", "helo is another address literal"),
+        ] {
+            let dns = Dns::fixed("mx.example.org", &[])
+                .with_ptr(&[(ip, "mail.other.example")])
+                .with_addresses(&[("mail.other.example", forward)]);
+            let env = Envelope {
+                ip,
+                helo,
+                mail_from: "x@other.example",
+            };
+            let spf = dns.spf(env.clone()).await;
+            let mut acc = Accumulator::new();
+            acc.write(message.as_bytes());
+            let v = dns.verify(env, &spf, acc).await;
+            let start = format!("mx.example.org ({note});");
+            assert!(v.header.starts_with(&start), "{helo}: {}", v.header);
+            assert!(v.header.contains(&format!("iprev={iprev}")), "{}", v.header);
+        }
+    }
+
+    /// Whatever they say, two From fields are one too many.
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn message_has_exactly_one_from() {
+        let x = "From: <x@other.example>\r\n";
+        for (from, good) in [
+            (String::new(), false),
+            (x.into(), true),
+            (x.repeat(2), false),
+        ] {
+            for env in ["x@other.example", ""] {
+                let v = fixed_verdict_from(env, &headers(&from)).await;
+                assert_eq!(!v.from_unusable, good, "{from:?}: {v:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn facts_are_recorded_beside_our_name() {
+        let facts = ["no Date".to_owned(), "Subject repeated".to_owned()];
+        for (header, recorded) in [
+            (
+                "mx.example.org (helo name doesn't resolve); dkim=none (x)",
+                "mx.example.org (helo name doesn't resolve, no Date, Subject repeated); dkim=none (x)",
+            ),
+            (
+                "mx.example.org; dkim=none (x)",
+                "mx.example.org (no Date, Subject repeated); dkim=none (x)",
+            ),
+        ] {
+            let mut v = Verdict {
+                header: header.to_owned(),
+                ..Verdict::default()
+            };
+            v.record(&[]);
+            assert_eq!(v.header, header);
+            v.record(&facts);
+            assert_eq!(v.header, recorded);
+        }
     }
 }

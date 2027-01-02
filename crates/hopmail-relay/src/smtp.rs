@@ -29,6 +29,8 @@ use crate::spool::{Admission, Draft, Spool};
 
 /// The header section must end within this many bytes; DKIM needs it in memory.
 const MAX_HEADER_BYTES: usize = 1 << 20;
+/// The reply when DNS fails where its answer decides (INB.2).
+const DNS_FAILED: &str = "Can't look up the sender's domain, try again later";
 /// Protocol errors tolerated before the session is closed.
 const MAX_ERRORS: u32 = 10;
 
@@ -976,6 +978,13 @@ impl Session {
             if !spf_ok {
                 if let Some(d) = &c.require.dkim_domain {
                     needs_dkim = Some(d.clone());
+                } else if c
+                    .require
+                    .spf_domain
+                    .as_deref()
+                    .is_some_and(|d| tx.spf.unsure_for(d))
+                {
+                    return self.refuse("rcpt", 451, "4.4.3", DNS_FAILED, "handoff_dns");
                 } else {
                     let presented = Presented {
                         spf: tx.spf.result,
@@ -1234,6 +1243,16 @@ impl Session {
                 &[("method", method), ("result", result)],
             );
         }
+        if verdict.out_of_time {
+            draft.abort().await;
+            return fail(
+                self,
+                451,
+                "4.4.3",
+                "Checking the message took too long, try again later",
+                "checks_timeout",
+            );
+        }
         if verdict.dmarc_reject && self.ctx.cfg.auth.enforce_dmarc_reject {
             draft.abort().await;
             return fail(
@@ -1265,6 +1284,14 @@ impl Session {
             if let Some(dkim_domain) = &tx.needs_dkim {
                 if !verdict.dkim_passes_for(dkim_domain) {
                     draft.abort().await;
+                    let spf_unsure = self
+                        .ctx
+                        .class(class)
+                        .and_then(|c| c.require.spf_domain.as_deref())
+                        .is_some_and(|d| tx.spf.unsure_for(d));
+                    if spf_unsure || verdict.dkim_unsure_for(dkim_domain) {
+                        return fail(self, 451, "4.4.3", DNS_FAILED, "handoff_dns");
+                    }
                     let presented = Presented {
                         spf: tx.spf.result,
                         spf_domain: tx.spf.domain.clone(),

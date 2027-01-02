@@ -6,6 +6,7 @@ pub mod aliases;
 pub mod api;
 pub mod auth;
 mod author;
+mod bounds;
 pub mod control;
 pub mod dane;
 pub mod history;
