@@ -36,7 +36,8 @@ hopmail-dav.workspace = true
 hopmail-imap.workspace = true
 hopmail-jmap.workspace = true
 hopmail-lmtp.workspace = true
-hopmail-model.workspace = true
+# `memory` until the real store and parser take its place (src/backend.rs).
+hopmail-model = { workspace = true, features = ["memory"] }
 hopmail-parse.workspace = true
 hopmail-store.workspace = true
 hopmail-submission.workspace = true
