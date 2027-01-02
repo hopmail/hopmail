@@ -3,16 +3,18 @@
 //! they expire (NET.6).
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 use std::time::{Duration, SystemTime};
 
 use hopmail_core::telemetry::kind;
 use hopmail_core::tls::{ReloadingCert, TlsError, load_certs, roots};
 use rustls::crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs as crypto};
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::server::danger::ClientCertVerifier;
 use rustls::server::{NoServerSessionStorage, WebPkiClientVerifier};
 use rustls::{NamedGroup, ServerConfig};
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 use x509_parser::extensions::GeneralName;
@@ -50,15 +52,18 @@ fn provider() -> Arc<CryptoProvider> {
     })
 }
 
-fn server_config(cert: Arc<ReloadingCert>, clients: &Clients) -> Result<ServerConfig, TlsError> {
+/// What new connections are made with, and how a peer's certificate is checked if they have one.
+type Checked = (ServerConfig, Option<Arc<dyn ClientCertVerifier>>);
+
+fn server_config(cert: Arc<ReloadingCert>, clients: &Clients) -> Result<Checked, TlsError> {
     let provider = provider();
     let builder = ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?;
-    let mut config = match clients {
+    let (mut config, verifier) = match clients {
         Clients::Anyone { alpn } => {
             let mut config = builder.with_no_client_auth().with_cert_resolver(cert);
             config.alpn_protocols = alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
-            config
+            (config, None)
         }
         Clients::WithCertificate { ca } => {
             let verifier =
@@ -66,16 +71,16 @@ fn server_config(cert: Arc<ReloadingCert>, clients: &Clients) -> Result<ServerCo
                     .build()
                     .map_err(|e| rustls::Error::General(e.to_string()))?;
             let mut config = builder
-                .with_client_cert_verifier(verifier)
+                .with_client_cert_verifier(verifier.clone())
                 .with_cert_resolver(cert);
             // A resumed connection skips the certificate, which is checked every time (CRT.4).
             config.session_storage = Arc::new(NoServerSessionStorage {});
             config.send_tls13_tickets = 0;
-            config
+            (config, Some(verifier))
         }
     };
     config.max_early_data_size = 0;
-    Ok(config)
+    Ok((config, verifier))
 }
 
 /// TLS for one listener.
@@ -83,7 +88,16 @@ pub struct Tls {
     files: CertFiles,
     cert: Arc<ReloadingCert>,
     clients: Clients,
-    current: RwLock<(Arc<ServerConfig>, Option<SystemTime>)>,
+    current: RwLock<Current>,
+    /// Told when the CA bundle has changed.
+    changed: watch::Sender<()>,
+}
+
+struct Current {
+    config: Arc<ServerConfig>,
+    verifier: Option<Arc<dyn ClientCertVerifier>>,
+    /// When the CA bundle was last changed.
+    stamp: Option<SystemTime>,
 }
 
 /// A connection after its handshake.
@@ -92,6 +106,8 @@ pub struct Accepted<S> {
     pub stream: TlsStream<S>,
     /// The peer's certificate, if one was asked for.
     pub peer: Option<PeerCertificate>,
+    /// That certificate and those it came with, the leaf first. Empty if none was asked for.
+    pub chain: Vec<CertificateDer<'static>>,
     /// How the key was exchanged.
     pub group: NamedGroup,
 }
@@ -113,13 +129,18 @@ impl Tls {
     /// Loads the files, and fails if any can't be used.
     pub fn new(files: &CertFiles, clients: Clients) -> Result<Self, TlsError> {
         let cert = ReloadingCert::new(&files.cert, &files.key)?;
-        let config = server_config(cert.clone(), &clients)?;
+        let (config, verifier) = server_config(cert.clone(), &clients)?;
         let stamp = clients.ca().and_then(modified);
         Ok(Self {
             files: files.clone(),
             cert,
             clients,
-            current: RwLock::new((Arc::new(config), stamp)),
+            current: RwLock::new(Current {
+                config: Arc::new(config),
+                verifier,
+                stamp,
+            }),
+            changed: watch::Sender::new(()),
         })
     }
 
@@ -129,19 +150,19 @@ impl Tls {
         self.cert.reload_if_changed();
         let Some(ca) = self.clients.ca() else { return };
         let stamp = modified(ca);
-        let same = self
-            .current
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .1
-            == stamp;
-        if same {
+        if self.current().stamp == stamp {
             return;
         }
         match server_config(self.cert.clone(), &self.clients) {
-            Ok(config) => {
+            Ok((config, verifier)) => {
                 let mut current = self.current.write().unwrap_or_else(PoisonError::into_inner);
-                *current = (Arc::new(config), stamp);
+                *current = Current {
+                    config: Arc::new(config),
+                    verifier,
+                    stamp,
+                };
+                drop(current);
+                self.changed.send_replace(());
                 tracing::info!(ca = %ca.display(), "CA bundle reloaded");
             }
             Err(e) => {
@@ -151,22 +172,47 @@ impl Tls {
         }
     }
 
+    fn current(&self) -> RwLockReadGuard<'_, Current> {
+        self.current.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits until the CA bundle has changed and a peer with this chain would be refused (CRT.7).
+    pub async fn distrusted(&self, chain: &[CertificateDer<'static>]) {
+        let mut changed = self.changed.subscribe();
+        // Once at the start too: it may have changed since the handshake.
+        while self.trusts(chain) {
+            if changed.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    fn trusts(&self, chain: &[CertificateDer<'static>]) -> bool {
+        let verifier = self.current().verifier.clone();
+        match (verifier, chain.split_first()) {
+            (Some(verifier), Some((leaf, others))) => verifier
+                .verify_client_cert(leaf, others, UnixTime::now())
+                .is_ok(),
+            // Nobody was asked for one.
+            (None, _) => true,
+            (Some(_), None) => false,
+        }
+    }
+
     /// Shakes hands.
     pub async fn accept<S: Stream>(&self, stream: S) -> std::io::Result<Accepted<S>> {
-        let acceptor = {
-            let current = self.current.read().unwrap_or_else(PoisonError::into_inner);
-            TlsAcceptor::from(current.0.clone())
-        };
+        let acceptor = TlsAcceptor::from(self.current().config.clone());
         let stream = tokio::time::timeout(HANDSHAKE, acceptor.accept(stream)).await??;
         let (_, connection) = stream.get_ref();
-        let leaf = connection.peer_certificates().and_then(<[_]>::first);
-        let peer = leaf.map(peer_certificate).transpose()?;
+        let chain = connection.peer_certificates().unwrap_or_default().to_vec();
+        let peer = chain.first().map(peer_certificate).transpose()?;
         let group = connection
             .negotiated_key_exchange_group()
             .map_or(NamedGroup::X25519, SupportedKxGroup::name);
         Ok(Accepted {
             stream,
             peer,
+            chain,
             group,
         })
     }
@@ -343,12 +389,27 @@ pub(crate) mod tests {
                 kx_groups: provider().kx_groups.clone(),
                 ..crypto::default_provider()
             };
-            self.client_with(name, modern)
+            self.client_with(name, 90, modern)
+        }
+
+        /// Like [`client`](Self::client), for this many days from now.
+        pub fn client_for(&self, name: (&Ca, &str), days: i64) -> rustls::ClientConfig {
+            self.client_with(Some(name), days, crypto::default_provider())
+        }
+
+        /// Like [`client`](Self::client), without a post-quantum key exchange.
+        pub fn classical_client(&self, name: Option<(&Ca, &str)>) -> rustls::ClientConfig {
+            let old = CryptoProvider {
+                kx_groups: vec![crypto::kx_group::X25519],
+                ..crypto::default_provider()
+            };
+            self.client_with(name, 90, old)
         }
 
         fn client_with(
             &self,
             name: Option<(&Ca, &str)>,
+            days: i64,
             provider: CryptoProvider,
         ) -> rustls::ClientConfig {
             let mut trusted = RootCertStore::empty();
@@ -360,7 +421,7 @@ pub(crate) mod tests {
             match name {
                 None => builder.with_no_client_auth(),
                 Some((from, name)) => {
-                    let (cert, key) = from.sign(&[name], (-1, 90));
+                    let (cert, key) = from.sign(&[name], (-1, days));
                     let key = PrivateKeyDer::try_from(key.serialize_der()).unwrap();
                     let chain = vec![cert.der().clone()];
                     builder.with_client_auth_cert(chain, key).unwrap()
@@ -424,11 +485,7 @@ pub(crate) mod tests {
         let suite = suite.unwrap().suite();
         assert_eq!(suite, rustls::CipherSuite::TLS13_AES_256_GCM_SHA384);
 
-        let old = CryptoProvider {
-            kx_groups: vec![crypto::kx_group::X25519],
-            ..crypto::default_provider()
-        };
-        let (server, _) = shake(&tls, ca.client_with(None, old)).await;
+        let (server, _) = shake(&tls, ca.classical_client(None)).await;
         assert!(
             !is_post_quantum(server.unwrap().group),
             "taken, and counted"

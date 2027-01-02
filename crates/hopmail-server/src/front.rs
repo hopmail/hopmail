@@ -178,6 +178,7 @@ async fn one<S: Stream>(
     let Accepted {
         stream,
         peer,
+        chain,
         group,
     } = match tls.accept(stream).await {
         Ok(accepted) => accepted,
@@ -225,15 +226,18 @@ async fn one<S: Stream>(
         stop,
     };
     let served = protocol.serve(connection);
-    match until {
-        // A connection ends with the certificate it was opened with (CRT.7).
-        Some(until) => {
-            let left = until.saturating_sub(now());
-            let left = Duration::from_secs(left.try_into().unwrap_or_default());
-            let _ = tokio::time::timeout(left, served).await;
-        }
-        None => served.await,
-    }
+    let Some(until) = until else {
+        return served.await;
+    };
+    // A connection ends with the certificate it was opened with, or the trust in it (CRT.7).
+    let left = until.saturating_sub(now());
+    let left = Duration::from_secs(left.try_into().unwrap_or_default());
+    let over = tokio::select! {
+        () = served => return,
+        () = tokio::time::sleep(left) => "expired",
+        () = tls.distrusted(&chain) => "is from no CA in `server.service_ca` any more",
+    };
+    tracing::info!("a connection was ended: the peer's certificate {over}");
 }
 
 /// The one peer a certificate names, or its names if it's none of them, or more than one.
@@ -342,7 +346,8 @@ mod tests {
         done: tokio::task::JoinHandle<()>,
         ca: Ca,
         service: Ca,
-        _dir: TempDir,
+        tls: Arc<Tls>,
+        dir: TempDir,
     }
 
     fn peer(name: &str, role: PeerRole) -> Peer {
@@ -368,8 +373,9 @@ mod tests {
         let tls = Arc::new(Tls::new(&settings.tls, settings.clients.clone()).unwrap());
         let (pipes, taken) = mpsc::channel(10);
         let (stop, stopped) = watch::channel(false);
+        let used = tls.clone();
         let done = tokio::spawn(async move {
-            serve(Pipes(taken), tls, &settings, protocol, stopped).await;
+            serve(Pipes(taken), used, &settings, protocol, stopped).await;
         });
         Server {
             pipes,
@@ -377,7 +383,8 @@ mod tests {
             done,
             ca,
             service,
-            _dir: dir,
+            tls,
+            dir,
         }
     }
 
@@ -390,7 +397,11 @@ mod tests {
 
         /// What someone with a certificate for `name` from the service CA is told first.
         async fn as_peer(&self, name: &str) -> String {
-            let client = self.ca.client(Some((&self.service, name)));
+            self.told(self.ca.client(Some((&self.service, name)))).await
+        }
+
+        /// What this client is told first.
+        async fn told(&self, client: rustls::ClientConfig) -> String {
             let mut heard = [0; 100];
             let Ok(mut stream) = connect(client, self.pipe().await).await else {
                 return String::new();
@@ -415,6 +426,67 @@ mod tests {
         for stranger in ["web.example.org", "example.org", "*.example.org"] {
             assert_eq!(server.as_peer(stranger).await, "", "{stranger}");
         }
+    }
+
+    /// NET.2.
+    #[tokio::test]
+    async fn the_drain_has_to_be_post_quantum() {
+        let server = server(Arc::new(Whoami), 10);
+        let old = |name| server.ca.classical_client(Some((&server.service, name)));
+        assert_eq!(server.told(old("drain.example.org")).await, "");
+        // An MTA isn't ours to upgrade.
+        let mta = server.told(old("mta.example.org")).await;
+        assert_eq!(mta, "mta.example.org Mta\n");
+    }
+
+    /// Waits for the end of a connection that has just been told who it is, at most two days.
+    async fn end(mut stream: impl tokio::io::AsyncRead + Unpin) -> Duration {
+        stream.read_exact(&mut [0; 20]).await.unwrap();
+        let began = tokio::time::Instant::now();
+        let mut rest = Vec::new();
+        let days = Duration::from_hours(48);
+        let read = tokio::time::timeout(days, stream.read_to_end(&mut rest)).await;
+        assert!(read.is_ok(), "it's still open");
+        assert!(rest.is_empty(), "the protocol had no say in it");
+        began.elapsed()
+    }
+
+    /// CRT.7.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_ends_when_its_certificate_expires() {
+        let server = server(Arc::new(Whoami), 10);
+        let client = server
+            .ca
+            .client_for((&server.service, "mta.example.org"), 1);
+        let stream = connect(client, server.pipe().await).await.unwrap();
+        let took = end(stream).await;
+        let day = Duration::from_hours(24);
+        assert!((Duration::from_hours(23)..=day).contains(&took), "{took:?}");
+    }
+
+    /// CRT.7.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_ends_when_its_ca_is_no_longer_trusted() {
+        let server = server(Arc::new(Whoami), 10);
+        let replace = |pem: String, seconds| {
+            let bundle = server.dir.path().join("service.pem");
+            std::fs::write(&bundle, pem).unwrap();
+            let file = std::fs::File::options().write(true).open(&bundle).unwrap();
+            let later = std::time::SystemTime::now() + Duration::from_secs(seconds);
+            file.set_modified(later).unwrap();
+            server.tls.reload();
+        };
+        let client = server.ca.client(Some((&server.service, "mta.example.org")));
+        let stream = connect(client, server.pipe().await).await.unwrap();
+        let ended = tokio::spawn(end(stream));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        // Another beside it changes nothing.
+        replace(format!("{}{}", server.service.pem, server.ca.pem), 10);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(!ended.is_finished());
+        replace(server.ca.pem.clone(), 20);
+        let took = ended.await.unwrap();
+        assert!(took <= Duration::from_secs(121), "{took:?}");
     }
 
     #[test]
