@@ -61,6 +61,10 @@ pub struct Meta {
     /// address is beyond ASCII. False in metadata sealed before this field existed.
     #[serde(default)]
     pub smtputf8: bool,
+    /// Deliver every copy as junk: the message failed DMARC and was accepted all the same (DEC.34).
+    /// False in metadata sealed before this field existed.
+    #[serde(default)]
+    pub junk: bool,
 }
 
 impl std::fmt::Debug for Meta {
@@ -596,17 +600,21 @@ mod tests {
     }
 
     #[test]
-    fn frames_from_before_the_smtputf8_mark_still_open() {
+    fn frames_from_before_the_marks_still_open() {
         let marked = Meta {
             smtputf8: true,
+            junk: true,
             ..meta()
         };
         let mut v = serde_json::to_value(&marked).unwrap();
         assert_eq!(parse_frame(&frame(&v)).unwrap().meta, marked);
-        v.as_object_mut().unwrap().remove("smtputf8").unwrap();
+        for mark in ["smtputf8", "junk"] {
+            v.as_object_mut().unwrap().remove(mark).unwrap();
+        }
         let old = parse_frame(&frame(&v)).unwrap().meta;
         let unmarked = Meta {
             smtputf8: false,
+            junk: false,
             ..marked
         };
         assert_eq!(old, unmarked, "the rest is as it was sealed");
@@ -643,6 +651,7 @@ mod tests {
             authentication_results: "mx.example.org; spf=pass".into(),
             handoff: None,
             smtputf8: false,
+            junk: false,
         }
     }
 

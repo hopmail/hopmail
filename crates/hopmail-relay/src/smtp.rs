@@ -22,7 +22,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tracing::{Instrument as _, debug, info, warn};
 
 use crate::aliases::{Aliases, Resolution, Target, resolve};
-use crate::auth::{Accumulator, Envelope, Spf, Verify};
+use crate::auth::{Accumulator, Envelope, Spf, Verify, same_domain};
 use crate::headers::{Head, MAX_RECEIVED, Section};
 use crate::limits::{Limiter, Source, in_networks};
 use crate::metrics::{RelayMetrics, inc};
@@ -1459,16 +1459,6 @@ impl Session {
                 "checks_timeout",
             );
         }
-        if verdict.dmarc_reject && self.ctx.cfg.auth.enforce_dmarc_reject {
-            draft.abort().await;
-            return fail(
-                self,
-                550,
-                "5.7.1",
-                "Rejected by the sender domain's DMARC policy",
-                "dmarc",
-            );
-        }
         let from_refused = if verdict.from_lines_differ {
             Some("from_lines")
         } else {
@@ -1485,8 +1475,38 @@ impl Session {
                 reason,
             );
         }
+        // DEC.34: a failure is refused only if nothing authenticates, for any domain; else it's junk.
+        let unsure = verdict.dmarc_unsure.as_deref();
+        let author = verdict.dmarc_failed.as_deref().or(unsure);
+        let ours = author.is_some_and(|author| {
+            let domains = &self.ctx.cfg.domains;
+            domains.iter().any(|d| same_domain(d, author))
+        });
+        let strict = verdict.dmarc_reject || ours;
+        let junk = strict || verdict.dmarc_quarantine;
+        let authenticates = tx.spf.result == "pass" || !verdict.dkim_pass.is_empty();
+        if !authenticates && self.ctx.cfg.auth.enforce_dmarc_reject {
+            // NET.15: only where the answer DNS failed to give would change what happens.
+            let dns_decides = if unsure.is_some() {
+                junk || verdict.dmarc_unread
+            } else {
+                strict && (tx.spf.result == "temperror" || !verdict.dkim_unsure.is_empty())
+            };
+            if dns_decides {
+                draft.abort().await;
+                return fail(self, 451, "4.4.3", DNS_FAILED, "dmarc_dns");
+            }
+            if strict {
+                draft.abort().await;
+                let text = "The message fails DMARC and nothing in it authenticates";
+                return fail(self, 550, "5.7.1", text, "dmarc");
+            }
+        }
         if !odd.is_empty() {
             info!(msg = %draft.id(), odd = odd.join(", "), "recorded with the message");
+        }
+        if junk {
+            info!(msg = %draft.id(), "didn't pass DMARC; marked as junk");
         }
         let mut handoff = None;
         if let Some(class) = tx.class.as_deref().filter(|c| *c != "direct") {
@@ -1566,6 +1586,7 @@ impl Session {
             authentication_results: verdict.header.clone(),
             handoff,
             smtputf8,
+            junk,
         };
         let size = body.size;
         hopmail_core::crash::point("relay.data");

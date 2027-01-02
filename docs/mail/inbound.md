@@ -45,8 +45,8 @@ Offered: `SIZE` `PIPELINING` `8BITMIME` `CHUNKING` `SMTPUTF8` `ENHANCEDSTATUSCOD
 | &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Result | Then |
 | --- | --- | --- |
 | ![reject](../badges/reject.svg) | DMARC fails under `reject`, or for one of our own domains whatever its policy, and nothing in the message authenticates: no SPF or DKIM pass for any domain | `550` |
-| ![warn](../badges/warn.svg) | DMARC fails otherwise, under `reject` or `quarantine` | Junk, unless a trusted forwarder vouches through ARC |
-| ![warn](../badges/warn.svg) | DMARC fails or absent, policy `none` · SPF fails alone | Recorded; SPF alone breaks on forwarding |
+| ![warn](../badges/warn.svg) | DMARC fails otherwise, under `reject` or `quarantine`, or for one of our own domains whatever its policy · DNS gives no result under such a policy, but something authenticates | Junk, unless a trusted forwarder vouches through ARC |
+| ![warn](../badges/warn.svg) | DMARC fails under policy `none`, except for our own domains, or is absent · SPF fails alone | Recorded; SPF alone breaks on forwarding |
 | ![warn](../badges/warn.svg) | DKIM key under 2048 bits | Counts, recorded |
 | ![accept](../badges/accept.svg) | One aligned pass | |
 | 4xx | DNS fails where the answer decides | [NET.15](../security/network.md) |
@@ -89,7 +89,7 @@ What a client on the LMTP port may do depends on its certificate's name:
 | | Name | May |
 | --- | --- | --- |
 | **INB.30** | Inbound edge | Deliver mail, and have its results believed once INB.25 has passed |
-| **INB.31** | The drain | The same, and mark mail for a [disabled alias](../operate/relay-aliases.md) as junk, by its usual `junk_header` among the fields it puts on top. That mark from anyone else, or further down, is ignored. A sender's own at the very top of its message reads the same as the drain's, and sends that message to Junk. Its certificate has the relay's `hostname`, since the results are in that name |
+| **INB.31** | The drain | The same, and mark mail as junk, for a [disabled alias](../operate/relay-aliases.md) or because the relay [flagged it over DMARC](../operate/relay.md#checks-at-the-earliest-stage-that-can-make-them), by its usual `junk_header` among the fields it puts on top. That mark from anyone else, or further down, is ignored. A sender's own at the very top of its message reads the same as the drain's, and sends that message to Junk. Its certificate has the relay's `hostname`, since the results are in that name |
 | **INB.32** | Outbound MTA | Deliver [delivery reports](outbound.md), nothing else |
 
 Everything else a message says about itself, spam scores included, is the sender talking.
