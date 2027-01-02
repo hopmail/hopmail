@@ -5,6 +5,7 @@
 use hopmail_core::secret::{SecretVec, Zeroizing};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use std::fmt::Write as _;
 
@@ -46,7 +47,7 @@ pub struct Patience<'a> {
     pub alone_ms: &'a BTreeMap<String, Millis>,
     /// From how long on that's a refusal, if the mailbox took other mail since the last attempt too.
     pub max_ms: Option<Millis>,
-    /// Any `4xx` is a refusal.
+    /// Any `4xx` is a refusal: `drain.deferred_limit` or `drain.deferred_room` is reached.
     pub out: bool,
 }
 
@@ -70,8 +71,8 @@ pub struct Processor {
     fallback: Option<String>,
     metrics: DrainMetrics,
     hash: HashKey,
-    /// When each mailbox last took a message meant for it, since this start.
-    taken: Mutex<HashMap<String, Millis>>,
+    /// When each mailbox last took a message meant for it, since this start, by both clocks.
+    taken: Mutex<HashMap<String, (Millis, Instant)>>,
 }
 
 impl std::fmt::Debug for Processor {
@@ -554,6 +555,10 @@ impl Processor {
                     if reply.code >= 400 || deferred.is_none() {
                         deferred = Some(reply.clone());
                     }
+                    if reply.unreached() {
+                        // Nor would it be for the others.
+                        break;
+                    }
                 }
                 Outcome::PermFail(reply) => {
                     inc(&self.metrics.deliveries, &[("result", "permfail")]);
@@ -596,17 +601,21 @@ impl Processor {
         }
     }
 
-    /// Whether `target` took a message meant for it after `t`.
+    /// Whether `target` took a message meant for it after `t`. The wall clock may have been stepped since:
+    /// then its order and the time that really passed don't agree, and it says no.
     fn took_since(&self, target: &str, t: Millis) -> bool {
         let taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
         taken
             .get(&target.to_ascii_lowercase())
-            .is_some_and(|at| *at > t)
+            .is_some_and(|(at, clock)| {
+                let since = u64::try_from(now_ms().saturating_sub(t)).unwrap_or(0);
+                *at > t && clock.elapsed() <= Duration::from_millis(since)
+            })
     }
 
     fn took(&self, target: &str) {
         let mut taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
-        taken.insert(target.to_ascii_lowercase(), now_ms());
+        taken.insert(target.to_ascii_lowercase(), (now_ms(), Instant::now()));
     }
 
     /// The id inside `sealed`, if the drain's keys open it.

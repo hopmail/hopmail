@@ -11,22 +11,27 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, Buf
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
+/// A port that `bind` finds free and that no other test of this process was given: it's bound only
+/// later, and until then the system may offer it again.
+fn unused(bind: impl Fn() -> std::io::Result<std::net::SocketAddr>) -> u16 {
+    static GIVEN: Mutex<std::collections::BTreeSet<u16>> =
+        Mutex::new(std::collections::BTreeSet::new());
+    loop {
+        let port = bind().unwrap().port();
+        if GIVEN.lock().unwrap().insert(port) {
+            return port;
+        }
+    }
+}
+
 /// A free TCP port on loopback.
 pub fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    unused(|| std::net::TcpListener::bind("127.0.0.1:0")?.local_addr())
 }
 
 /// A free UDP port on loopback.
 pub fn free_udp_port() -> u16 {
-    std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    unused(|| std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr())
 }
 
 /// Makes a link key at `path`; returns its public half.
