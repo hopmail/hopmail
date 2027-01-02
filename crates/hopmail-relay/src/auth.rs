@@ -2249,30 +2249,79 @@ Joe.\r
     }
 
     /// With nothing known beforehand, no name behind the third empty answer is asked for, whichever
-    /// mechanism has it and whichever kind of address the client has.
+    /// mechanism has it and whichever kind of address the client has. An `exists` that is the last
+    /// lookup counts as matched.
     #[cfg(feature = "fuzzing")]
     #[tokio::test]
     async fn inb_11_nothing_is_looked_up_after_the_third_empty_answer() {
+        const CLIENT: &str = "ip4:192.0.2.1 ip6:2001:db8::1 -all";
         for ip in ["192.0.2.1", "2001:db8::1"] {
-            for (mechanisms, result, last) in [
-                ("exists:n1.example exists:n2.example", "pass", 2),
+            for (mechanisms, end, result, last) in [
+                ("exists:n1.example exists:n2.example", CLIENT, "pass", 2),
                 (
                     "a:n1.example mx:n2.example a:n3.example exists:n4.example exists:n5.example",
+                    CLIENT,
                     "permerror",
                     3,
                 ),
                 (
                     "exists:n1.example exists:n2.example exists:n3.example exists:n4.example a:n5.example",
+                    CLIENT,
                     "permerror",
                     3,
                 ),
                 (
                     "a:n1.example a:n2.example a:n3.example exists:n4.example include:n5.example",
+                    CLIENT,
                     "permerror",
                     3,
                 ),
+                // A record right behind it.
+                (
+                    "a:n1.example a:n2.example a:n3.example",
+                    "include:n4.example -all",
+                    "permerror",
+                    3,
+                ),
+                (
+                    "a:n1.example a:n2.example a:n3.example",
+                    "redirect=n4.example",
+                    "permerror",
+                    3,
+                ),
+                (
+                    "a:n1.example a:n2.example a:n3.example",
+                    "-all exp=n4.example",
+                    "permerror",
+                    3,
+                ),
+                (
+                    "exists:n1.example exists:n2.example exists:n3.example",
+                    "include:n4.example -all",
+                    "permerror",
+                    3,
+                ),
+                (
+                    "exists:n1.example exists:n2.example exists:n3.example",
+                    "redirect=n4.example",
+                    "permerror",
+                    3,
+                ),
+                // An `exists` that is the last lookup.
+                (
+                    "exists:n1.example exists:n2.example exists:n3.example",
+                    CLIENT,
+                    "pass",
+                    3,
+                ),
+                (
+                    "exists:n1.example exists:n2.example exists:n3.example",
+                    "-all exp=n4.example",
+                    "fail",
+                    3,
+                ),
             ] {
-                let record = format!("v=spf1 {mechanisms} ip4:192.0.2.1 ip6:2001:db8::1 -all");
+                let record = format!("v=spf1 {mechanisms} {end}");
                 let (dns, asked) = asked_dns(&record).await;
                 let env = Envelope {
                     ip: ip.parse().unwrap(),
@@ -2280,13 +2329,13 @@ Joe.\r
                     mail_from: "x@other.example",
                 };
                 let spf = dns.spf(env).await;
-                assert_eq!(spf.result, result, "{ip}, {mechanisms}: {}", spf.clause);
+                assert_eq!(spf.result, result, "{ip}, {record}: {}", spf.clause);
                 let mut asked = asked.lock().unwrap().clone();
                 asked.sort();
                 asked.dedup();
                 let mut names: Vec<String> = (1..=last).map(|n| format!("n{n}.example.")).collect();
                 names.push("other.example.".to_owned());
-                assert_eq!(asked, names, "{ip}, {mechanisms}");
+                assert_eq!(asked, names, "{ip}, {record}");
             }
         }
     }

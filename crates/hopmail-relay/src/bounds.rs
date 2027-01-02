@@ -77,12 +77,14 @@ impl Purse {
         self.spent.lock().expect("the count is never poisoned")
     }
 
-    /// Whether one more TXT record may be looked up. Once an address was turned down, none may: the
-    /// result is settled.
+    /// Whether one more TXT record may be looked up: none behind the last empty answer allowed.
+    /// mail-auth ends the check at a record it doesn't get, with `permerror` for an `include` or a
+    /// `redirect`. For the explanation of a `fail` the result stays, so an `exists` that led to it
+    /// counts as matched in [`Purse::too_many_voids`].
     fn text(&self) -> bool {
         let mut s = self.spent();
         s.keys += 1;
-        !s.refused && self.keys.is_none_or(|max| s.keys <= max)
+        s.voids + usize::from(s.open) <= MAX_VOIDS && self.keys.is_none_or(|max| s.keys <= max)
     }
 
     /// Whether one more address, MX or PTR record may be looked up.
@@ -114,7 +116,10 @@ impl Purse {
     }
 
     /// Whether the SPF check that ended in `result` met too many empty answers, which makes it a
-    /// `permerror`. An `exists` that ends the check is taken to have matched.
+    /// `permerror`.
+    ///
+    /// mail-auth tells nobody what an `exists` found. One with another address lookup behind it counts
+    /// as empty, and one that is the last of them as matched (the exception INB.11 names).
     pub fn too_many_voids(&self, result: SpfResult) -> bool {
         let s = self.spent();
         let last = s.open && !s.exists && result != SpfResult::TempError;
@@ -298,6 +303,7 @@ mod tests {
                 p.answered(true);
             }
             assert!(p.too_many_voids(Fail), "three: {p:?}");
+            assert!(!p.text(), "no record is looked up behind it");
             assert!(!p.address(), "and there is no fourth");
         }
     }
@@ -332,6 +338,8 @@ mod tests {
                 assert_eq!(exists(), [true; 2], "{p:?}");
             }
             assert!(!p.too_many_voids(Pass), "{p:?}");
+            assert!(!p.text(), "no record is looked up behind it");
+            assert!(!p.too_many_voids(Fail), "only its explanation: {p:?}");
             assert_eq!(exists(), [false; 2], "three came before this one: {p:?}");
             assert!(!p.text(), "nor is anything else looked up");
             assert!(p.too_many_voids(Fail));
