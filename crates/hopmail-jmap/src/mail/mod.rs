@@ -4,7 +4,14 @@ use async_trait::async_trait;
 use hopmail_model::{Error, MailboxName, Message, MessageId, ObjectId, Session, State};
 use serde_json::json;
 
+use self::changes::Kind;
 use crate::{Capability, Changed, DataTypes, Limits};
+
+mod changes;
+mod mailbox;
+mod query;
+mod set;
+mod thread;
 
 const MAIL: &str = "urn:ietf:params:jmap:mail";
 
@@ -20,7 +27,39 @@ pub(crate) fn capability(limits: &Limits) -> Capability {
         "emailQuerySortOptions": [],
         "mayCreateTopLevelMailbox": true,
     });
-    Capability::new(MAIL, json!({}), account).types(MailTypes)
+    Capability::new(MAIL, json!({}), account)
+        .types(MailTypes)
+        .method("Mailbox/get", |c, args| Box::pin(mailbox::get(c, args)))
+        .method("Mailbox/changes", |c, args| {
+            Box::pin(changes::changes(c, args, Kind::Mailbox))
+        })
+        .method("Mailbox/query", |c, args| {
+            Box::pin(query::mailboxes(c, args))
+        })
+        .method("Mailbox/queryChanges", |c, args| {
+            Box::pin(query::mailboxes_changed(c, args))
+        })
+        .method("Mailbox/set", |c, args| Box::pin(mailbox::set(c, args)))
+        .method("Thread/get", |c, args| Box::pin(thread::get(c, args)))
+        .method("Thread/changes", |c, args| {
+            Box::pin(changes::changes(c, args, Kind::Thread))
+        })
+        .method("Email/changes", |c, args| {
+            Box::pin(changes::changes(c, args, Kind::Email))
+        })
+}
+
+/// Messages by id, as many as are still there.
+pub(crate) async fn messages(
+    session: &dyn Session,
+    ids: &[MessageId],
+) -> Result<Vec<Message>, Error> {
+    let mut all = Vec::with_capacity(ids.len());
+    for some in ids.chunks(AT_A_TIME) {
+        let messages = session.mail()?.messages(some).await?;
+        all.extend(messages.into_iter().flatten());
+    }
+    Ok(all)
 }
 
 /// Messages by id, as many as are still there and JMAP may show.
@@ -28,11 +67,8 @@ pub(crate) async fn visible(
     session: &dyn Session,
     ids: &[MessageId],
 ) -> Result<Vec<Message>, Error> {
-    let mut all = Vec::with_capacity(ids.len());
-    for some in ids.chunks(AT_A_TIME) {
-        let messages = session.mail()?.messages(some).await?;
-        all.extend(messages.into_iter().flatten().filter(Message::visible));
-    }
+    let mut all = messages(session, ids).await?;
+    all.retain(Message::visible);
     Ok(all)
 }
 

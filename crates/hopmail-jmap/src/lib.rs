@@ -26,6 +26,7 @@ mod http;
 mod json;
 mod limits;
 mod mail;
+mod record;
 mod table;
 
 #[cfg(test)]

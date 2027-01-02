@@ -2,7 +2,9 @@
 //! connections goes over in-memory pipes.
 
 mod blobs;
+mod changes;
 mod http;
+mod mailboxes;
 mod pipes;
 mod requests;
 
