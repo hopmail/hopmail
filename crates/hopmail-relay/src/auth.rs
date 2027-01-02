@@ -681,7 +681,26 @@ impl Dns {
             .verify_dkim(mail_auth::Parameters::new(&msg).with_cache(&cache))
             .await;
         let dkim = first_signatures(msg.headers(), dkim);
-        let (weak, dkim): (Vec<_>, Vec<_>) = dkim.into_iter().partition(|o| too_weak(o).is_some());
+        // Written down in the order of the header section, those that don't count among the rest.
+        let dkim_clauses: String = dkim
+            .iter()
+            .map(|o| self.dkim_clause(o, msg.first_from_address()))
+            .collect();
+        let mut results: Vec<(&'static str, &'static str)> = dkim
+            .iter()
+            .map(|o| {
+                let weak = too_weak(o).is_some();
+                (
+                    "dkim",
+                    if weak {
+                        "policy"
+                    } else {
+                        dkim_name(o.result())
+                    },
+                )
+            })
+            .collect();
+        let dkim: Vec<_> = dkim.into_iter().filter(|o| too_weak(o).is_none()).collect();
         let cache = Bounded::new(self.records.as_deref(), &arc_purse);
         let arc = self
             .auth
@@ -701,12 +720,6 @@ impl Dns {
                 &spf_out,
             )))
             .await;
-        let clauses = |signatures: &[DkimOutput<'_>]| -> String {
-            signatures
-                .iter()
-                .map(|o| self.dkim_clause(o, msg.first_from_address()))
-                .collect()
-        };
         let header = AuthenticationResults::new(&self.hostname)
             .with_arc_result(&arc, env.ip)
             .with_dmarc_result(&dmarc)
@@ -715,13 +728,11 @@ impl Dns {
         // The note goes after the authserv-id, where it reads as a comment on the whole
         // header: at the end it would read as iprev's reason, which is about the PTR instead.
         let header = format!(
-            "{} ({helo_note}){}{}{}",
+            "{} ({helo_note}){dkim_clauses}{}",
             self.hostname,
-            clauses(&dkim),
             header
                 .strip_prefix(self.hostname.as_str())
-                .unwrap_or(&header),
-            clauses(&weak)
+                .unwrap_or(&header)
         );
         let header = if spf.clause.is_empty() {
             header
@@ -737,11 +748,6 @@ impl Dns {
             .iter()
             .filter(|o| matches!(o.result(), DkimResult::TempError(_)))
             .filter_map(|o| o.signature().map(|s| s.d.to_ascii_lowercase()))
-            .collect();
-        let mut results: Vec<(&'static str, &'static str)> = dkim
-            .iter()
-            .map(|o| ("dkim", dkim_name(o.result())))
-            .chain(weak.iter().map(|_| ("dkim", "policy")))
             .collect();
         if results.is_empty() {
             results.push(("dkim", "none"));
@@ -2150,6 +2156,37 @@ Joe.\r
                 };
                 assert_eq!(v.header.matches("dkim=").count(), count, "{v:?}");
             }
+        }
+    }
+
+    /// Whether they count or not.
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn inb_11_signatures_are_listed_in_header_order() {
+        let signatures = [RSA_SHA1, ED25519, NO_FROM, RSA_768, RSA_1024];
+        let results = ["policy", "pass", "policy", "fail", "pass"];
+        for reversed in [false, true] {
+            let (mut signatures, mut results) = (signatures, results);
+            if reversed {
+                signatures.reverse();
+                results.reverse();
+            }
+            let v = verdict_by(&signers(), "x@other.example", signed(&signatures)).await;
+            let listed: Vec<&str> = v
+                .header
+                .split(';')
+                .skip(1)
+                .map(|clause| clause.trim().split([' ', '\r', '\n']).next().unwrap())
+                .collect();
+            let wanted = results.map(|r| format!("dkim={r}"));
+            assert_eq!(listed[..wanted.len()], wanted, "{v:?}");
+            let counted: Vec<&str> = v
+                .results
+                .iter()
+                .filter(|(method, _)| *method == "dkim")
+                .map(|(_, result)| *result)
+                .collect();
+            assert_eq!(counted, results, "{v:?}");
         }
     }
 
