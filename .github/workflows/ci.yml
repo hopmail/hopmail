@@ -95,6 +95,7 @@ jobs:
             --check repo.shellcheck
             --check repo.command.layers
             --check repo.command.layers-self-test
+            --check repo.command.clippy-core
             --check repo.command.vet
             --check repo.command.deps
             --check repo.command.docs

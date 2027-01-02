@@ -65,8 +65,11 @@ description = "Cheap local gate: type-check every crate and feature"
 run = "cargo check --workspace --all-targets --all-features --locked"
 
 [tasks.clippy]
-description = "Lint every target and feature, denying warnings"
-run = "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings"
+description = "Lint every target and feature, then hopmail-core as it's deployed, denying warnings"
+run = [
+  "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings",
+  "cargo clippy -p hopmail-core --all-targets --locked -- -D warnings",
+]
 
 [tasks.test]
 description = "Run the test suite with nextest, then the doctests"
