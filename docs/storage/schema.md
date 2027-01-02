@@ -73,7 +73,11 @@ head  = { 0: 1, 1: id, 2: id, 3: uint, 4: uint, 5: uint, 6: hash, 7: commit, 8: 
 entry = { 0: commit, 1: time, ? 2: bstr, 3: [* record], ? 4: true }
         ; number, when, the client's write id, changes, more frames follow
 tail  = { 0: commit, 1: hash }
+checkpoint = { 0: uint, 1: uint, 2: uint, 3: [* record] }
+        ; highest writer's term so far, key epoch, first segment after it, the state
 ```
+
+Every frame of a commit repeats its 0, 1 and 2, and the changes are those of all its frames, in order. A segment's key epoch, and a checkpoint's, is that of the key it's sealed under. Neither it nor the term is ever lower than before (KEY.9, UPG.2). A field that isn't here is an error.
 
 ## Records
 
