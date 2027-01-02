@@ -143,6 +143,13 @@ impl Comparator {
     }
 }
 
+/// Keeps the first comparator of each property: it leaves nothing for the others to tell apart.
+fn distinct(mut sort: Vec<Comparator>) -> Vec<Comparator> {
+    let mut seen = BTreeSet::new();
+    sort.retain(|by| seen.insert(by.property.clone()));
+    sort
+}
+
 /// A property nothing is sorted by.
 pub(crate) fn no_sort(name: &str) -> Failure {
     Failure::new("unsupportedSort").because(format!("nothing is sorted by {name:.64}"))
@@ -307,7 +314,7 @@ type All<'m> = BTreeMap<MailboxId, &'m Mailbox>;
 impl Search {
     fn take(call: &Call<'_>, args: &mut Args) -> Result<Self, Failure> {
         call.account(args)?;
-        let sort = Comparator::take(args, &["name"])?;
+        let sort = distinct(Comparator::take(args, &["name"])?);
         let sort = sort.iter().map(|by| match by.property.as_str() {
             "sortOrder" => Ok((false, by.ascending)),
             "name" => Ok((true, by.ascending)),
@@ -445,4 +452,12 @@ pub(crate) async fn mailboxes_changed(call: &mut Call<'_>, mut args: Args) -> An
     let removed = touched.union(&gone).filter(|id| !created.contains(id));
     let removed: Vec<_> = removed.map(ToString::to_string).collect();
     since.answer(call, at, &removed, &added, found.len() as u64)
+}
+
+#[test]
+fn a_property_is_sorted_by_once() {
+    let sort = json!([{"property": "name"}, {"property": "sortOrder"}, {"property": "name"}]);
+    let mut args = Args::new([("sort".to_owned(), sort)].into_iter().collect());
+    let sort = Comparator::take(&mut args, &[]).ok().unwrap();
+    assert_eq!(distinct(sort).len(), 2);
 }
