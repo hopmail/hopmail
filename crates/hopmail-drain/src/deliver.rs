@@ -102,14 +102,20 @@ impl std::fmt::Display for Reply {
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
-/// What is handed over after `DATA`: the drain's `headers`, then the `message`, complete and with CRLF
-/// line endings.
+/// What is handed over after `DATA`: the drain's own headers, then the `message`, complete and with
+/// CRLF line endings.
 #[derive(Clone, Copy)]
 pub(crate) struct Mail<'a> {
+    /// The drain's headers as sent with `SMTPUTF8`.
     pub(crate) headers: &'a [u8],
+    /// The same with every address in ASCII, as sent without `SMTPUTF8`: what the drain writes
+    /// itself never gets a message refused.
+    pub(crate) ascii_headers: &'a [u8],
+    /// `headers` name an original address beyond ASCII, so `SMTPUTF8` is asked for if it's offered.
+    pub(crate) utf8_original: bool,
     pub(crate) message: &'a [u8],
-    /// A header field is internationalized, so the server has to take `SMTPUTF8` even if both
-    /// addresses are ASCII.
+    /// A header field of `message` is internationalized, so the server has to take `SMTPUTF8` even
+    /// if both addresses are ASCII.
     pub(crate) utf8_headers: bool,
 }
 
@@ -179,6 +185,8 @@ impl Downstream {
     ) -> Outcome {
         let mail = Mail {
             headers,
+            ascii_headers: headers,
+            utf8_original: false,
             message,
             utf8_headers: false,
         };
@@ -296,7 +304,9 @@ impl Downstream {
                 "the message has 8-bit content and downstream doesn't offer 8BITMIME",
             )));
         }
-        if (utf8_addresses || mail.utf8_headers) && !has_cap(&caps, "SMTPUTF8") {
+        let needed = utf8_addresses || mail.utf8_headers;
+        let offered = has_cap(&caps, "SMTPUTF8");
+        if needed && !offered {
             // Permanent: trying again can't change it, but a fallback mailbox can take it.
             let what = if utf8_addresses {
                 "addresses"
@@ -313,8 +323,10 @@ impl Downstream {
         if has_cap(&caps, "8BITMIME") {
             params.push_str(" BODY=8BITMIME");
         }
-        if utf8_addresses || mail.utf8_headers {
+        let mut headers = mail.ascii_headers;
+        if needed || offered && mail.utf8_original {
             params.push_str(" SMTPUTF8");
+            headers = mail.headers;
         }
         let r = c
             .command(&format!("MAIL FROM:<{mail_from}>{params}\r\n"))
@@ -330,7 +342,7 @@ impl Downstream {
         if r.code != 354 {
             return Ok(r.classify_not_delivered());
         }
-        write_data(&mut c.io, mail.headers, mail.message).await?;
+        write_data(&mut c.io, headers, mail.message).await?;
         // LMTP answers once per accepted recipient; there's exactly one here.
         let r = c.read_reply().await?;
         *answered = Some(c);
