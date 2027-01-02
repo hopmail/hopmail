@@ -155,6 +155,10 @@ run = "scripts/web.sh check"
 description = "Every direct dependency (Cargo and pnpm) has a row in DEPENDENCIES.md"
 run = "scripts/deps-ledger.sh"
 
+[tasks.layers]
+description = "Every crate depends only on crates in lower layers"
+run = ["scripts/layers.sh --self-test", "scripts/layers.sh"]
+
 [tasks.chart]
 description = "Lint both Helm charts and validate their rendered manifests"
 run = "scripts/chart.sh check"
@@ -177,6 +181,7 @@ run = [
   "mise run deny",
   "mise run vet",
   "mise run deps:check",
+  "mise run layers",
   "mise run diagrams:check",
   "mise run docs:check",
   "mise run references:check",
