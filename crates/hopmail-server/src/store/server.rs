@@ -15,6 +15,9 @@ use crate::wire::{self, Service, Stream, WireError, encode};
 /// Sessions one peer may have open.
 const SESSIONS: usize = 1 << 16;
 
+/// The longest answer but for an object's bytes and what's short: a list of everything.
+const LIST: usize = 16 << 20;
+
 /// Serves one peer until it goes away. Its sessions end with the socket.
 pub async fn serve<S: Stream>(
     stream: S,
@@ -124,6 +127,60 @@ impl Service for Peer {
         matches!(request, Request::In(_, Ended | Changed(_)))
     }
 
+    /// So many lists are made at a time, at least.
+    const ANSWERS: usize = 16 * LIST;
+
+    async fn room(&self, request: &Request) -> usize {
+        use SessionRequest as R;
+        /// The answer's own form around the bytes.
+        const FORM: u64 = 64;
+        match request {
+            Request::Volume
+            | Request::CreateVolume
+            | Request::ConfirmRecoveryKey(_)
+            | Request::CreateAccount(_)
+            | Request::SetAddresses(..)
+            | Request::SetSuspended(..)
+            | Request::CreateAppPassword(..)
+            | Request::RevokeAppPassword(..)
+            | Request::StartEdgeCheck(_)
+            | Request::CompleteEdgeCheck(..)
+            | Request::EdgeCheck(_)
+            | Request::RecipientExists(_)
+            | Request::SignIn(..)
+            | Request::SignOut(_)
+            | Request::In(_, R::Ended | R::State | R::Changed(_) | R::Upload(..) | R::Info(_)) => 0,
+            Request::In(id, R::Read(object, range)) => {
+                let session = self.sessions().get(id).cloned();
+                let Some(session) = session else { return 0 };
+                // Without one there's nothing to read either.
+                let Ok(info) = session.objects().info(*object).await else {
+                    return 0;
+                };
+                let length = info.size.saturating_sub(range.start).min(range.len);
+                usize::try_from(length.saturating_add(FORM)).unwrap_or(usize::MAX)
+            }
+            Request::Accounts
+            | Request::AppPasswords(_)
+            | Request::Deliver(..)
+            | Request::In(
+                _,
+                R::Profile
+                | R::Mailboxes
+                | R::List(..)
+                | R::Messages(_)
+                | R::Summaries(_)
+                | R::Threads(_)
+                | R::Holding(_)
+                | R::Delivery(_)
+                | R::Changes(..)
+                | R::Query(_)
+                | R::Snippets(..)
+                | R::Write(_),
+            ) => LIST,
+        }
+    }
+
     async fn answer(&self, request: Request) -> SecretVec {
         match request {
             Request::Volume
@@ -205,5 +262,61 @@ async fn in_session(session: &dyn Session, request: SessionRequest) -> SecretVec
         R::Query(query) => in_mail(session, |m| m.query(&query)).await,
         R::Snippets(filter, messages) => in_mail(session, |m| m.snippets(&filter, &messages)).await,
         R::Write(write) => in_mail(session, |m| m.write(&write)).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hopmail_model::contract::Desk;
+    use hopmail_model::memory::{FakeParser, MemoryStore};
+    use hopmail_model::{ByteRange, ObjectId, WriteId};
+
+    use super::*;
+
+    /// As many unread answers as fit are as much memory as they are long, so a read says its length
+    /// first.
+    #[tokio::test]
+    async fn a_read_takes_the_room_of_what_it_reads() {
+        const SIZE: usize = 100_000;
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new(Arc::new(FakeParser)));
+        let desk = Desk::new(store.clone()).await;
+        let bytes = vec![7; SIZE].into();
+        let uploaded = desk.session.objects().upload(WriteId::random(), bytes);
+        let object = uploaded.await.unwrap().id;
+        let peer = Peer {
+            parts: Parts {
+                sign_in: store.clone(),
+                store,
+            },
+            access: Access::sign_in([hopmail_model::Protocol::Mail]),
+            sessions: Mutex::default(),
+            next: AtomicU64::new(1),
+        };
+        let session = peer.open(desk.session.clone()).unwrap();
+        let read = |object: ObjectId, start, len| {
+            Request::In(
+                session,
+                SessionRequest::Read(object, ByteRange { start, len }),
+            )
+        };
+        for (start, len, expected) in [
+            (0, u64::MAX, SIZE),
+            (SIZE as u64 - 10, u64::MAX, 10),
+            (10, 1000, 1000),
+            (u64::MAX, 1, 0),
+        ] {
+            let room = peer.room(&read(object, start, len)).await;
+            let answer = peer.answer(read(object, start, len)).await;
+            assert!((expected..expected + 100).contains(&room), "{room}");
+            assert!(
+                (expected..=room).contains(&answer.len()),
+                "{}",
+                answer.len()
+            );
+        }
+        let list = Request::In(session, SessionRequest::Mailboxes);
+        assert_eq!(peer.room(&list).await, LIST);
+        let elsewhere = Request::In(session + 1, SessionRequest::Read(object, ByteRange::WHOLE));
+        assert_eq!(peer.room(&elsewhere).await, 0);
     }
 }

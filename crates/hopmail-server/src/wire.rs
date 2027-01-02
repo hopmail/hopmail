@@ -9,7 +9,9 @@
 //!
 //! The client numbers its calls and answers come in any order, so a call that waits for hours
 //! doesn't hold up another. Every length is checked before anything is allocated for it, and how
-//! much one peer can have in hand at a time is bounded: a front end is assumed hostile.
+//! much one peer can have in hand at a time is bounded: a front end is assumed hostile. That
+//! counts answers it hasn't read. Room for a long one is set aside before it's made, and while
+//! there's none the call waits.
 //!
 //! Payloads hold mail and passwords. The buffers here are zeroed; the kernel's aren't.
 
@@ -49,7 +51,7 @@ const HELLO: Duration = Duration::from_secs(10);
 const CALL: u8 = 0;
 const CANCEL: u8 = 1;
 const ANSWER: u8 = 2;
-/// The answer is longer than the client takes.
+/// The answer is longer than it may be. The payload says how long that is.
 const TOO_LARGE: u8 = 3;
 
 /// What's spoken over a stream, and in which version.
@@ -124,8 +126,11 @@ struct Frame {
     call: u64,
     payload: SecretVec,
     /// Given back once the frame is written.
-    _cost: Option<OwnedSemaphorePermit>,
+    _cost: Option<Cost>,
 }
+
+/// What a request costs, and the room that was set aside for its answer.
+type Cost = (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>);
 
 impl Frame {
     fn empty(kind: u8, call: u64) -> Self {
@@ -212,8 +217,10 @@ fn cost(length: usize, all: usize) -> u32 {
     u32::try_from(length.div_ceil(BLOCK).clamp(1, all)).unwrap_or(u32::MAX)
 }
 
-fn blocks(max: usize) -> usize {
-    (max.div_ceil(BLOCK) * 2).max(BLOCKS_AT_LEAST)
+fn blocks(max: usize, at_least: usize) -> usize {
+    (max.div_ceil(BLOCK) * 2)
+        .max(at_least.div_ceil(BLOCK))
+        .max(BLOCKS_AT_LEAST)
 }
 
 type Waiting = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<SecretVec, CallError>>>>>;
@@ -278,7 +285,10 @@ impl Client {
                 };
                 let answer = match kind {
                     ANSWER => Ok(payload),
-                    TOO_LARGE => Err(CallError::TooLarge(max as u64)),
+                    TOO_LARGE => {
+                        let most = decode(&payload).unwrap_or(max as u64);
+                        Err(CallError::TooLarge(most))
+                    }
                     _ => break,
                 };
                 let asked = lock(&answers).remove(&call);
@@ -290,7 +300,7 @@ impl Client {
             // Dropping the senders tells everyone who still waits.
             lock(&answers).clear();
         });
-        let blocks = blocks(max);
+        let blocks = blocks(max, 0);
         Ok(Self(Arc::new(Calls {
             frames,
             waiting,
@@ -333,7 +343,7 @@ impl Client {
             kind: CALL,
             call: id,
             payload,
-            _cost: Some(cost),
+            _cost: Some((cost, None)),
         };
         calls.frames.send(frame).map_err(|_| CallError::Lost)?;
         let answer = answer.await.map_err(|_| CallError::Lost)??;
@@ -362,6 +372,15 @@ pub trait Service: Send + Sync + 'static {
         false
     }
 
+    /// Bytes of answers that one peer may always have unread or in the making. It's twice the
+    /// longest answer if that's more.
+    const ANSWERS: usize = 0;
+
+    /// The longest that the answer to `request` may be. That much room is set aside before it's
+    /// made, and a longer one isn't sent. An answer shorter than a block needs none: it's within
+    /// what its request costs.
+    async fn room(&self, request: &Self::Request) -> usize;
+
     /// Answers, with what [`encode`] makes of it.
     async fn answer(&self, request: Self::Request) -> SecretVec;
 }
@@ -378,7 +397,9 @@ pub async fn serve<T: Service, S: Stream>(
         .map_err(|_| WireError::Broken("no greeting"))??;
     let (mut from, to) = tokio::io::split(stream);
     let (frames, queue) = mpsc::unbounded_channel();
-    let blocks = blocks(max);
+    let answers = blocks(max, T::ANSWERS);
+    let room = Arc::new(Semaphore::new(answers));
+    let blocks = blocks(max, 0);
     let budget = Arc::new(Semaphore::new(blocks));
     let waits = Arc::new(Semaphore::new(WAITS));
     let open: Arc<Mutex<HashMap<u64, AbortHandle>>> = Arc::default();
@@ -406,30 +427,50 @@ pub async fn serve<T: Service, S: Stream>(
         let request: T::Request =
             decode(&payload).ok_or(WireError::Broken("a request that can't be read"))?;
         drop(payload);
-        if T::waits(&request) {
+        let waiting = T::waits(&request);
+        if waiting {
             cost = waits
                 .clone()
                 .try_acquire_owned()
                 .map_err(|_| WireError::Broken("too many calls at once"))?;
         }
         let (service, frames, done) = (service.clone(), frames.clone(), open.clone());
+        let room = room.clone();
         // Held while spawning, so the task can't look for itself before it's there.
         let mut open = lock(&open);
         if open.contains_key(&call) {
             return Err(WireError::Broken("the same call twice"));
         }
         let task = running.spawn(async move {
-            let payload = service.answer(request).await;
-            lock(&done).remove(&call);
-            let _ = frames.send(if payload.len() > max {
-                Frame::empty(TOO_LARGE, call)
+            let most = if waiting {
+                BLOCK
             } else {
-                Frame {
-                    kind: ANSWER,
-                    call,
-                    payload,
-                    _cost: Some(cost),
-                }
+                service.room(&request).await.clamp(BLOCK, max)
+            };
+            // Here, not where requests are read: a call can still be taken back meanwhile.
+            let mut held = None;
+            if most > BLOCK {
+                let Ok(set_aside) = room.acquire_many_owned(self::cost(most, answers)).await else {
+                    return;
+                };
+                held = Some(set_aside);
+            }
+            let mut payload = service.answer(request).await;
+            let mut kind = ANSWER;
+            if payload.len() > most {
+                (kind, payload) = (TOO_LARGE, encode(&(most as u64)));
+            }
+            if let Some(held) = &mut held {
+                // What it didn't need is free again. The rest is once the peer has read it.
+                let needs = self::cost(payload.len(), answers) as usize;
+                drop(held.split(held.num_permits().saturating_sub(needs)));
+            }
+            lock(&done).remove(&call);
+            let _ = frames.send(Frame {
+                kind,
+                call,
+                payload,
+                _cost: Some((cost, held)),
             });
         });
         open.insert(call, task);
@@ -452,17 +493,22 @@ mod tests {
     enum Ask {
         Echo(String),
         Make(usize),
+        /// Makes that much, having said that it's little.
+        Lie(usize),
         Wait,
     }
 
     struct Test {
         given_up: Arc<Semaphore>,
+        /// Bytes of `Make` so far.
+        made: AtomicU64,
     }
 
     impl Test {
         fn new() -> Arc<Self> {
             let given_up = Arc::new(Semaphore::new(0));
-            Arc::new(Self { given_up })
+            let made = AtomicU64::new(0);
+            Arc::new(Self { given_up, made })
         }
     }
 
@@ -479,10 +525,20 @@ mod tests {
         fn waits(request: &Ask) -> bool {
             matches!(request, Ask::Wait)
         }
+        async fn room(&self, request: &Ask) -> usize {
+            match request {
+                Ask::Echo(text) => text.len() + 5,
+                Ask::Make(n) => n + 5,
+                Ask::Lie(_) | Ask::Wait => 0,
+            }
+        }
         async fn answer(&self, request: Ask) -> SecretVec {
             match request {
                 Ask::Echo(text) => encode(&text),
-                Ask::Make(n) => encode(&"x".repeat(n)),
+                Ask::Make(n) | Ask::Lie(n) => {
+                    self.made.fetch_add(n as u64, Ordering::Relaxed);
+                    encode(&"x".repeat(n))
+                }
                 Ask::Wait => {
                     let _gone = Gone(self.given_up.clone());
                     std::future::pending().await
@@ -533,6 +589,65 @@ mod tests {
         assert_eq!(long, Err(CallError::TooLarge(MAX as u64)));
         let fits = client.call::<_, String>(&Ask::Make(MAX - 5)).await;
         assert_eq!(fits.unwrap().len(), MAX - 5);
+    }
+
+    /// A front end that was taken over may ask for much and read nothing.
+    #[tokio::test]
+    async fn answers_nobody_reads_are_bounded() {
+        const EACH: usize = MAX / 4;
+        let (mut ours, theirs) = tokio::io::duplex(1 << 16);
+        let test = Test::new();
+        let server = tokio::spawn(serve(theirs, SPEAKS, MAX, test.clone()));
+        ours.write_all(&SPEAKS.hello()).await.unwrap();
+        let settle = || async {
+            for _ in 0..10_000 {
+                tokio::task::yield_now().await;
+            }
+        };
+        let make = encode(&Ask::Make(EACH));
+        for call in 0..100 {
+            let n = u32::try_from(make.len()).unwrap();
+            ours.write_all(&frame(CALL, call, n, &make)).await.unwrap();
+        }
+        settle().await;
+        let made = test.made.load(Ordering::Relaxed);
+        let most = (blocks(MAX, 0) * BLOCK) as u64;
+        assert!(made > most / 2 && made <= most, "{made}");
+
+        // What's short, and taking calls back, go on.
+        let echo = encode(&Ask::Echo("x".into()));
+        let n = u32::try_from(echo.len()).unwrap();
+        ours.write_all(&frame(CALL, 100, n, &echo)).await.unwrap();
+        for call in 50..100 {
+            ours.write_all(&frame(CANCEL, call, 0, b"")).await.unwrap();
+        }
+        settle().await;
+
+        // Once it reads, it gets all it still wants.
+        let mut hello = [0; 8];
+        ours.read_exact(&mut hello).await.unwrap();
+        let mut heard = Vec::new();
+        while heard.len() < 51 {
+            let (length, kind, call) = read_header(&mut ours, MAX).await.unwrap().unwrap();
+            read_payload(&mut ours, length).await.unwrap();
+            assert_eq!(kind, ANSWER);
+            heard.push(call);
+        }
+        heard.sort_unstable();
+        let expected: Vec<u64> = (0..50).chain([100]).collect();
+        assert_eq!(heard, expected);
+        assert_eq!(test.made.load(Ordering::Relaxed), 50 * EACH as u64);
+        drop(ours);
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn an_answer_longer_than_its_room_is_not_sent() {
+        let (client, _, _server) = pair().await;
+        let long = client.call::<_, String>(&Ask::Lie(BLOCK)).await;
+        assert_eq!(long, Err(CallError::TooLarge(BLOCK as u64)));
+        let fits = client.call::<_, String>(&Ask::Lie(BLOCK - 5)).await;
+        assert_eq!(fits.unwrap().len(), BLOCK - 5);
     }
 
     #[tokio::test]

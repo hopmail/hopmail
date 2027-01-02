@@ -181,6 +181,11 @@ struct Inside(Arc<dyn Parser>);
 impl Service for Inside {
     type Request = Request;
 
+    /// Nobody knows before it's read, so as long as any: two at a time, as there are threads.
+    async fn room(&self, _: &Request) -> usize {
+        usize::MAX
+    }
+
     async fn answer(&self, request: Request) -> hopmail_core::secret::SecretVec {
         match request {
             Request::Parse(message) => encode(&self.0.parse(message).await),
