@@ -15,6 +15,10 @@ use crate::session::Signed;
 
 /// The most levels made at once.
 const MAX_LEVELS: usize = 64;
+/// How many steps one `LIST` may take to match names: one for each character of a path, and each
+/// place in a pattern where that could be. Ten thousand long paths with a few wildcards take a
+/// tenth of it.
+const MAX_STEPS: usize = 20_000_000;
 
 fn special_use(role: Option<Role>) -> Option<&'static str> {
     Some(match role? {
@@ -98,6 +102,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
             }
         }
         let mut paths = Paths::default();
+        let mut steps = MAX_STEPS;
         for (i, &(at, depth)) in order.iter().enumerate() {
             let mailbox = tree.get(at);
             let Some(path) = paths.next(mailbox, depth) else {
@@ -106,9 +111,11 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
             let role = special_use(mailbox.role);
             let itself =
                 (!list.subscribed || mailbox.subscribed) && (!list.special_use || role.is_some());
-            if !(itself || above[i]) || !patterns.iter().any(|p| p.matches(path)) {
+            self.conn.worked(100).await;
+            if !(itself || above[i]) || !self.matches(&patterns, path, &mut steps).await? {
                 continue;
             }
+            self.conn.worked(path.len()).await;
             let name = self.written(path);
             if list.lsub {
                 // `%` stops at a level, but something below it is subscribed to.
@@ -135,6 +142,30 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
             self.conn.flush_some().await?;
         }
         Ok(Reply::ok("Done"))
+    }
+
+    /// Whether any of the patterns matches. `left` is how many steps the command may still take.
+    async fn matches(&mut self, patterns: &[Pattern], path: &str, left: &mut usize) -> Done<bool> {
+        for pattern in patterns {
+            let mut places = pattern.start();
+            for c in path.chars() {
+                if places.is_empty() || pattern.is_sure(&places) {
+                    break;
+                }
+                let steps = places.len() + 1;
+                let Some(rest) = left.checked_sub(steps) else {
+                    let why = "That takes too long, ask with simpler patterns";
+                    return Err(Reply::no("LIMIT", why).into());
+                };
+                *left = rest;
+                self.conn.worked(steps).await;
+                places = pattern.step(&places, c);
+            }
+            if pattern.may_end(&places) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn put_mailbox(
@@ -164,15 +195,22 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
         ));
     }
 
-    /// Says what a mailbox is called, if that isn't what the client called it.
-    fn put_old_name(&mut self, tree: &Tree, id: MailboxId, asked: &str) {
+    /// Says what a mailbox that was made or renamed is called, if that isn't what the client called
+    /// it. It's done by then, so a store that can't say changes nothing.
+    async fn put_new_name(&mut self, id: MailboxId, asked: &str) {
+        if !self.rev2 {
+            return;
+        }
+        let Ok((tree, _)) = self.tree().await else {
+            return;
+        };
         let Some((mailbox, path)) = tree.by_id(id).zip(tree.path(id)) else {
             return;
         };
-        if self.rev2 && path != asked {
+        if path != asked {
             let more = format!(" (\"OLDNAME\" ({}))", self.written(asked));
             let name = self.written(&path);
-            self.put_mailbox(tree, mailbox, &name, true, &more);
+            self.put_mailbox(&tree, mailbox, &name, true, &more);
         }
     }
 
@@ -254,10 +292,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
         let id = new.id;
         changes.push(MailChange::CreateMailbox(new));
         self.make(changes).await?;
-        if self.rev2 {
-            let tree = self.tree().await?.0;
-            self.put_old_name(&tree, id, path);
-        }
+        self.put_new_name(id, path).await;
         Ok(Reply::ok("Made"))
     }
 
@@ -303,10 +338,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
         update.parent = Some(parent);
         changes.push(MailChange::UpdateMailbox(update));
         self.make(changes).await?;
-        if self.rev2 {
-            let tree = self.tree().await?.0;
-            self.put_old_name(&tree, mailbox.id, path);
-        }
+        self.put_new_name(mailbox.id, path).await;
         Ok(Reply::ok("Renamed"))
     }
 

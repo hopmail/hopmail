@@ -20,7 +20,8 @@
 //! | `session` | The conversation, and sign-in |
 //! | `mailboxes`, `names` | Mailboxes and how they're written |
 //! | `view` | The selected mailbox as the client knows it |
-//! | `fetch`, `structure` | Reading messages |
+//! | `fetch`, `structure`, `pieces` | Reading messages |
+//! | `memory` | What they take while they're read or added |
 //! | `search` | Finding them |
 //! | `change` | Changing them |
 
@@ -30,7 +31,9 @@ mod conn;
 mod fetch;
 mod grammar;
 mod mailboxes;
+mod memory;
 mod names;
+mod pieces;
 mod reply;
 mod search;
 mod session;
@@ -42,7 +45,9 @@ use std::time::Duration;
 
 use hopmail_model::{Client, Parsers, SignIn};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
+
+use crate::memory::Memory;
 
 /// What the front end is told.
 #[derive(Clone, Debug)]
@@ -55,12 +60,20 @@ pub struct Settings {
     /// The longest command, in bytes, with every literal in it but a message. Before sign-in it's
     /// never more than 8192.
     pub max_command: usize,
-    /// How many bytes of whole messages all connections hold at once: those being added, and those
-    /// whose structure is being read. Whoever needs more waits. Never less than reading one message
-    /// of the largest size needs: twice that size.
+    /// How many bytes all connections hold at once of messages that are being added, and of what's
+    /// found in those whose structure is being read. Whoever needs more waits.
+    ///
+    /// One account may hold a quarter of it, or what one message of the largest size needs if
+    /// that's more: twice its size and up to 118 MB. It's never less than two such shares.
+    ///
+    /// Not counted are up to 66 kB of each kind, the piece of a message that's on its way, and what
+    /// a page of a list takes: about 2 MB for a connection at most, and up to 5 MB more for a
+    /// `STORE` on messages with very long keywords. Nor is what
+    /// [`max_selected`](Self::max_selected) says.
     pub max_memory: u64,
     /// The most messages in a mailbox that's selected. Each takes 20 bytes for every connection
-    /// that has selected it.
+    /// that has selected it, so that's 40 MB for the usual 2,000,000, and up to as much again while
+    /// one command is about all of them.
     pub max_selected: usize,
     /// How long a client may say nothing. RFC 9051 section 5.4 asks for at least 30 minutes.
     pub idle: Duration,
@@ -97,25 +110,17 @@ pub struct Imap {
     settings: Settings,
     sign_in: Arc<dyn SignIn>,
     parsers: Arc<dyn Parsers>,
-    /// What's left of [`Settings::max_memory`], in units of 1024 bytes.
-    memory: Semaphore,
-}
-
-/// `bytes` in the units that [`Imap::memory`] counts, and at least one.
-fn kib(bytes: u64) -> u32 {
-    u32::try_from(bytes.div_ceil(1 << 10).max(1)).unwrap_or(u32::MAX)
+    memory: Memory,
 }
 
 impl Imap {
     /// A front end for who can sign in with `sign_in`, which has `parsers` read messages.
     pub fn new(settings: Settings, sign_in: Arc<dyn SignIn>, parsers: Arc<dyn Parsers>) -> Self {
-        let least = settings.max_message.saturating_mul(2);
-        let memory = Semaphore::new(kib(settings.max_memory.max(least)) as usize);
         Self {
+            memory: Memory::new(&settings),
             settings,
             sign_in,
             parsers,
-            memory,
         }
     }
 

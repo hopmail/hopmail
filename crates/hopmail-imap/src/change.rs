@@ -8,11 +8,14 @@ use hopmail_model::{
     MessageUpdate, NewMessage, OnRefusal, Refusal, SetChange, Uid,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::time::Instant;
 
 use crate::command::{AppendTo, Flags, Set, StoreKind};
 use crate::conn::Size;
+use crate::memory::{FREE, Room};
+use crate::pieces::CHUNK;
 use crate::reply::{Done, Reply, Stop};
-use crate::session::{PAGE, Signed, room};
+use crate::session::{PAGE, Signed};
 use crate::view::{compact, number, take};
 
 /// The most messages changed by one commit.
@@ -53,7 +56,7 @@ impl Store<'_> {
 }
 
 /// About how long an answer about `message` is.
-fn weight(message: &Message) -> usize {
+pub(crate) fn weight(message: &Message) -> usize {
     let keywords = message.keywords.iter().map(|k| k.as_str().len() + 8);
     256 + message.places.len() * 64 + keywords.sum::<usize>()
 }
@@ -397,28 +400,30 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
     }
 
     pub(crate) async fn append(&mut self, append: AppendTo, size: Size) -> Done {
-        let imap = self.imap;
-        let settings = &imap.settings;
+        let settings = &self.imap.settings;
         let (max, most) = (settings.max_command, settings.max_message);
         let ready = async {
             let to = self.append_to(&append, size).await?;
-            Ok((to, room(imap, size.bytes).await?))
+            // While it moves to a larger block it's there twice.
+            let all = size.bytes.saturating_mul(2);
+            Ok((to, self.share.announced(all, settings.patience).await?))
         };
-        let (to, _room) = match ready.await {
+        let (to, mut room) = match ready.await {
             Ok(ready) => ready,
             Err(stop) => {
                 self.conn.skip(size, max, most).await?;
                 return Err(stop);
             }
         };
-        self.conn.allow(settings.message_time);
         self.conn.go_ahead(size);
-        let mut bytes = SecretVec::with_capacity(usize::try_from(size.bytes).unwrap_or(0));
-        self.conn.take(size.bytes, Some(&mut bytes)).await?;
+        let bytes = self.receive(size.bytes, &mut room).await?;
         if !self.conn.nothing_more(max).await? {
             return Ok(Reply::bad("One message at a time"));
         }
-        let mut new = NewMessage::new(self.upload(bytes).await?, to.id);
+        let object = self.upload(bytes).await?;
+        // What comes now may wait for the client.
+        drop(room);
+        let mut new = NewMessage::new(object, to.id);
         let flags = append.flags.unwrap_or_default();
         new.keywords = flags.keywords.into_iter().collect();
         new.received = append.received;
@@ -444,6 +449,40 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
         };
         let code = format!("APPENDUID {} {uid}", to.uid_validity.0);
         Ok(Reply::new("OK", code, "Added"))
+    }
+
+    /// Takes a message of `size` bytes. Only what has come needs common room, and the block it's in
+    /// grows with it, to at most four times that.
+    async fn receive(&mut self, size: u64, room: &mut Room<'_>) -> Done<SecretVec> {
+        let settings = &self.imap.settings;
+        let end = Instant::now() + settings.message_time;
+        let (mut bytes, mut block) = (SecretVec::default(), 0);
+        while (bytes.len() as u64) < size {
+            let have = bytes.len() as u64;
+            if have == block {
+                block = size.min(block.saturating_mul(4).max(FREE));
+                if let Err(stop) = room.more(have + block, settings.patience).await {
+                    // The others need the room more than the rest of this is worth.
+                    drop(bytes);
+                    room.keep(0);
+                    let rest = Size {
+                        bytes: size - have,
+                        waits: false,
+                    };
+                    let (max, most) = (settings.max_command, settings.max_message);
+                    self.conn.allow(end);
+                    self.conn.skip(rest, max, most).await?;
+                    return Err(stop);
+                }
+                let mut larger = SecretVec::with_capacity(usize::try_from(block).unwrap_or(0));
+                larger.extend_from_slice(&bytes);
+                bytes = larger;
+            }
+            self.conn.allow(end);
+            let next = (block - have).min(CHUNK);
+            self.conn.take(next, Some(&mut bytes)).await?;
+        }
+        Ok(bytes)
     }
 
     /// Where a message goes. Looked at before the message is sent.

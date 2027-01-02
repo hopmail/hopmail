@@ -331,6 +331,8 @@ pub(crate) struct Headers {
 impl Headers {
     /// The longest header section: what the parser reads of one. What follows counts as the body.
     pub const MAX: usize = 512 << 10;
+    /// The most fields that are found by name, as many as the parser reads.
+    const MAX_FIELDS: usize = 10_000;
 
     /// Takes the next bytes of a message. Gives whether the section goes on.
     pub fn add(&mut self, bytes: &[u8]) -> bool {
@@ -356,8 +358,15 @@ impl Headers {
             return;
         }
         let folded = matches!(line[0], b' ' | b'\t');
+        let full = self.fields.len() == Self::MAX_FIELDS;
         match self.fields.last_mut() {
-            Some(last) if folded => last.end = place(end),
+            Some(last) if folded => {
+                // It may go on from one that's past the limit.
+                if last.end == place(self.at) {
+                    last.end = place(end);
+                }
+            }
+            _ if full => {}
             _ => {
                 let name = line.iter().position(|b| *b == b':').unwrap_or(0);
                 let name = line[..name].trim_ascii_end().len();
@@ -384,8 +393,8 @@ impl Headers {
     }
 
     /// The section itself: the first bytes of the message.
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes
+    pub fn into_bytes(self) -> SecretVec {
+        self.bytes
     }
 
     /// Each field's name as written, and the whole of it.
@@ -479,6 +488,12 @@ mod tests {
     #[test]
     fn a_header_section_ends_somewhere() {
         let line = b"X: y\r\n".repeat(Headers::MAX / 6 + 10);
-        assert_eq!(headers(&[&line]).0, Headers::MAX as u64);
+        let (len, fields) = headers(&[&line]);
+        assert_eq!(len, Headers::MAX as u64);
+        assert_eq!(fields.len(), Headers::MAX_FIELDS);
+        // What goes on after one that isn't found belongs to none.
+        let folded = [&line[..6 * Headers::MAX_FIELDS + 6], b" z\r\n\r\n"].concat();
+        let (_, fields) = headers(&[&folded]);
+        assert_eq!(fields.last().map(|f| f.2), Some(6));
     }
 }

@@ -7,13 +7,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine as _;
 use hopmail_imap::{Imap, Settings};
-use hopmail_model::contract::Desk;
+use hopmail_model::contract::{Desk, Person};
 use hopmail_model::memory::MemoryStore;
 use hopmail_model::{
-    ByteRange, Client as Peer, Commit, Credential, DeliveryFacts, Ended, Error, Filter, Listing,
-    Mail, MailChanges, MailWrite, MailboxId, Mailboxes, Message, MessageId, ObjectId, ObjectInfo,
-    Objects, Plaintext, Profile, Protocol, Query, QueryAnswer, Result, Session, SignIn, Snippet,
-    State, Store, Summary, Thread, ThreadId, Uid, WriteId, Written,
+    ByteRange, Client as Peer, Commit, Credential, Decoded, DeliveryFacts, Ended, Error, Filter,
+    HeaderForm, HeaderValue, Listing, Mail, MailChanges, MailWrite, MailboxId, Mailboxes, Message,
+    MessageId, ObjectId, ObjectInfo, Objects, Parsed, Parser, Parsers, Part, Plaintext, Profile,
+    Protocol, Query, QueryAnswer, Result, Session, SignIn, Snippet, State, Store, Summary, Thread,
+    ThreadId, Uid, WriteId, Written,
 };
 use hopmail_parse::MessageReader;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, duplex};
@@ -36,6 +37,43 @@ pub struct Hindrance {
     pub changes: AtomicUsize,
     /// How many times the mailbox was listed.
     pub lists: AtomicUsize,
+    /// How many messages are being parsed for clients.
+    parsing: AtomicUsize,
+    /// The most at once.
+    pub parsed_at_once: AtomicUsize,
+    /// How many bytes were decoded for clients.
+    pub decoded: AtomicUsize,
+}
+
+/// The real parser, which takes a moment as another process would.
+struct Watched(Arc<dyn Parser>, Arc<Hindrance>);
+
+impl Parsers for Watched {
+    fn parser(&self) -> Arc<dyn Parser> {
+        Arc::new(Self(self.0.clone(), self.1.clone()))
+    }
+}
+
+#[async_trait]
+impl Parser for Watched {
+    async fn parse(&self, message: Plaintext) -> Parsed {
+        let now = self.1.parsing.fetch_add(1, Ordering::Relaxed) + 1;
+        self.1.parsed_at_once.fetch_max(now, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let parsed = self.0.parse(message).await;
+        self.1.parsing.fetch_sub(1, Ordering::Relaxed);
+        parsed
+    }
+    async fn decode(&self, part: &Part, body: Plaintext) -> Decoded {
+        self.1.decoded.fetch_add(body.len(), Ordering::Relaxed);
+        self.0.decode(part, body).await
+    }
+    async fn header(&self, form: HeaderForm, raw: Plaintext) -> HeaderValue {
+        self.0.header(form, raw).await
+    }
+    async fn words(&self, text: &str) -> Vec<String> {
+        self.0.words(text).await
+    }
 }
 
 impl Hindrance {
@@ -201,7 +239,8 @@ pub async fn office_with(change: impl FnOnce(&mut Settings)) -> Office {
         store,
         how: how.clone(),
     };
-    let imap = Imap::new(settings, Arc::new(sign_in), Arc::new(MessageReader::new()));
+    let parsers = Watched(Arc::new(MessageReader::new()), how.clone());
+    let imap = Imap::new(settings, Arc::new(sign_in), Arc::new(parsers));
     Office {
         desk,
         memory,
@@ -243,10 +282,13 @@ impl Office {
 
     /// A connection on which Ada has signed in.
     pub async fn ada(&self) -> Client {
+        self.sign_in(&self.desk.ada).await
+    }
+
+    pub async fn sign_in(&self, person: &Person) -> Client {
         let mut client = self.connect().await;
-        let answer = client
-            .say(&format!("AUTHENTICATE PLAIN {}", self.plain()))
-            .await;
+        let plain = plain(person.address.as_str(), person.password.expose());
+        let answer = client.say(&format!("AUTHENTICATE PLAIN {plain}")).await;
         assert!(answer.ok().contains("CAPABILITY"));
         client
     }
@@ -366,6 +408,12 @@ impl Client {
         let n = read.await.expect("an answer").unwrap_or(0);
         self.buffer.extend_from_slice(&buffer[..n]);
         n > 0
+    }
+
+    /// Whether nothing has been said that wasn't read.
+    pub async fn is_quiet(&mut self) -> bool {
+        let more = timeout(Duration::ZERO, self.more()).await;
+        more.is_err() && self.buffer.is_empty()
     }
 
     /// A line with its literals, or nothing once the connection is closed.

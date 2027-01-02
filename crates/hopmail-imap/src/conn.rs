@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use hopmail_core::secret::{SecretVec, Zeroizing};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::task::yield_now;
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::command::{self, AppendTo};
@@ -15,6 +16,12 @@ use crate::reply::Over;
 const READ: usize = 16 << 10;
 /// Answers are sent once there's this much of them.
 const ENOUGH: usize = 64 << 10;
+/// Steps of work before others have a turn: a millisecond at most.
+const TURN: usize = 100_000;
+/// What saying one thing counts as.
+const LINE: usize = 1_000;
+/// How long saying goodbye may take.
+const GOODBYE: Duration = Duration::from_secs(30);
 
 /// What the client sent.
 pub(crate) enum Read {
@@ -51,6 +58,8 @@ pub(crate) struct Conn<S> {
     patience: Duration,
     /// When what it's sending must have arrived.
     deadline: Option<Instant>,
+    /// Work done since others had a turn.
+    steps: usize,
 }
 
 impl<S: AsyncRead + AsyncWrite + Send + Unpin> Conn<S> {
@@ -66,6 +75,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Conn<S> {
             idle,
             patience,
             deadline: None,
+            steps: 0,
         }
     }
 
@@ -93,12 +103,32 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Conn<S> {
         self.partial = false;
     }
 
-    /// Sends what there is if that's a lot.
+    /// Sends what there is if that's a lot. Whatever is said many times calls it each time, so it
+    /// also lets other connections have a turn.
     pub async fn flush_some(&mut self) -> Result<(), Over> {
+        self.worked(LINE).await;
         if self.out.len() >= ENOUGH {
             self.flush().await?;
         }
         Ok(())
+    }
+
+    /// Counts work in steps of some nanoseconds, and after enough of them lets other connections
+    /// have a turn.
+    pub async fn worked(&mut self, steps: usize) {
+        self.steps = self.steps.saturating_add(steps);
+        if self.steps >= TURN {
+            self.steps = 0;
+            yield_now().await;
+        }
+    }
+
+    /// Sends everything to a client that takes it in time. For who holds what others wait for.
+    pub async fn flush_soon(&mut self) -> Result<(), Over> {
+        let patience = self.patience;
+        timeout(patience, self.flush())
+            .await
+            .unwrap_or(Err(Over::Gone))
     }
 
     /// Sends everything. Dropping the future is fine: the rest is sent by the next call.
@@ -121,13 +151,16 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Conn<S> {
 
     /// Says goodbye, if the client can still understand it, and closes.
     pub async fn close(mut self, over: Over) {
-        if let Over::Bye(text) = over
-            && !self.partial
-        {
-            self.put(format_args!("* BYE {text}\r\n"));
-            let _ = self.flush().await;
-        }
-        let _ = timeout(self.patience, self.stream.shutdown()).await;
+        let close = async {
+            if let Over::Bye(text) = over
+                && !self.partial
+            {
+                self.put(format_args!("* BYE {text}\r\n"));
+                let _ = self.flush().await;
+            }
+            let _ = self.stream.shutdown().await;
+        };
+        let _ = timeout(GOODBYE, close).await;
     }
 
     // Reading.
@@ -202,9 +235,9 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Conn<S> {
         }
     }
 
-    /// How long the message that comes next may take.
-    pub fn allow(&mut self, time: Duration) {
-        self.deadline = Some(Instant::now() + time);
+    /// Until when what comes next may take: as long as anything, but not past `end`.
+    pub fn allow(&mut self, end: Instant) {
+        self.deadline = Some(end.min(Instant::now() + self.patience));
     }
 
     /// The rest of a command whose last literal was read. Gives whether there was nothing.

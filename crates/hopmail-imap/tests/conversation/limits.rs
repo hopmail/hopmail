@@ -2,7 +2,8 @@
 
 use std::sync::atomic::Ordering;
 
-use hopmail_model::{MailChange, MessageUpdate, Role, SetChange};
+use hopmail_model::contract::person;
+use hopmail_model::{MailChange, MessageUpdate, NewMailbox, Role, SetChange};
 
 use crate::harness::{office, office_with};
 
@@ -213,34 +214,105 @@ async fn a_write_stays_small_enough_to_be_answered() {
     client.say("SEARCH UNSEEN").await.says(["* SEARCH"]);
 }
 
-/// Whole messages are held only while there's room for them, and wait otherwise.
+/// What one account announces is its own affair.
 #[tokio::test(start_paused = true)]
-async fn whole_messages_wait_for_room() {
-    let office = office_with(|s| {
-        s.max_message = 100 << 10;
-        s.max_memory = 0;
-    })
-    .await;
-    office.deliver("one").await;
+async fn an_account_cannot_take_the_room_of_others() {
+    // Two of these are more than an account's share.
+    let size = 128 << 20;
+    let office = office_with(|s| s.max_message = size).await;
+    let eve = person(&*office.desk.store, "eve").await;
     let (mut one, mut two) = (office.ada().await, office.ada().await);
-    two.say("SELECT INBOX").await.ok();
-    // Twice the largest message is the least there is. This takes it all.
-    let size = 100 << 10;
-    let mut three = office.ada().await;
-    for client in [&mut one, &mut three] {
-        client.send(format!("a APPEND INBOX {{{size}}}\r\n")).await;
-        assert_eq!(client.line().await, "+ Ready");
+    let mut eve = office.sign_in(&eve).await;
+    let announce = format!("a APPEND INBOX {{{size}}}\r\n");
+    one.send(&announce).await;
+    assert_eq!(one.line().await, "+ Ready");
+    two.send(&announce).await;
+    // Who keeps sending has longer.
+    tokio::time::sleep(std::time::Duration::from_mins(1)).await;
+    one.send("x".repeat(64 << 10)).await;
+    two.until("a").await.ends("NO [LIMIT]");
+    eve.send(&announce).await;
+    assert_eq!(eve.line().await, "+ Ready");
+    // What's small never waits.
+    two.say("APPEND INBOX {3+}\r\nA:b").await.ok();
+    // The one that was let in goes on until it's too slow.
+    assert!(one.rest().await.starts_with("* BYE"));
+    two.send(&announce).await;
+    assert_eq!(two.line().await, "+ Ready");
+}
+
+/// A message that grows past what's free comes whole, however its bytes do.
+#[tokio::test]
+async fn a_message_is_taken_in_growing_blocks() {
+    let office = office_with(|s| s.max_memory = 0).await;
+    let lines: Vec<_> = (0..90_000).map(|n| n.to_string()).collect();
+    let message = lines.join("\n");
+    let mut client = office.ada().await;
+    let size = message.len();
+    client
+        .say(&format!("APPEND INBOX {{{size}+}}\r\n{message}"))
+        .await
+        .ok();
+    client.say("SELECT INBOX").await.ok();
+    client.send("a FETCH 1 BODY.PEEK[]\r\n").await;
+    let line = client.line().await;
+    assert!(line.ends_with(&format!("\r\n{message})")));
+}
+
+/// What's found in a message can be many times as large as the message.
+#[tokio::test]
+async fn structures_are_read_one_after_another() {
+    let office = office().await;
+    let inbox = office.desk.role(Role::Inbox).await;
+    // Too many to be kept for the next time.
+    let fields = "X-Field: y\r\n".repeat(2_000);
+    // Two of these are more than an account's share.
+    let message = format!("{fields}\r\n{}", "=".repeat(620 << 10));
+    office.desk.append(inbox, message.into_bytes()).await;
+    let mut clients = Vec::new();
+    for _ in 0..3 {
+        let mut client = office.ada().await;
+        client.say("SELECT INBOX").await.ok();
+        client.send("a FETCH 1 (BODY.PEEK[1]<0.3> BODY)\r\n").await;
+        clients.push(client);
     }
-    two.send("b FETCH 1 BODYSTRUCTURE\r\n").await;
-    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-    one.send("x".repeat(size)).await;
-    one.send("\r\n").await;
-    one.until("a").await.ok();
-    two.until("b").await.has("BODYSTRUCTURE (").ok();
-    // Who never gets any is told so.
-    one.send(format!("a APPEND INBOX {{{size}}}\r\n")).await;
-    one.line().await;
-    two.say("FETCH 2 BODYSTRUCTURE").await.ends("NO [LIMIT]");
+    for client in &mut clients {
+        let answer = client.until("a").await;
+        // What others may wait for comes first.
+        answer.has("* 1 FETCH (BODY (\"TEXT\" \"PLAIN\" ").ok();
+        answer.has(" BODY[1]<0> {3}\r\n===)");
+    }
+    assert_eq!(office.how.parsed_at_once.load(Ordering::Relaxed), 1);
+}
+
+/// Names are matched for so long and no longer, and not while others wait.
+#[tokio::test]
+async fn matching_names_is_counted_and_lets_others_go_on() {
+    let office = office().await;
+    let mut parent = None;
+    for _ in 0..10 {
+        let mut new = NewMailbox::new("a".repeat(250).parse().unwrap());
+        new.parent = parent;
+        parent = Some(new.id);
+        office
+            .desk
+            .change(MailChange::CreateMailbox(new))
+            .await
+            .unwrap();
+    }
+    let (mut one, mut two) = (office.ada().await, office.ada().await);
+    let pattern = format!("*{}b", "a".repeat(1_500));
+    let patterns = [pattern.as_str(); 32].join(" ");
+    one.send(format!("a LIST \"\" ({patterns})\r\n")).await;
+    for _ in 0..10 {
+        two.say("NOOP").await.ok();
+        assert!(one.is_quiet().await);
+    }
+    one.until("a").await.ends("NO [LIMIT]");
+    // What people ask for costs next to nothing.
+    let answer = two.say("LIST \"\" (* %/% *a)").await;
+    answer.ok();
+    assert_eq!(answer.lines.len(), 16);
 }
 
 #[tokio::test]

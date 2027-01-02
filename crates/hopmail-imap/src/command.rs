@@ -28,7 +28,9 @@ use crate::grammar::{Cursor, List, Search, StatusItem, Wrong};
 /// The longest tag.
 const MAX_TAG: usize = 128;
 /// Data items in one `FETCH`.
-const MAX_ITEMS: usize = 100;
+pub(crate) const MAX_ITEMS: usize = 100;
+/// Flags in one `STORE` or `APPEND`. Each is kept for every message it's about.
+const MAX_FLAGS: usize = 1_000;
 
 /// A mailbox's name, as the client wrote it.
 pub(crate) type RawName = Vec<u8>;
@@ -266,6 +268,9 @@ fn name(mailbox: Mailbox<'_>) -> RawName {
 
 /// `\Recent` isn't the client's to set, and is passed over.
 fn flags(given: Vec<Flag<'_>>) -> Result<Flags, Wrong> {
+    if given.len() > MAX_FLAGS {
+        return Err(Wrong::TooMuch);
+    }
     let mut flags = Flags::default();
     for flag in given {
         let keyword = match &flag {

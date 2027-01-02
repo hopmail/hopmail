@@ -104,6 +104,8 @@ fn level(mailbox: &Mailbox) -> &str {
 /// An account's mailboxes, as a tree.
 pub(crate) struct Tree {
     boxes: Vec<Mailbox>,
+    /// Where each is among them.
+    at: HashMap<MailboxId, usize>,
     /// The mailboxes in each, in the order they're shown.
     inside: HashMap<Option<MailboxId>, Vec<usize>>,
 }
@@ -115,7 +117,8 @@ impl Tree {
         for (at, mailbox) in boxes.iter().enumerate() {
             inside.entry(mailbox.parent).or_default().push(at);
         }
-        Self { boxes, inside }
+        let at = boxes.iter().enumerate().map(|(at, m)| (m.id, at)).collect();
+        Self { boxes, at, inside }
     }
 
     pub fn get(&self, at: usize) -> &Mailbox {
@@ -123,7 +126,7 @@ impl Tree {
     }
 
     pub fn by_id(&self, id: MailboxId) -> Option<&Mailbox> {
-        self.boxes.iter().find(|m| m.id == id)
+        self.at.get(&id).map(|at| &self.boxes[*at])
     }
 
     pub fn has_children(&self, id: MailboxId) -> bool {
@@ -239,40 +242,53 @@ impl Pattern {
         Self(all)
     }
 
-    /// Follows every way to match at once, so the time is the path's length times the wildcards.
-    pub fn matches(&self, path: &str) -> bool {
-        let wild = |at: usize| matches!(self.0.get(at), Some('*' | '%'));
-        // Places in the pattern, each after one that matched so far.
-        let mut places = Vec::new();
-        let reach = |places: &mut Vec<usize>, mut at: usize| {
-            // A wildcard may match nothing.
-            loop {
-                if !places.contains(&at) {
-                    places.push(at);
-                }
-                if !wild(at) {
-                    break;
-                }
-                at += 1;
-            }
-        };
-        reach(&mut places, 0);
-        for c in path.chars() {
-            let mut next = Vec::with_capacity(places.len() + 1);
-            for &at in &places {
-                match self.0.get(at) {
-                    Some('*') => reach(&mut next, at),
-                    Some('%') if c != '/' => reach(&mut next, at),
-                    Some(p) if *p == c && !wild(at) => reach(&mut next, at + 1),
-                    _ => {}
-                }
-            }
-            if next.is_empty() {
-                return false;
-            }
-            places = next;
+    fn is_wild(&self, at: usize) -> bool {
+        matches!(self.0.get(at), Some('*' | '%'))
+    }
+
+    /// Adds `at`, and what comes after it if it's a wildcard, which may match nothing.
+    fn reach(&self, places: &mut Vec<usize>, mut at: usize) {
+        // It's called with places that go up, and adds all from one to the next that isn't wild.
+        if places.last().is_some_and(|last| *last >= at) {
+            return;
         }
-        places.contains(&self.0.len())
+        places.push(at);
+        while self.is_wild(at) {
+            at += 1;
+            places.push(at);
+        }
+    }
+
+    /// Where matching begins. It follows every way to match at once: these are the places in the
+    /// pattern that are next, going up. Each [`step`](Self::step) costs as many steps as there are.
+    pub fn start(&self) -> Vec<usize> {
+        let mut places = Vec::new();
+        self.reach(&mut places, 0);
+        places
+    }
+
+    /// The places after the path went on with `c`. Without any, it doesn't match.
+    pub fn step(&self, places: &[usize], c: char) -> Vec<usize> {
+        let mut next = Vec::with_capacity(places.len() + 1);
+        for &at in places {
+            match self.0.get(at) {
+                Some('*') => self.reach(&mut next, at),
+                Some('%') if c != '/' => self.reach(&mut next, at),
+                Some(p) if *p == c && !self.is_wild(at) => self.reach(&mut next, at + 1),
+                _ => {}
+            }
+        }
+        next
+    }
+
+    /// Whether the path matches if it ends here.
+    pub fn may_end(&self, places: &[usize]) -> bool {
+        places.last() == Some(&self.0.len())
+    }
+
+    /// Whether it matches however it goes on.
+    pub fn is_sure(&self, places: &[usize]) -> bool {
+        self.0.last() == Some(&'*') && self.may_end(places)
     }
 }
 
@@ -299,8 +315,20 @@ mod tests {
 
     #[test]
     fn a_pattern_matches_within_and_across_levels() {
-        let matches = |pattern: &str, path: &str| Pattern::new("", pattern).matches(path);
+        let matches = |pattern: &str, path: &str| {
+            let pattern = Pattern::new("", pattern);
+            let mut places = pattern.start();
+            for c in path.chars() {
+                // Sure is sure.
+                assert!(!pattern.is_sure(&places) || pattern.may_end(&pattern.step(&places, c)));
+                places = pattern.step(&places, c);
+            }
+            pattern.may_end(&places)
+        };
         assert!(matches("*", "a/b/c"));
+        assert!(matches("a*%*b", "a/b/b"));
+        assert!(!matches("a%%b", "a/b"));
+        assert!(matches("*aab", "aaaaab"));
         assert!(matches("%", "a"));
         assert!(!matches("%", "a/b"));
         assert!(matches("%/%", "a/b"));
@@ -310,7 +338,11 @@ mod tests {
         assert!(matches("inbox", "INBOX"));
         assert!(matches("Inbox/%", "INBOX/a"));
         assert!(!matches("inboxes", "INBOXES"));
-        assert!(Pattern::new("a/", "%").matches("a/b"));
-        assert!(!matches(&"*a".repeat(16), &"a/".repeat(4000)));
+        assert!(matches("a/%", "a/b"));
+        // However it can be split, each place counts once.
+        let pattern = Pattern::new("a/", "*aaaa%*");
+        let places = "a/aaaaaaaaaaaa".chars();
+        let places = places.fold(pattern.start(), |places, c| pattern.step(&places, c));
+        assert_eq!(places, [2, 3, 4, 5, 6, 7, 8, 9]);
     }
 }

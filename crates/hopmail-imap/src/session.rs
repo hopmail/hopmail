@@ -1,6 +1,7 @@
 //! The conversation with one client: signing in, and what comes after.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use hopmail_core::secret::{SecretVec, Zeroizing};
@@ -9,15 +10,18 @@ use hopmail_model::{
     OnRefusal, Parser, Part, Protocol, Session, Written,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{SemaphorePermit, watch};
+use tokio::sync::watch;
+use tokio::task::yield_now;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
+use crate::Imap;
+use crate::change::weight;
 use crate::command::{self, Command};
 use crate::conn::{Conn, Read};
 use crate::grammar::{Wrong, from_base64};
+use crate::memory::Share;
 use crate::reply::{Done, Over, Reply, Stop, goodbye};
 use crate::view::View;
-use crate::{Imap, kib};
 
 /// The longest command before sign-in.
 const MAX_SIGNED_OUT: usize = 8 << 10;
@@ -29,6 +33,8 @@ const MAX_REFUSED: u32 = 3;
 const RETRY: [Duration; 2] = [Duration::from_millis(100), Duration::from_secs(1)];
 /// Messages asked for at once.
 pub(crate) const PAGE: usize = 500;
+/// About how many bytes of them are held at once: a page is rarely more.
+const HELD: usize = 256 << 10;
 
 const SIGNED_OUT: &str = "IMAP4rev1 IMAP4rev2 LITERAL+ SASL-IR ENABLE ID AUTH=PLAIN LOGINDISABLED";
 /// Only what's finished (access.md).
@@ -47,7 +53,10 @@ pub(crate) async fn serve<S>(
 {
     let settings = &imap.settings;
     let mut conn = Conn::new(stream, settings.sign_in_time, settings.patience);
-    let over = match signed_out(imap, &mut conn, client, &mut stop).await {
+    // All of it, whatever the client is in the middle of.
+    let signed_out = signed_out(imap, &mut conn, client, &mut stop);
+    let signed_out = timeout(settings.sign_in_time, signed_out).await;
+    let over = match signed_out.unwrap_or(Err(Over::Bye("Too slow, bye".into()))) {
         Ok(session) => {
             conn.idle = settings.idle;
             // A session that ends stops whatever is being done (PWD.8). What was written is a
@@ -137,22 +146,14 @@ where
 {
     let settings = &imap.settings;
     let max = settings.max_command.min(MAX_SIGNED_OUT);
-    let end = Instant::now() + settings.sign_in_time;
     conn.put(format_args!(
         "* OK [CAPABILITY {SIGNED_OUT}] {} hopmail\r\n",
         settings.hostname
     ));
     let (mut errors, mut refused) = (0, 0);
     while errors < MAX_ERRORS && refused < MAX_REFUSED {
-        let read = async {
-            next(conn, stop).await?;
-            conn.command(max, max as u64).await
-        };
-        let read = tokio::select! {
-            read = read => read?,
-            () = sleep_until(end) => return Err(Over::Bye("Too slow, bye".into())),
-        };
-        let command = match read {
+        next(conn, stop).await?;
+        let command = match conn.command(max, max as u64).await? {
             Read::Command(command) => command,
             Read::Refused(line) => {
                 conn.put(format_args!("{line}\r\n"));
@@ -259,20 +260,14 @@ where
     })
 }
 
-/// Some of what all connections may hold at once, until it's dropped.
-pub(crate) type Room<'a> = SemaphorePermit<'a>;
-
-/// Room for `bytes` of whole messages, once there is some.
-pub(crate) async fn room(imap: &Imap, bytes: u64) -> Done<Room<'_>> {
-    let got = timeout(imap.settings.patience, imap.memory.acquire_many(kib(bytes))).await;
-    let got = got.ok().and_then(Result::ok);
-    Ok(got.ok_or_else(|| Reply::no("LIMIT", "The server is busy, try again later"))?)
-}
-
 /// A connection someone has signed in on.
 pub(crate) struct Signed<'a, S> {
     pub(crate) imap: &'a Imap,
     pub(crate) conn: &'a mut Conn<S>,
+    /// What this account may hold in memory, on all of its connections.
+    pub(crate) share: Share<'a>,
+    /// Messages asked for at once: fewer while they're large.
+    page: AtomicUsize,
     pub(crate) session: &'a dyn Session,
     pub(crate) mail: &'a dyn Mail,
     /// This account's only (ARC.12).
@@ -297,12 +292,14 @@ async fn signed_in<S>(
 where
     S: AsyncRead + AsyncWrite + Send + Unpin,
 {
-    let Ok(mail) = session.mail() else {
-        return Over::Bye("[UNAVAILABLE] There's no mail here".into());
+    let (Ok(mail), Ok(profile)) = (session.mail(), session.profile().await) else {
+        return Over::Bye("[UNAVAILABLE] There's no mail here, try again later".into());
     };
     let signed = Signed {
         imap,
         conn,
+        share: imap.memory.of(profile.account),
+        page: AtomicUsize::new(PAGE),
         session,
         mail,
         parser: imap.parsers.parser(),
@@ -380,6 +377,8 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
             Command::Search { uid, search } => *uid && !search.by_number,
             _ => true,
         };
+        // All these do is ask what's new.
+        let only_asks = matches!(&command, Command::Noop | Command::Check);
         let done = match command {
             Command::Capability => {
                 self.conn.put(format_args!("* CAPABILITY {SIGNED_IN}\r\n"));
@@ -452,8 +451,21 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
         if let Err(Stop::Over(_)) = &done {
             return done;
         }
-        self.refresh(may_expunge).await?;
+        if only_asks {
+            self.refresh(may_expunge).await?;
+        } else {
+            self.refresh_after(may_expunge).await?;
+        }
         done
+    }
+
+    /// Tells what's new after a command was carried out. If the store can't say, that's for the next
+    /// command: this one's answer stays what it is, or the client would do it again.
+    pub(crate) async fn refresh_after(&mut self, may_expunge: bool) -> Result<(), Over> {
+        match self.refresh(may_expunge).await {
+            Err(Stop::Over(over)) => Err(over),
+            _ => Ok(()),
+        }
     }
 
     /// Takes the client's word that it understands mod-sequences.
@@ -555,15 +567,35 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
 
     // What every command needs of the store.
 
-    /// The messages with the first of these ids: as many as fit in one answer, and at least one.
+    /// The messages with the first of these ids: as many as fit in one answer and aren't too much
+    /// to hold while a slow client is told of them, and at least one.
     pub(crate) async fn messages(&self, ids: &[MessageId]) -> Result<Vec<Option<Message>>, Error> {
-        let mut n = ids.len().min(PAGE);
-        loop {
+        let page = self.page.load(Ordering::Relaxed);
+        let mut n = ids.len().min(page);
+        let mut all = loop {
             match self.mail.messages(&ids[..n]).await {
                 Err(Error::TooLarge { .. }) if n > 1 => n /= 2,
-                answer => return answer,
+                answer => break answer?,
             }
-        }
+        };
+        let asked = all.len();
+        let mut held = 0;
+        let fits = all.iter().take_while(|message| {
+            held += message.as_ref().map_or(0, weight);
+            held <= HELD
+        });
+        let fits = fits.count().max(1);
+        all.truncate(fits);
+        // So that what's let go isn't asked for again and again.
+        let page = if fits < asked {
+            fits
+        } else {
+            page.saturating_mul(2).min(PAGE)
+        };
+        self.page.store(page, Ordering::Relaxed);
+        // A store may answer at once, and this is called over and over.
+        yield_now().await;
+        Ok(all)
     }
 
     /// Makes changes. A store that doesn't answer is asked again under the same id (FLO.9).
