@@ -4,7 +4,7 @@
 
 ![Checkpoints and segments chained by hash; the index replays them; they name objects by id and commitment.](../diagrams/journal.svg)
 
-Each account has one; so does the server, for state that belongs to nobody. Commits go into **segments**; now and then the whole state goes into a **checkpoint**.
+Each account has one; so does the server, for state that belongs to nobody. Commits go into **segments**; now and then the whole state goes into a **checkpoint**: the store looks once an hour, and writes one if there were 1,000 commits or more since the last.
 
 ## Invariants
 

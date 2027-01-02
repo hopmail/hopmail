@@ -48,6 +48,16 @@ hop_<id>_<secret>_<check>      base32, lower case, no 0 1 8 9
 | **PWD.10** | The owner sees each one's name, protocols, last use and coarse network | People recognise their own devices |
 | **PWD.11** | It's accepted only by `PLAIN` or HTTP Basic, inside TLS | |
 
+## Wrong guesses
+
+| | Password id | Network |
+| --- | --- | --- |
+| Free | 5 | 20: it may be a whole office |
+| Each one after | 1 s, doubling up to 64 s | the same |
+| Forgotten after | 15 minutes without another | the same |
+
+The longer wait counts. They're kept in memory only, at most 10,000 ids and networks: then the one that's been quiet longest makes room.
+
 ## Local accounts
 
 An administrator makes one on the server itself. It belongs to no provider, so there's no sign-in to repeat and no grant to lose: its app passwords are all it has.

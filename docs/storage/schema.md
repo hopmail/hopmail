@@ -40,7 +40,7 @@ Types 1 to 4 are in files with purpose object, and 16, 17 and 18 in those with t
 
 | Type | Body |
 | --- | --- |
-| 1 | A message, the exact bytes received or sent |
+| 1 | A message, the exact bytes received or sent. Also every upload, whatever it holds and whichever protocol it came by: what it's for isn't known yet. Record 14 has the protocol |
 | 2 | A calendar object, [iCalendar](../calendar/model.md) |
 | 3 | A contact, [vCard](../contacts/model.md) |
 | 4 | An attachment or photo. The text of a 2 or 3 names it as `urn:uuid:` and its id |
