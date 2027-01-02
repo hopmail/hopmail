@@ -1,4 +1,5 @@
-# Tools and tasks for hopmail. Hooks, CI and a human run the same `mise run <task>`.
+# Tools and tasks for hopmail. Hooks and CI don't run the tasks: hooks run hk.pkl, and CI runs
+# vibe-check.toml, whose commands use these tools. `ci:light` and `ci:full` come closest to CI.
 #
 # Rust itself comes from rustup via rust-toolchain.toml, not mise. Every tool here is a prebuilt
 # binary pinned to an exact version and locked by checksum in mise.lock.
@@ -176,7 +177,7 @@ run = ["scripts/dev.sh", "podman compose -f compose.dev.yaml up --build"]
 
 # The same checks as the `light` job in .github/workflows/ci.yml, which runs them with vibe-check.
 [tasks."ci:light"]
-description = "What every pull request is checked for"
+description = "What every pull request is checked for, run without vibe-check"
 run = [
   "mise run lint",
   "mise run deny",
@@ -190,7 +191,7 @@ run = [
 ]
 
 [tasks."ci:full"]
-description = "What release pull requests and quiet master nights are checked for"
+description = "Nearly all of CI's full tier; only vibe-check runs dependable, repo.commits and semver against the merge base"
 run = [
   "mise run ci:light",
   "mise run clippy",
