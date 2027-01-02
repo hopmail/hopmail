@@ -197,8 +197,8 @@ async fn a_write_that_comes_second_is_planned_anew() {
         let old = set["oldState"].as_str();
         assert_eq!(
             old.is_some(),
-            late < 8,
-            "after eight tries nobody knows the old state"
+            late < 7,
+            "the eighth try goes ahead without knowing the old state"
         );
         if let Some(old) = old {
             let args = json!({"sinceState": old});
