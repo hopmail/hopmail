@@ -28,6 +28,18 @@ All are 256 random bits and symmetric.
 | **KEY.6** | Keys are erased from memory when dropped, never swapped, logged or dumped | |
 | **KEY.7** | A file's purpose is part of its key derivation | One kind can't be passed off as another |
 
+## Two copies
+
+The keyring and the sealed root key are both kept this way. The first copy is durable before the second is begun.
+
+| On opening, a copy | |
+| --- | --- |
+| Is missing, doesn't verify, or has the lower generation | It's rewritten from the other, with the other's generation. One that didn't verify alerts |
+| Can't be read for a reason that isn't damage, such as permissions | Nothing is written, and the server doesn't start |
+| Has the other's generation and different contents | The same: that can't come from a crash |
+
+If writing either copy fails, nothing more is written until both have been opened again.
+
 ## What erasing means
 
 | Erase | Done by | Holds once |
