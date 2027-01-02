@@ -8,7 +8,7 @@
 //! # How a change is made
 //!
 //! Every change, by any protocol, is one commit (FLO.6, FLO.7), and only
-//! [`Ledger::commit`](ledger::Ledger::commit) makes one:
+//! `ledger::Ledger::commit` makes one:
 //!
 //! 1. The change is worked out against the state, and becomes a list of records.
 //! 2. The journal makes them durable in both copies.
