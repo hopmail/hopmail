@@ -55,6 +55,7 @@ If the index were rebuilt without any of these, clients would notice. [Schema](s
 | **Mailboxes** | Id · name · parent · role · subscription · rights · `UIDVALIDITY` · next UID |
 | **Messages** | Object · thread · mailboxes with a UID in each · keywords · the commit that last changed it |
 | **Calendars, address books** | Id · name · colour · rights · each resource's name, tag and schedule tag · each person's own colour, alarms and visibility on shared ones |
+| **Birthdays** | The contacts this person [hides](../calendar/generated.md#hiding-one), by UID |
 | **Scheduling, sending, rules** | Invitations already sent or processed · identities · outbox · Sieve scripts |
 | **Memory** | Tombstones · edge ids delivered and write ids seen in the last days · incarnation |
 | **Server** | Accounts · groups · app passwords · provider grants, sealed again · push subscriptions · every account's position |
