@@ -52,9 +52,9 @@ async fn a_write_is_split_over_as_many_records_as_it_needs() {
     for again in [&bench, &bench.killed().await, &checkpointed.killed().await] {
         let mail = again.desk.mail();
         // Every part, in order.
-        assert!(mail.write(&mark).await.unwrap() == marked);
-        assert!(mail.write(&removal).await.unwrap() == removed);
-        assert!(mail.changes(had, None).await.unwrap() == changes);
+        assert_eq!(mail.write(&mark).await.unwrap(), marked);
+        assert_eq!(mail.write(&removal).await.unwrap(), removed);
+        assert_eq!(mail.changes(had, None).await.unwrap(), changes);
     }
 }
 
@@ -84,7 +84,7 @@ async fn an_object_stays_while_any_message_needs_it() {
     assert!(!must());
 }
 
-/// With 64 MiB left nothing new is taken, and what's there can still be removed to make room.
+/// With no more left than the journals need, nothing new is taken, and what's there can still be removed to make room.
 #[tokio::test]
 async fn a_full_volume_takes_no_mail_but_lets_it_go() {
     let bench = Bench::new().await;
@@ -108,7 +108,7 @@ async fn a_full_volume_takes_no_mail_but_lets_it_go() {
     assert!(full.desk.find(old).await.is_none());
     let week = Time(Time::now().0 + REPLACED);
     full.store.world().tidy(week);
-    assert!(full.place.files_in("objects/").is_empty());
+    assert_eq!(full.place.files_in("objects/").len(), 0);
 
     // To the byte.
     left(&bench, SPARE + size);
