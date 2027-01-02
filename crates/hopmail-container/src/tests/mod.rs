@@ -4,6 +4,7 @@ mod copies;
 mod damage;
 mod files;
 mod memory;
+mod vectors;
 
 use crate::error::Result;
 use crate::header::{Header, Purpose};
