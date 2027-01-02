@@ -513,7 +513,7 @@ impl Processor {
             let waited = patience.alone_ms.get(&who_key).copied().unwrap_or(0);
             let given_up =
                 patience.out || took_other && patience.max_ms.is_some_and(|max| waited >= max);
-            let (note, junk) = (r.note.as_deref(), r.state == "disabled");
+            let (note, junk) = (r.note.as_deref(), meta.junk || r.state == "disabled");
             let headers = self.headers(meta, &r.original, note, junk, false);
             let ascii_headers = self.headers(meta, &r.original, note, junk, true);
             let mail = Mail {
@@ -741,6 +741,9 @@ mod tests {
         mail_from: &'static str,
         original: &'static str,
         smtputf8: bool,
+        junk: bool,
+        /// The alias's state.
+        state: &'static str,
         message: &'static str,
         authentication_results: &'static str,
         extensions: &'static [&'static str],
@@ -753,6 +756,8 @@ mod tests {
         mail_from: "a@shop.test",
         original: "shop@example.org",
         smtputf8: false,
+        junk: false,
+        state: "enabled",
         message: "Subject: t\r\n\r\nhello\r\n",
         authentication_results: "",
         extensions: &[],
@@ -803,12 +808,13 @@ mod tests {
                 original: case.original.into(),
                 target: "me@mail.internal".into(),
                 sealed_target: None,
-                state: "enabled".into(),
+                state: case.state.into(),
                 note: None,
             }],
             authentication_results: case.authentication_results.into(),
             handoff: None,
             smtputf8: case.smtputf8,
+            junk: case.junk,
         };
         let sealed = seal_all(&to, case.message.as_bytes(), &meta).unwrap();
         let (addr, lines) = downstream(case.extensions, case.last).await;
@@ -830,7 +836,7 @@ mod tests {
         let proc = Processor::new(
             opener,
             Downstream::new(&deliver).unwrap(),
-            String::new(),
+            JUNK.into(),
             Vec::new(),
             deliver.fallback.clone(),
             metrics,
@@ -861,6 +867,39 @@ mod tests {
             hash,
             lines,
         }
+    }
+
+    const JUNK: &str = "X-Spam-Flag: YES";
+
+    /// The relay's mark and a disabled alias both give `junk_header`, in the fallback mailbox too.
+    #[tokio::test]
+    async fn junk_is_marked_for_the_mail_server() {
+        for (junk, state, marked) in [
+            (false, "enabled", false),
+            (true, "enabled", true),
+            (false, "disabled", true),
+            (true, "disabled", true),
+        ] {
+            let case = Case {
+                junk,
+                state,
+                ..PLAIN
+            };
+            let ran = deliver(case).await;
+            assert!(matches!(ran.handled, Handled::Delivered(_)));
+            let count = ran.lines.iter().filter(|l| *l == JUNK).count();
+            assert_eq!(count, usize::from(marked), "{junk} {state}");
+        }
+        // An address the server can't take, so the fallback mailbox gets it.
+        let ran = deliver(Case {
+            mail_from: "\u{fc}@shop.test",
+            junk: true,
+            fallback: Some("fallback@mail.internal"),
+            ..PLAIN
+        })
+        .await;
+        assert!(matches!(ran.handled, Handled::Delivered(_)));
+        assert!(ran.lines.iter().any(|l| l == JUNK), "{:?}", ran.lines);
     }
 
     const UTF8_HEADER: &str = "Subject: \u{fc}\r\n\r\nhello\r\n";

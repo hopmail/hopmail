@@ -11,6 +11,8 @@ use std::time::Duration;
 
 use mail_auth::crypto::Algorithm;
 use mail_auth::dkim::Signature;
+use mail_auth::dmarc::Policy;
+use mail_auth::hickory_resolver::proto::rr::Name;
 use mail_auth::spf::verify::SpfParameters;
 use mail_auth::stream::MessageStream;
 use mail_auth::{
@@ -61,8 +63,16 @@ pub struct Verdict {
     pub dkim_unsure: Vec<String>,
     /// The checks took too long, so nothing here says anything about the message.
     pub out_of_time: bool,
-    /// DMARC failed under `p=reject`.
+    /// The author domain DMARC failed for, whatever its policy; in ASCII, lowercase.
+    pub dmarc_failed: Option<String>,
+    /// The author domain DMARC has no result for because DNS failed; in ASCII, lowercase.
+    pub dmarc_unsure: Option<String>,
+    /// DNS failed for the DMARC policy itself, so nobody knows whether there is one.
+    pub dmarc_unread: bool,
+    /// DMARC failed, or DNS failed for its result, under `p=reject`.
     pub dmarc_reject: bool,
+    /// DMARC failed, or DNS failed for its result, under `p=quarantine`.
+    pub dmarc_quarantine: bool,
     /// From doesn't name exactly one valid author domain, as RFC 9989 needs. A bounce whose From is
     /// only a name is let through: refused, it would be lost for good.
     pub from_unusable: bool,
@@ -108,6 +118,14 @@ pub fn domain_within(d: &str, parent: &str) -> bool {
         parent.trim_end_matches('.').to_ascii_lowercase(),
     );
     d == p || d.ends_with(&format!(".{p}"))
+}
+
+/// Whether two names are one domain, written in Unicode or in ASCII (`xn--`), in any case.
+pub(crate) fn same_domain(a: &str, b: &str) -> bool {
+    match (Name::from_utf8(a), Name::from_utf8(b)) {
+        (Ok(a), Ok(b)) => a.eq_ignore_root(&b),
+        _ => false,
+    }
 }
 
 /// Accumulates a message for verification as it streams.
@@ -360,6 +378,16 @@ impl Dns {
     pub fn with_ptr(mut self, ptr: &[(IpAddr, &str)]) -> Self {
         if let Some(r) = self.records.as_mut().and_then(Arc::get_mut) {
             r.add_ptr(ptr);
+        }
+        self
+    }
+
+    /// Makes DNS fail for the TXT records of these names in [`Dns::fixed`].
+    #[cfg(feature = "fuzzing")]
+    #[must_use]
+    pub fn with_txt_failing(mut self, names: &[&str]) -> Self {
+        if let Some(r) = self.records.as_mut().and_then(Arc::get_mut) {
+            r.fail_txt(names);
         }
         self
     }
@@ -755,8 +783,9 @@ impl Dns {
         results.push(("dmarc", dmarc_name(&dmarc.result())));
         results.push(("arc", arc_name(arc.result())));
         results.push(("iprev", iprev_name(&iprev.result)));
-        let dmarc_reject = matches!(dmarc.result(), DmarcResult::Fail(_))
-            && dmarc.policy() == mail_auth::dmarc::Policy::Reject;
+        let failed = matches!(dmarc.result(), DmarcResult::Fail(_));
+        let unsure = matches!(dmarc.result(), DmarcResult::TempError(_));
+        let unproven_under = |policy| (failed || unsure) && dmarc.policy() == policy;
         let judged: Vec<&[u8]> = msg
             .headers()
             .iter()
@@ -776,7 +805,11 @@ impl Dns {
             dkim_pass,
             dkim_unsure,
             out_of_time: false,
-            dmarc_reject,
+            dmarc_failed: failed.then(|| dmarc.domain().to_owned()),
+            dmarc_unsure: unsure.then(|| dmarc.domain().to_owned()),
+            dmarc_unread: unsure && dmarc.record().is_none(),
+            dmarc_reject: unproven_under(Policy::Reject),
+            dmarc_quarantine: unproven_under(Policy::Quarantine),
             from_unusable,
             from_lines_differ,
             header,
@@ -824,8 +857,16 @@ pub struct Offline {
     pub out_of_time: bool,
     /// What to say about whether a sender domain takes mail.
     pub takes_no_mail: Option<Result<bool, String>>,
+    /// The author domain to report a DMARC failure for.
+    pub dmarc_failed: Option<String>,
+    /// The author domain to report no DMARC result for, for want of DNS.
+    pub dmarc_unsure: Option<String>,
+    /// Report that DNS failed for the DMARC policy itself.
+    pub dmarc_unread: bool,
     /// Report a DMARC reject.
     pub dmarc_reject: bool,
+    /// Report a DMARC quarantine.
+    pub dmarc_quarantine: bool,
     /// Report a From without exactly one usable domain.
     pub from_unusable: bool,
     /// The header section has more or fewer From lines than were judged.
@@ -869,7 +910,11 @@ impl Verify for Offline {
             dkim_pass: self.dkim_pass.clone(),
             dkim_unsure: self.dkim_unsure.clone(),
             out_of_time: self.out_of_time,
+            dmarc_failed: self.dmarc_failed.clone(),
+            dmarc_unsure: self.dmarc_unsure.clone(),
+            dmarc_unread: self.dmarc_unread,
             dmarc_reject: self.dmarc_reject,
+            dmarc_quarantine: self.dmarc_quarantine,
             from_unusable: self.from_unusable,
             from_lines_differ: self.from_lines_differ,
             header: format!("offline; {}", spf.clause),
@@ -890,7 +935,7 @@ impl Verify for Offline {
 #[cfg(feature = "fuzzing")]
 mod fixed {
     use std::borrow::Borrow;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::hash::Hash;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -902,8 +947,8 @@ mod fixed {
         code: ResponseCode::NXDomain,
     };
 
-    /// The fixed TXT records; a name they don't hold is NXDOMAIN.
-    pub struct Txt(HashMap<Box<str>, TxtRecord>);
+    /// The fixed TXT records, and the names DNS fails for; any other name is NXDOMAIN.
+    pub struct Txt(HashMap<Box<str>, TxtRecord>, HashSet<Box<str>>);
 
     impl ResolverCache<Box<str>, TxtRecord> for Txt {
         fn get<Q>(&self, name: &Q) -> Option<TxtRecord>
@@ -911,6 +956,10 @@ mod fixed {
             Box<str>: Borrow<Q>,
             Q: Hash + Eq + ?Sized,
         {
+            // Left to the resolver, which has no name servers and so fails.
+            if self.1.contains(name) {
+                return None;
+            }
             Some(
                 self.0
                     .get(name)
@@ -989,12 +1038,16 @@ mod fixed {
                 })
                 .collect();
             Self {
-                txt: Txt(txt),
+                txt: Txt(txt, HashSet::new()),
                 mx: Set(HashMap::new()),
                 ipv4: Set(HashMap::new()),
                 ipv6: Set(HashMap::new()),
                 ptr: Set(HashMap::new()),
             }
+        }
+
+        pub fn fail_txt(&mut self, names: &[&str]) {
+            self.txt.1.extend(names.iter().map(|name| fqdn(name)));
         }
 
         pub fn add_mx(&mut self, records: &[(&str, u16, &str)]) {
@@ -1058,6 +1111,14 @@ mod tests {
         assert!(domain_within("Duck.com.", "duck.com"));
         assert!(!domain_within("notduck.com", "duck.com"));
         assert!(!domain_within("duck.com.evil", "duck.com"));
+    }
+
+    #[test]
+    fn a_domain_is_the_same_however_it_is_written() {
+        assert!(same_domain("Duck.com.", "duck.com"));
+        assert!(same_domain("B\u{fc}cher.example", "xn--bcher-kva.example"));
+        assert!(!same_domain("mail.duck.com", "duck.com"));
+        assert!(!same_domain("duck.com", "duck.example"));
     }
 
     /// RFC 8463's ed25519 example, signed by `brisbane._domainkey.football.example.com`.
@@ -1144,6 +1205,52 @@ Joe.\r
         let v = fixed_verdict(&forged).await;
         assert_eq!(v.dkim_pass, Vec::<String>::new());
         assert!(v.dmarc_reject, "{}", v.header);
+    }
+
+    /// A failure says whose it is and under which policy, a subdomain's and test mode's included.
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn a_dmarc_failure_names_the_author_domain_and_its_policy() {
+        const AUTHOR: &str = "football.example.com";
+        for (name, record, from, failed, reject, quarantine) in [
+            (
+                AUTHOR,
+                "p=reject",
+                "Football.example.COM",
+                true,
+                true,
+                false,
+            ),
+            (AUTHOR, "p=quarantine", AUTHOR, true, false, true),
+            (AUTHOR, "p=none", AUTHOR, true, false, false),
+            (AUTHOR, "p=reject; t=y", AUTHOR, true, false, true),
+            (
+                "example.com",
+                "p=none; sp=reject",
+                AUTHOR,
+                true,
+                true,
+                false,
+            ),
+            ("example.net", "p=reject", AUTHOR, false, false, false),
+        ] {
+            let record = format!("v=DMARC1; {record}");
+            let dns = Dns::fixed("mx.example.org", &[(&format!("_dmarc.{name}"), &record)]);
+            let message = headers(&format!("From: <joe@{from}>\r\n"));
+            let v = verdict_by(&dns, "x@other.example", &message).await;
+            assert_eq!(
+                v.dmarc_failed.as_deref(),
+                failed.then_some(AUTHOR),
+                "{record}"
+            );
+            assert_eq!(
+                (v.dmarc_reject, v.dmarc_quarantine),
+                (reject, quarantine),
+                "{record}"
+            );
+        }
+        let v = fixed_verdict(RFC8463).await;
+        assert_eq!(v.dmarc_failed, None, "it passed");
     }
 
     /// `football.example.com` publishes `p=reject`; nothing here is signed or passes SPF.

@@ -92,6 +92,7 @@ fn sealed_message(recipients: &Recipients, n: usize) -> Result<(MessageId, Vec<u
         authentication_results: "mx.example.org; spf=pass".into(),
         handoff: None,
         smtputf8: false,
+        junk: false,
     };
     let body = format!("Subject: fixture {n}\r\n\r\nbody {n}\r\n");
     let sealed = hopmail_core::seal::seal_all(recipients, body.as_bytes(), &meta).map_err(err)?;
