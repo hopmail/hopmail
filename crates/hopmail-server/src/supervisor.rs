@@ -445,13 +445,13 @@ impl Supervisor {
             return;
         };
         if let Some(asker) = member.reads_for {
-            if !exit.clean {
+            if exit.clean {
+                // Parsers work, so one failure later isn't the next of a row.
+                self.failures.remove(&Role::Parse);
+            } else {
                 // The store says which message it was, if it's one that's stored.
                 self.metrics.count(kind::PARSE);
                 tracing::warn!(kind = kind::PARSE, how = exit.how, "a parser died");
-            } else {
-                // Parsers work, so one failure later isn't the next of a row.
-                self.failures.remove(&Role::Parse);
             }
             self.give_parsers(asker);
             return;
