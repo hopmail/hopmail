@@ -5,7 +5,7 @@
 //! at once, though, so there are states within one too: after so many of the changes that lead
 //! from one commit to the next.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -32,7 +32,8 @@ pub(crate) enum Kind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct At {
     state: State,
-    /// How many of the changes that lead from there to this commit it has too.
+    /// How many of the changes that lead from there to this commit it has too, counting places.
+    /// See [`fates`].
     within: Option<(Commit, usize)>,
 }
 
@@ -77,12 +78,15 @@ enum Fate {
     Destroyed,
 }
 
-/// What has become of the records of one kind, in an order that's the same every time.
+/// What has become of the records of one kind.
+///
+/// Each has a place that's the same every time these changes are asked for, whatever has happened
+/// since, because a client may come back for the rest. A place is empty if there's nothing to tell.
 async fn fates(
     call: &Call<'_>,
     kind: Kind,
     changes: &MailChanges,
-) -> Result<Vec<(Fate, String)>, Error> {
+) -> Result<Vec<Option<(Fate, String)>>, Error> {
     fn list<T: ToString>(fate: Fate, ids: &[T]) -> impl Iterator<Item = (Fate, String)> {
         ids.iter().map(move |id| (fate, id.to_string()))
     }
@@ -93,7 +97,7 @@ async fn fates(
         created.chain(updated).chain(destroyed).collect()
     }
     let messages = &changes.messages;
-    Ok(match kind {
+    let all = match kind {
         Kind::Mailbox => {
             let mut all = all(&changes.mailboxes);
             all.extend(list(Fate::Counted, &changes.counts));
@@ -111,27 +115,52 @@ async fn fates(
             all
         }
         Kind::Thread => {
-            let mut all = all(&changes.threads);
-            // A message that IMAP has marked deleted has left its thread, as far as JMAP can see.
-            let hidden = hidden(call, &messages.updated).await?;
-            let left: BTreeSet<ThreadId> = hidden.iter().map(|m| m.thread).collect();
-            let listed = &changes.threads;
-            let listed = [&listed.created, &listed.updated, &listed.destroyed];
-            let left: Vec<_> = left
-                .into_iter()
-                .filter(|id| !listed.iter().any(|ids| ids.contains(id)))
-                .collect();
-            for (id, emails) in left.iter().zip(super::thread::emails(call, &left).await?) {
-                let fate = if emails.is_empty() {
-                    Fate::Destroyed
-                } else {
-                    Fate::Updated
-                };
-                all.push((fate, id.to_string()));
-            }
-            all
+            let mut all: Vec<_> = all(&changes.threads).into_iter().map(Some).collect();
+            all.extend(rethreaded(call, changes).await?);
+            return Ok(all);
         }
-    })
+    };
+    Ok(all.into_iter().map(Some).collect())
+}
+
+/// The threads that JMAP may show other emails of, though the store lists no change of them: one
+/// place for each message that changed, and the thread at the first of its messages.
+///
+/// An email leaves its thread when IMAP marks it deleted, and is back when the mark is taken away.
+/// The store doesn't tell that from any other change of a message, so every thread with one is told.
+async fn rethreaded(
+    call: &Call<'_>,
+    changes: &MailChanges,
+) -> Result<Vec<Option<(Fate, String)>>, Error> {
+    let listed = &changes.threads;
+    let listed = [&listed.created, &listed.updated, &listed.destroyed];
+    let mut seen: BTreeSet<ThreadId> = listed.into_iter().flatten().copied().collect();
+    let updated = &changes.messages.updated;
+    let messages = super::messages(call.session, updated).await?;
+    let messages: BTreeMap<_, _> = messages.iter().map(|m| (m.id, m)).collect();
+    let shown = messages.values().filter(|m| m.visible());
+    let shown: BTreeSet<_> = shown.map(|m| m.thread).collect();
+    let firsts = updated.iter().map(|id| {
+        let thread = messages.get(id)?.thread;
+        seen.insert(thread).then_some(thread)
+    });
+    let firsts: Vec<_> = firsts.collect();
+    let unsure = firsts.iter().flatten().filter(|id| !shown.contains(id));
+    let unsure: Vec<_> = unsure.copied().collect();
+    let emails = super::thread::emails(call, &unsure).await?;
+    let empty = unsure.iter().zip(emails).filter(|(_, all)| all.is_empty());
+    let empty: BTreeSet<_> = empty.map(|(id, _)| *id).collect();
+    let fate = |id| {
+        if empty.contains(&id) {
+            Fate::Destroyed
+        } else {
+            Fate::Updated
+        }
+    };
+    let told = firsts.into_iter();
+    Ok(told
+        .map(|id| id.map(|id| (fate(id), id.to_string())))
+        .collect())
 }
 
 /// Those of `ids` that are there but not for JMAP.
@@ -168,21 +197,25 @@ async fn page(
             Some((to, _)) if to != changes.state.commit => return Err(Error::CannotCalculate),
             Some((_, done)) => done,
         };
-        let mut fates = fates(call, kind, &changes).await?;
-        if fates.len().saturating_sub(skip) > max && ask > 1 {
+        let places = fates(call, kind, &changes).await?;
+        if places.iter().skip(skip).flatten().count() > max && ask > 1 {
             // Ask for the next commit alone, or as close to that as can be.
             ask = 1;
             continue;
         }
-        let mut fates = fates.split_off(skip.min(fates.len()));
+        // Where the first one is that no longer fits.
+        let told = places.iter().enumerate().skip(skip);
+        let told = told.filter(|(_, fate)| fate.is_some());
+        let rest = told.map(|(at, _)| at).nth(max);
+        let fates = places.into_iter().take(rest.unwrap_or(usize::MAX));
+        let fates: Vec<_> = fates.skip(skip).flatten().collect();
         let after = At {
             state: changes.state,
             within: None,
         };
-        if fates.len() > max {
-            fates.truncate(max);
+        if let Some(rest) = rest {
             let to = At {
-                within: Some((changes.state.commit, skip + max)),
+                within: Some((changes.state.commit, rest)),
                 ..since
             };
             return Ok(Page {

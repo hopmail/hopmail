@@ -95,11 +95,11 @@ async fn an_event_source_tells_which_types_changed() {
     let all = json!({"@type": "StateChange", "changed": {setup.account(): all}});
     assert_eq!(data, all);
 
-    // No new mail, and no thread is another.
+    // No new mail. A thread might have another email: the store doesn't say that it hasn't.
     setup.desk.mark(id, &[Keyword::SEEN]).await;
     let (_, _, data) = pipe.event().await.unwrap();
     let state = setup.state().await;
-    let changed = json!({"Mailbox": state, "Email": state});
+    let changed = json!({"Mailbox": state, "Thread": state, "Email": state});
     assert_eq!(data["changed"][setup.account()], changed);
 }
 

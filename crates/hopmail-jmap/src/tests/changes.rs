@@ -2,10 +2,12 @@
 
 use std::collections::BTreeMap;
 
-use hopmail_model::{MailChange, MessageId, MessageUpdate, Role, SetChange};
+use hopmail_model::{MailChange, MailboxId, MessageId, MessageUpdate, Role, SetChange};
 use serde_json::{Value, json};
 
 use super::Setup;
+use crate::DataTypes as _;
+use crate::mail::MailTypes;
 
 fn texts(value: &Value) -> Vec<String> {
     serde_json::from_value(value.clone()).unwrap()
@@ -42,6 +44,13 @@ async fn follow(setup: &Setup, method: &str, since: &str, max: usize) -> BTreeMa
         }
     }
     panic!("it never ends");
+}
+
+/// Marks a message deleted as IMAP does, or takes the mark away.
+fn marked(id: MessageId, mailbox: MailboxId, deleted: bool) -> MailChange {
+    let mut update = MessageUpdate::new(id);
+    update.deleted = Some((mailbox, deleted));
+    MailChange::UpdateMessage(update)
 }
 
 async fn remove(setup: &Setup, id: MessageId) {
@@ -264,12 +273,7 @@ async fn what_imap_marks_deleted_is_gone() {
     let (emails, thread) = talk(&setup).await;
     let hide = async |id: MessageId| {
         let since = setup.state().await;
-        let mut update = MessageUpdate::new(id);
-        update.deleted = Some((inbox, true));
-        setup
-            .desk
-            .changed_message(MailChange::UpdateMessage(update))
-            .await;
+        setup.desk.changed_message(marked(id, inbox, true)).await;
         since
     };
     let since = hide(emails[0]).await;
@@ -287,4 +291,58 @@ async fn what_imap_marks_deleted_is_gone() {
     assert_eq!(changes["destroyed"], json!([thread]));
     let got = setup.call("Thread/get", json!({"ids": [thread]})).await;
     assert_eq!(got["notFound"], json!([thread]));
+    // And it's back once the mark is taken away.
+    for id in emails {
+        let since = setup.state().await;
+        setup.desk.changed_message(marked(id, inbox, false)).await;
+        let args = json!({"sinceState": since});
+        let changes = setup.call("Email/changes", args.clone()).await;
+        assert_eq!(changes["updated"], json!([id.to_string()]));
+        let changes = setup.call("Thread/changes", args).await;
+        assert_eq!(changes["updated"], json!([thread]));
+        let since = since.parse().unwrap();
+        let types = MailTypes.changed(&*setup.desk.session, since).await;
+        assert!(types.unwrap().types.contains(&"Thread"));
+    }
+    let got = setup.call("Thread/get", json!({"ids": [thread]})).await;
+    assert_eq!(got["list"][0]["emailIds"].as_array().unwrap().len(), 2);
+}
+
+/// Each thread is told once, though what there is to see has changed between two pages.
+#[tokio::test]
+async fn the_rest_of_a_commit_is_told_whatever_comes_between() {
+    let setup = Setup::new().await;
+    let inbox = setup.desk.role(Role::Inbox).await;
+    let mut threads = Vec::new();
+    for n in 0..4 {
+        let id = setup.mail(&n.to_string()).await;
+        threads.push((id, setup.desk.message(id).await.thread.to_string()));
+    }
+    let ids = || threads.iter().map(|(id, _)| *id);
+    // Whichever is told first, it's shown again, or gone for good, before the next page.
+    for gone in [false, true] {
+        let since = setup.state().await;
+        let hide = ids().map(|id| marked(id, inbox, true));
+        setup.desk.write(hide.collect()).await;
+        let args = json!({"sinceState": since, "maxChanges": 1});
+        let mut page = setup.call("Thread/changes", args).await;
+        let mut told = texts(&page["destroyed"]);
+        assert_eq!(told.len(), 1);
+        let (id, _) = threads.iter().find(|(_, t)| *t == told[0]).unwrap();
+        if gone {
+            remove(&setup, *id).await;
+        } else {
+            setup.desk.changed_message(marked(*id, inbox, false)).await;
+        }
+        while page["hasMoreChanges"] == true {
+            let args = json!({"sinceState": page["newState"]});
+            page = setup.call("Thread/changes", args).await;
+            told.extend(texts(&page["destroyed"]));
+        }
+        told.sort();
+        told.dedup();
+        assert_eq!(told.len(), 4);
+        let show = ids().map(|id| marked(id, inbox, false));
+        setup.desk.write(show.collect()).await;
+    }
 }

@@ -102,7 +102,7 @@ pub(crate) fn mailboxes_of(message: &Message) -> impl Iterator<Item = hopmail_mo
         .map(|(id, _)| *id)
 }
 
-struct MailTypes;
+pub(crate) struct MailTypes;
 
 const MAILBOX: &str = "Mailbox";
 const THREAD: &str = "Thread";
@@ -123,11 +123,8 @@ impl DataTypes for MailTypes {
             let page = session.mail()?.changes(since, Some(AT_A_TIME)).await?;
             let email = !page.messages.is_empty();
             any[0] |= !(page.mailboxes.is_empty() && page.counts.is_empty());
-            any[1] = any[1] || !page.threads.is_empty() || {
-                // One that IMAP has marked deleted has left its thread, as far as JMAP can see.
-                let updated = &page.messages.updated;
-                visible(session, updated).await?.len() < updated.len()
-            };
+            // `Thread/changes` tells the thread of every message that changed.
+            any[1] |= !(page.threads.is_empty() && page.messages.updated.is_empty());
             any[2] |= email;
             any[3] |= !page.messages.created.is_empty();
             since = page.state;
