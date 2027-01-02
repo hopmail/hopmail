@@ -5,7 +5,7 @@
 //! sockets between roles but keeps neither end, so it sees nothing that passes through them, an
 //! administrator's commands included.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
@@ -170,6 +170,8 @@ pub struct Supervisor {
     spare: Option<Id>,
     /// How often in a row each role ended early.
     failures: BTreeMap<Role, u32>,
+    /// Roles whose next start is set. Nobody starts them sooner, so each has one retry at most.
+    due: BTreeSet<Role>,
     /// Front ends start once the store is ready for the first time (KEY.5).
     opened: bool,
     events: mpsc::Sender<Event>,
@@ -200,6 +202,7 @@ impl Supervisor {
             next: 0,
             spare: None,
             failures: BTreeMap::new(),
+            due: BTreeSet::new(),
             opened: false,
             events,
             happened,
@@ -249,8 +252,12 @@ impl Supervisor {
         roles.filter(|r| r.access().is_some()).collect()
     }
 
-    /// Starts a process of `role`, and has another go later if it can't.
+    /// Starts a process of `role`, and has another go later if it can't. Does nothing if that's
+    /// already to come.
     fn start(&mut self, role: Role) {
+        if self.due.contains(&role) {
+            return;
+        }
         if let Err(e) = self.try_start(role) {
             self.failed(role, None, &format!("it can't be started: {e}"));
         }
@@ -355,15 +362,12 @@ impl Supervisor {
             Event::Said(id, up) => self.said(id, up),
             Event::Ended(id, exit) => self.ended(id, &exit),
             Event::Again(role) => {
+                self.due.remove(&role);
                 if self.one(role).is_none() || (role == Role::Parse && self.spare.is_none()) {
                     self.start(role);
                 }
                 if role == Role::Parse {
-                    let waiting = self.members.iter().filter(|(_, m)| m.wants > 0);
-                    let waiting: Vec<_> = waiting.map(|(id, _)| *id).collect();
-                    for id in waiting {
-                        self.give_parsers(id);
-                    }
+                    self.serve_waiting();
                 }
             }
         }
@@ -394,6 +398,15 @@ impl Supervisor {
             }
             // Only the store has a say in whether the server runs, and a parser needs nothing.
             Up::Refuse(_) | Up::NeedParser => member.kill.notify_one(),
+        }
+    }
+
+    /// Gives parsers to everyone who waits for one.
+    fn serve_waiting(&mut self) {
+        let waiting = self.members.iter().filter(|(_, m)| m.wants > 0);
+        let waiting: Vec<_> = waiting.map(|(id, _)| *id).collect();
+        for id in waiting {
+            self.give_parsers(id);
         }
     }
 
@@ -436,6 +449,9 @@ impl Supervisor {
                 // The store says which message it was, if it's one that's stored.
                 self.metrics.count(kind::PARSE);
                 tracing::warn!(kind = kind::PARSE, how = exit.how, "a parser died");
+            } else {
+                // Parsers work, so one failure later isn't the next of a row.
+                self.failures.remove(&Role::Parse);
             }
             self.give_parsers(asker);
             return;
@@ -472,6 +488,9 @@ impl Supervisor {
             again_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
             "a process ended, and is started again"
         );
+        if !self.due.insert(role) {
+            return;
+        }
         let events = self.events.clone();
         tokio::spawn(async move {
             tokio::time::sleep(wait).await;
@@ -519,7 +538,11 @@ impl Supervisor {
             };
             match event {
                 // Nothing that ends now is started again, but what runs may still need a parser.
-                None | Some(Event::Again(_)) => {}
+                None => {}
+                Some(Event::Again(role)) => {
+                    self.due.remove(&role);
+                    self.serve_waiting();
+                }
                 Some(event) => self.handle(event),
             }
         }
@@ -571,8 +594,8 @@ async fn mind(
 #[cfg(test)]
 pub(crate) mod tests {
     use std::sync::Mutex;
-    use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering::SeqCst;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     use hopmail_core::config::LogFormat;
     use hopmail_model::memory::MemoryStore;
@@ -636,6 +659,8 @@ pub(crate) mod tests {
         broken: AtomicBool,
         /// No parser can be started.
         no_parsers: AtomicBool,
+        /// How often one was to be started nonetheless.
+        refused: AtomicUsize,
         /// The volume's recovery key was never typed back.
         unconfirmed: AtomicBool,
     }
@@ -697,6 +722,7 @@ pub(crate) mod tests {
             let broken = self.broken.load(SeqCst);
             let unconfirmed = self.unconfirmed.load(SeqCst);
             if role == Role::Parse && self.no_parsers.load(SeqCst) {
+                self.refused.fetch_add(1, SeqCst);
                 return Err(io::ErrorKind::WouldBlock.into());
             }
             let given = self.given.clone();
@@ -787,6 +813,7 @@ pub(crate) mod tests {
             deaf,
             broken: broken.into(),
             no_parsers: false.into(),
+            refused: 0.into(),
             unconfirmed: false.into(),
         });
         let mut registry = Registry::default();
@@ -909,6 +936,46 @@ pub(crate) mod tests {
         let served = server.everyone(|g| matches!(g, Given::Parser));
         let served = tokio::time::timeout(Duration::from_secs(30), served).await;
         assert!(served.is_ok());
+    }
+
+    /// Two front ends wait all the while, and there's still one retry at a time.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_time_without_parsers_takes_no_more_starts_than_one_role_has() {
+        let mut server = start(false, false, false);
+        server.fakes.no_parsers.store(true, SeqCst);
+        server.everyone(|g| matches!(g, Given::Started)).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let first_minute = server.fakes.refused.load(SeqCst);
+        assert!((8..=12).contains(&first_minute), "{first_minute}");
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        let in_an_hour = server.fakes.refused.load(SeqCst) - first_minute;
+        assert!((119..=121).contains(&in_an_hour), "{in_an_hour}");
+        server.fakes.no_parsers.store(false, SeqCst);
+        let served = server.everyone(|g| matches!(g, Given::Parser));
+        let served = tokio::time::timeout(Duration::from_secs(31), served).await;
+        assert!(served.is_ok());
+
+        // Those parsers have worked, so the next failure is the first of a row again.
+        server.ready().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let launched = server.launched(Role::Parse);
+        server.kill(Role::Parse);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(server.launched(Role::Parse), launched + 1);
+    }
+
+    /// Front ends may finish what's in hand, and that can take a parser.
+    #[tokio::test(start_paused = true)]
+    async fn who_waits_for_a_parser_while_stopping_is_still_served() {
+        let mut server = start(false, true, false);
+        server.fakes.no_parsers.store(true, SeqCst);
+        server.everyone(|g| matches!(g, Given::Started)).await;
+        server.stop.send_replace(true);
+        server.everyone(|g| matches!(g, Given::Stop)).await;
+        server.fakes.no_parsers.store(false, SeqCst);
+        let served = server.everyone(|g| matches!(g, Given::Parser));
+        assert!(tokio::time::timeout(FINISH, served).await.is_ok());
+        assert_eq!(server.done.await.unwrap(), Ok(()));
     }
 
     /// KEY.5.
