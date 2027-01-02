@@ -54,7 +54,7 @@ Offered: `SIZE` `PIPELINING` `8BITMIME` `CHUNKING` `SMTPUTF8` `ENHANCEDSTATUSCOD
 | | | Because |
 | --- | --- | --- |
 | **INB.10** | A DKIM signature counts only with SHA-256, an RSA key of 1024 bits or more or Ed25519, `From` covered, and no `l=` | The rest prove too little |
-| **INB.11** | Bounded: 10 SPF lookups, 2 empty ones, 10 signatures, and a time limit on the whole | Each lookup is work a sender can order |
+| **INB.11** | Bounded: 10 SPF lookups, 2 empty ones, 10 signatures, and a time limit on the whole. An SPF `exists` that is the last lookup may count as matched | Each lookup is work a sender can order |
 | **INB.12** | Results naming our host are removed on arrival, then ours is added on top. No other byte changes | Otherwise a sender could write its own verdict ([DEC.30](../decisions.md)) |
 | **INB.13** | ARC only ever rescues from Junk, and only from sealers the server's policy lists | Anyone can seal |
 | **INB.14** | Reports are read, not sent | Sending them would make the edge a sender |

@@ -8,7 +8,7 @@
 
 | Key | Default | |
 | --- | --- | --- |
-| `hostname` | required | Greeting, EHLO and `Received:` name; match the MX record and certificate |
+| `hostname` | required | Greeting, EHLO, `Received:` and `Authentication-Results` name; match the MX record and certificate. Arriving results that carry it [are removed](relay.md#checks-at-the-earliest-stage-that-can-make-them) |
 | `domains` | required | Domains answered for; the first is the default for generated aliases |
 | `alias_domains` | all of `domains` | Where users may make aliases, the first by default, through every API and the web UI. `alias add` may use any of `domains`, and existing aliases keep delivering |
 | `listen` | `[::]:25` | SMTP |
@@ -23,9 +23,9 @@
 | `default_target` | none | For aliases whose owner has no target, and `postmaster@` |
 | `seal.recipients` | required | `age1pq1…` keys, or files of them |
 | `seal.none` | `false` | Store plaintext instead |
-| `auth.resolver` | `system` | DNS for SPF, DKIM, DMARC, ARC: `system`, `cloudflare`, `google`, `quad9` |
+| `auth.resolver` | `system` | DNS for SPF, DKIM, DMARC, ARC, reverse DNS and the sender domain's MX. While it fails, mail from a sender domain gets `451`: `system`, `cloudflare`, `google`, `quad9` |
 | `auth.enforce_dmarc_reject` | `true` | `550` for DMARC `fail` under `p=reject` |
-| `auth.enforce_single_from_domain` | `true` | `550` for a From without exactly one valid author domain, or that mail programs could read differently ([the check](relay.md#the-from-check)). Off, someone can pass DMARC as one domain and show another. Versions before 0.1.0-alpha.7 don't know this setting: remove it before going back to one |
+| `auth.enforce_single_from_domain` | `true` | `550` for more or fewer than one From, one without exactly one valid author domain, or that mail programs could read differently ([the check](relay.md#the-from-check)). Off, someone can pass DMARC as one domain and show another. Versions before 0.1.0-alpha.7 don't know this setting: remove it before going back to one |
 
 ## `[relay.limits]`
 
@@ -35,7 +35,7 @@
 | `max_bytes` | `4GiB` | `max_concurrency` | `32` |
 | `max_messages` | `50000` | `per_source.connections` | `4` |
 | `high_water`, `low_water` | `0.9`, `0.8` | `per_source.rate` | `20/min` |
-| `share.per_recipient` | `0.25` | `max_recipients`, an alias once per inbox | `50` |
+| `share.per_recipient` | `0.25` | `max_recipients`, an alias once per inbox; announced as `RCPTMAX` | `50` |
 | `share.per_sender_domain` | `0.25` | `max_unknown_recipients` | `10` per hour |
 | `idle_timeout` | `5m` | `inflight_memory` | `64MiB` |
 | `min_free` | `256MiB` | `banner_delay` | `2s` |
