@@ -9,6 +9,8 @@ mod mailboxes;
 mod pipes;
 mod queries;
 mod requests;
+mod trouble;
+mod writing;
 
 use std::sync::Arc;
 

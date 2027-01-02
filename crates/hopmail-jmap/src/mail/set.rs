@@ -126,6 +126,18 @@ impl Tries {
         }
     }
 
+    /// Checks `ifInState` alone, and gives the state there is.
+    pub(crate) async fn check(
+        &self,
+        call: &Call<'_>,
+        kind: Kind,
+        if_in_state: Option<&str>,
+    ) -> Result<State, Failure> {
+        let now = call.state().await?;
+        check_state(call, kind, if_in_state, now).await?;
+        Ok(now)
+    }
+
     /// Starts the next one: checks `ifInState`. Read what's needed afterwards.
     pub(crate) async fn next(
         &mut self,
@@ -134,8 +146,7 @@ impl Tries {
         if_in_state: Option<&str>,
     ) -> Result<(), Failure> {
         self.left = self.left.saturating_sub(1);
-        let now = call.state().await?;
-        check_state(call, kind, if_in_state, now).await?;
+        let now = self.check(call, kind, if_in_state).await?;
         // A client that named a state never gets its write made on another.
         let last = self.left == 0 && if_in_state.is_none();
         self.now = (!last).then_some(now);

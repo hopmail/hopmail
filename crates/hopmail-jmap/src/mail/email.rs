@@ -126,6 +126,11 @@ impl View {
         })
     }
 
+    /// These properties of emails, as they are without more arguments.
+    pub(crate) fn of(properties: Vec<String>) -> Result<Self, Failure> {
+        Self::take(&mut Args::new(Map::new()), Some(properties), &[])
+    }
+
     /// Whether the message itself has to be read.
     fn reads(&self) -> bool {
         let quick = |p: &Property| matches!(p, Property::Known(name) if QUICK.contains(name));

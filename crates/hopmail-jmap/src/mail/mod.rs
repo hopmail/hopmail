@@ -1,5 +1,7 @@
 //! `urn:ietf:params:jmap:mail` (RFC 8621).
 
+use std::future::ready;
+
 use async_trait::async_trait;
 use hopmail_model::{Error, MailboxName, Message, MessageId, ObjectId, Session, State};
 use serde_json::json;
@@ -7,7 +9,9 @@ use serde_json::json;
 use self::changes::Kind;
 use crate::{Capability, Changed, DataTypes, Limits};
 
+mod change;
 mod changes;
+mod compose;
 mod email;
 mod header;
 mod mailbox;
@@ -15,6 +19,7 @@ mod query;
 mod search;
 mod set;
 mod thread;
+mod write;
 
 const MAIL: &str = "urn:ietf:params:jmap:mail";
 
@@ -54,6 +59,11 @@ pub(crate) fn capability(limits: &Limits) -> Capability {
         })
         .method("SearchSnippet/get", |c, args| {
             Box::pin(search::snippets(c, args))
+        })
+        .method("Email/set", |c, args| Box::pin(change::set(c, args)))
+        .method("Email/import", |c, args| Box::pin(change::import(c, args)))
+        .method("Email/copy", |c, args| {
+            Box::pin(ready(change::copy(c, args)))
         })
         .method("Email/parse", |c, args| Box::pin(email::parse(c, args)))
         .method("Email/changes", |c, args| {
