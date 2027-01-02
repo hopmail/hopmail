@@ -10,12 +10,12 @@ Each account has one; so does the server, for state that belongs to nobody. Comm
 
 | | | Because |
 | --- | --- | --- |
-| **JRN.1** | A commit takes effect when all its frames are fsynced in both copies, and is acknowledged only then | Whole or absent |
+| **JRN.1** | A commit takes effect when all its frames are fsynced in both copies, the first before the second is written, and is acknowledged only then | Whole or absent |
 | **JRN.2** | Commits are numbered from 1 with no gaps, below 2⁶³ | One counter serves IMAP, JMAP and DAV |
 | **JRN.3** | Any failed write or fsync ends the segment, as a crash does. A new one starts, with a new salt. A frame number is never sealed twice | It would reuse a nonce |
 | **JRN.4** | Every segment and checkpoint carries the chain hash up to it | Missing, reordered or swapped parts show |
-| **JRN.5** | The two copies are byte for byte the same. On start, the longest valid chain found across both is the truth, and the lesser copy is rewritten from it before anything is served | They may differ after a crash or damage |
-| **JRN.6** | Bytes after that chain are an interrupted write if neither copy continues it; otherwise they're damage, and alert | An acknowledged commit is never mistaken for a torn one |
+| **JRN.5** | The two copies are byte for byte the same. On start, the longest valid chain found across both is the truth, and the lesser copy is rewritten from it before anything is served. Of the last segment both are, unless it's closed | They may differ after a crash or damage, or seem not to: what wasn't fsynced can look written |
+| **JRN.6** | Bytes after that chain are an [interrupted write](#torn-or-damaged) or damage, which alerts. If the damage may have taken an acknowledged commit, the store writes nothing and doesn't open that journal | An acknowledged commit is never mistaken for a torn one, and a backup can still fill the hole |
 | **JRN.7** | A record names an object by id **and** commitment | A swapped file is caught |
 | **JRN.8** | A removal leaves a tombstone for at least 90 days, and longer than its file exists | Clients away on holiday sync instead of starting over |
 | **JRN.9** | Object files, old segments and old checkpoints are deleted 7 days or more after what replaced them | A backup may take that long |
@@ -38,9 +38,24 @@ plaintext = u32 length ‖ CBOR ‖ zeros up to a multiple of 256
 | 1 … | Commits. A large one spans frames, all but its last marked `more` |
 | Last, `final = 1` | Tail: last commit and chain hash. Then the container's SHA-256 trailer |
 
-A segment ended by a crash has no tail or trailer. `chain(0)` is 32 zero bytes; `chain(k) = SHA-256(chain(k−1) ‖ the CBOR of commit k)`, its frames' CBOR joined.
+A segment gets its name once its head is fsynced, in the first copy before the second, and a commit only when it has both. One ended by a crash or a failed write has no tail or trailer. `chain(0)` is 32 zero bytes; `chain(k) = SHA-256(chain(k−1) ‖ the CBOR of commit k)`, its frames' CBOR joined.
 
-A **checkpoint** is a container with purpose `7`. Its body is one commit's worth of records that rebuild the state, with its commit number, chain hash, and the oldest commit whose tombstones are all still there.
+A **checkpoint** is a container with purpose `7`. Its [body](schema.md#journal) is the records that rebuild the state; its metadata, its commit number, chain hash, and the oldest commit whose tombstones are all still there. The open segment is closed first, so every segment is wholly before a checkpoint or wholly after it. The second copy has the first one's bytes.
+
+## Torn or damaged
+
+The chain starts at the newest checkpoint that verifies, and each frame is taken from whichever copy it verifies in. As the first copy is always ahead, a crash can only leave this:
+
+| Copy | May differ from the chain by |
+| --- | --- |
+| First | Part of one commit, or of the tail, after the chain's end; the second then ends there |
+| Second | Lacking part or all of the chain's last commit or of the tail, or a segment without commits, or the newest checkpoint |
+
+Everything else is damage. Commits may be lost if the second copy goes on after the chain, if only the first does and the second doesn't reach the chain's end, or if a segment or checkpoint that can't be read comes after it.
+
+A commit whose write failed may be whole in the first copy. The next segment then starts with the same number, and settles that it never happened. That can undo one commit, the last of a segment without a tail.
+
+What's missing from the end of both copies can't be seen here. The position the server's journal holds shows it (JRN.11).
 
 ## Resealing
 
