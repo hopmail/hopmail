@@ -51,10 +51,6 @@ CardDAV servers must take version 3, and Apple's Contacts writes it.
 | Type | JPEG, PNG, WebP, by content rather than name |
 | Served | In its place: the photo itself to CardDAV, an address of ours to JMAP. Turned back on saving |
 
-## Our own properties
-
-Named `justinchung.net:…` and carried in `JSPROP`; the only one is [hiding a birthday](../calendar/generated.md#hiding-one). The prefix never changes: it's in people's cards.
-
 ## Duplicates
 
 Suggested, never applied. A suggestion needs a shared address or number; a similar name alone isn't enough. Merging is one change that keeps every value, and can be undone while the old cards' [tombstones](../storage/journal.md) last.

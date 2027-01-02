@@ -17,7 +17,7 @@ flowchart LR
 | **GEN.1** | Made when read, never stored, never in the journal | Nothing to fall out of step |
 | **GEN.2** | Read-only, one all-day event per day, never busy, no guests, no alarm unless the person sets one for the calendar | It's a reminder, not an appointment |
 | **GEN.3** | Each event's UID depends only on its source and year or date, and its `ETag` only on its content | Clients would otherwise see everything change |
-| **GEN.4** | They sync like any calendar. The token follows the source: contacts' last change, or the data's version | Phones need tokens |
+| **GEN.4** | They sync like any calendar. The token follows the source: for birthdays, the last change to the contacts or to what the person [hides](#hiding-one); for holidays, the data's version | Phones need tokens, and a birthday just hidden would otherwise stay on them |
 | **GEN.5** | Bounded: 5 000 birthdays, inside the range asked for, and within every other [limit](model.md#limits) | Cheap to ask for shouldn't mean dear to make |
 
 ## Birthdays
@@ -34,16 +34,14 @@ flowchart LR
 
 ### Hiding one
 
-A contact stays off the calendar when its card says so, and the setting travels with the card:
+A contact stays off a person's birthday calendar when they say so. The choice is their own, kept [in their account](../storage/schema.md#records) and not on the card:
 
-| Seen through | As |
+| | |
 | --- | --- |
-| JMAP | `"justinchung.net:hideBirthday": true` on the card |
-| CardDAV, and at rest | `JSPROP;JSPTR="justinchung.net:hideBirthday":true` |
-
-This is the standard mapping between the two, so there's no `X-` property of ours to keep in step. The prefix is a domain the author keeps, as JSContact asks. Nothing is served there, and it never changes: it's in people's cards.
-
-Editors that only know vCard can't set it; [ours](../apps/web.md) can. A client that drops unknown properties on save would unhide the contact.
+| Editing the card | Changes nothing, whatever client does it |
+| In a shared address book | Only the person who hid it is affected |
+| Exporting the card, or copying it to another server by CardDAV | The choice stays behind |
+| Set in | [Our own apps](../apps/web.md), where they offer it. Clients that only know vCard can't |
 
 ## Holidays
 
