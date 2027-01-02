@@ -88,6 +88,7 @@ record = [kind, bstr, { * uint => any }] / [kind, bstr, null]   ; kind, key, who
 | 8 · 9 · 10 | Identity · outbox entry · Sieve script | id | |
 | 11 | Seen | edge or write id | When, and the answer given |
 | 12 | Volume | empty | Incarnation |
+| 13 | [Hidden birthday](../calendar/generated.md#hiding-one) | card's UID | That this person hides it |
 | 32 · 33 · 34 | Account · group · app password | id | |
 | 35 · 36 | Provider grant · push subscription | id | |
 | 37 | Account position | account id | Commit, chain hash |
