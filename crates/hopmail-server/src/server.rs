@@ -39,12 +39,8 @@ pub async fn run(config: Config, verbosity: i8) -> Result<(), String> {
     hopmail_core::ops::register_build_info(&mut registry);
     let metrics = ServerMetrics::new(&mut registry);
     let readiness = Readiness::default();
-    let (supervisor, handle) = Supervisor::new(
-        Arc::new(ThisBinary),
-        plan,
-        metrics.clone(),
-        readiness.clone(),
-    );
+    let (supervisor, handle) =
+        Supervisor::new(Arc::new(ThisBinary), plan, metrics, readiness.clone());
 
     let stop = hopmail_core::cli::signals();
     let ops = config.telemetry.listen.map(|addr| {
@@ -69,7 +65,6 @@ pub async fn run(config: Config, verbosity: i8) -> Result<(), String> {
             ran = &mut running => ran,
             // It only ends early if it can't listen. Nobody would see that the server runs blind.
             Err(e) = async { ops.await.map_err(|e| e.to_string()).flatten() } => {
-                metrics.count(kind::PANIC);
                 tracing::error!(kind = kind::PANIC, error = e, "no metrics or health checks");
                 running.await
             }
