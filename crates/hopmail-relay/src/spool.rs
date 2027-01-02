@@ -419,7 +419,7 @@ impl Spool {
         if let Body::File(mut f) = std::mem::replace(&mut draft.body, Body::Memory(Vec::new())) {
             f.flush().await?;
             let f = f.into_std().await;
-            // The file's times say no more than the row; ctime can't be changed (see the README).
+            // The file's times say no more than the row; ctime can't be changed (docs/operate/relay-security.md).
             let t = std::time::UNIX_EPOCH
                 + std::time::Duration::from_millis(u64::try_from(arrived_at).unwrap_or(0));
             tokio::task::spawn_blocking(move || {

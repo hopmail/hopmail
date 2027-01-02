@@ -1,5 +1,5 @@
 //! `hopmail-drain`: the private side of hopmail. It takes sealed messages from the relay, opens
-//! them, and delivers them to the mail server. See the README.
+//! them, and delivers them to the mail server. See docs/operate/drain.md.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;

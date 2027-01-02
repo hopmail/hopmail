@@ -288,7 +288,7 @@ fn stanzas(field: &str) -> usize {
         .count()
 }
 
-/// A key rotation as the README describes it: the relay gains a key, the drain accepts both
+/// A key rotation as docs/operate/edge-sealing.md describes it: the relay gains a key, the drain accepts both
 /// counts, and the stored target and note are sealed again to the new set over the link.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_key_rotation_reseals_stored_fields() {

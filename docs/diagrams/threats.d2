@@ -1,0 +1,21 @@
+# Where each attacker stands, and what stops them there.
+...@_style
+grid-rows: 7
+grid-columns: 2
+horizontal-gap: 90
+vertical-gap: 24
+net: "On the network" {class: bad}
+a: "TLS 1.3, no cleartext,\nno downgrade path" {class: trusted}
+sender: "Sends mail or invitations" {class: bad}
+b: "parse has no key,\nno network, no disk" {class: trusted}
+ingress: "Owns the ingress" {class: bad}
+c: "TLS ends in hopmail,\nno forwarded identity" {class: trusted}
+fe: "Owns a front end" {class: bad}
+d: "Sessions limited to accounts\nsigning in through it" {class: trusted}
+relay: "Owns the relay" {class: bad}
+e: "Mail already sealed\nto keys it lacks" {class: trusted}
+disk: "Has the disk or a backup" {class: bad}
+f: "Everything sealed,\nkeys kept elsewhere" {class: trusted}
+idp: "Owns the identity provider" {class: bad}
+g: "Nothing: it decides\nwho people are" {class: note}
+net -> a; sender -> b; ingress -> c; fe -> d; relay -> e; disk -> f; idp -> g

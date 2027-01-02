@@ -1,6 +1,6 @@
 //! The SMTP server on port 25: one task per session, a state machine over smtp-proto's parser.
 //!
-//! Every check runs at the earliest command that has the information (README, "Policy"), and
+//! Every check runs at the earliest command that has the information (docs/operate/relay.md), and
 //! every refusal happens inside the session, so the sender's own server reports it: hopmail never
 //! bounces. A message streams through the bare-CR/LF guard, the DKIM body hasher and the sealer
 //! into the spool; nothing readable is written and memory per session stays bounded.

@@ -1,7 +1,7 @@
 //! The operations listener: `/healthz`, `/readyz` and `/metrics`, for both roles.
 //!
 //! It's unauthenticated by design: keep `telemetry.listen` on a private interface or behind a
-//! network policy. Every metric hopmail exports is listed in the README under "What to watch".
+//! network policy. Every metric hopmail exports is listed in docs/operate/observe.md.
 
 use std::net::SocketAddr;
 use std::sync::Arc;

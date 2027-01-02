@@ -7,7 +7,7 @@
 #   concurrent sessions at most; glibc's allocator handles that well. musl's allocator degrades
 #   under multi-threaded load, and fixing that means adding mimalloc or jemalloc: one more
 #   dependency to vet for no gain at this scale. Revisit if measured RSS or allocator contention
-#   says otherwise (STABILIZATION.md).
+#   says otherwise (docs/operate/stabilization.md).
 # - distroless/cc adds glibc, libgcc and CA certificates to an otherwise empty image: no shell,
 #   no package manager. Debugging uses `kubectl debug` with an ephemeral container.
 # - Built on Debian 12 to match the runtime's glibc (2.36). The release tarballs are built

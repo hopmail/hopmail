@@ -1,4 +1,4 @@
-# The relay (`hopmail-relay`), on the public host. Every key is described in the README.
+# The relay (`hopmail-relay`), on the public host. Every key is described in docs/operate/relay-config.md.
 
 [log]
 level = "info"

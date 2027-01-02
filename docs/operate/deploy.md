@@ -1,0 +1,93 @@
+# Deploy
+
+> Kubernetes is the path we test. Anything that keeps OPS.1 to OPS.5 works.
+
+```mermaid
+flowchart LR
+  subgraph pub[Public host or cluster]
+    r[hopmail-relay]
+  end
+  subgraph priv[Private cluster]
+    i{{Ingress<br>SNI passthrough}} --> f[Front ends<br>any number]
+    f --> s[Store<br>one, handed over]
+    s --- v[(Volume<br>one node at a time)]
+    d[hopmail-drain] --> f
+    m[Outbound MTA]
+    s -.-> m
+  end
+  d -->|dials| r
+```
+
+## hopmail-server
+
+| | | Because |
+| --- | --- | --- |
+| **OPS.1** | The ingress passes TLS through by SNI, for every protocol | [TLS ends in hopmail](../security/network.md) |
+| **OPS.2** | The volume attaches to one node at a time, enforced by the storage, and is a local filesystem on a block device. Not NFS, SMB or CephFS | UPG.1, UPG.3 |
+| **OPS.3** | The root key comes from a secret mount, separate from the volume and its backup | KEY.1 |
+| **OPS.4** | Containers run without root, capabilities, shell or a writable root filesystem; hosts without swap | |
+| **OPS.5** | The clock is synchronised. Hardened hosts use NTS | Certificates, tokens and DKIM all depend on it |
+
+| Workload | Shape |
+| --- | --- |
+| Front ends | A Deployment, two replicas or more, spread over nodes, with time to drain long connections |
+| Store | A Deployment of one with surge 1 and unavailable 0, required to land on the node the old one is on; volume `ReadWriteOnce`, not `ReadWriteOncePod`. A StatefulSet stops the old pod first, so it can't [hand over](../architecture/upgrades.md) |
+| Network policy | Ingress → front ends; drain → `lmtp`; front ends → store; only `egress` → resolvers, provider, push services and MTA |
+
+If that node is gone, the pod waits: delete the node object, or let the storage move the volume, once you're sure the node is down.
+
+### First start
+
+The image has no shell, so step 2 is a one-off interactive run of the server's own binary, with the same volume and secret mount.
+
+1. Create the volume, and an empty place for the root key that isn't on it.
+2. Have hopmail make the root and recovery keys. It prints the recovery key once: write it down.
+3. Type the recovery key back. The server won't start until you have (KEY.5).
+4. Store the root key as a Secret, in the form [the schema](../storage/schema.md#keys) gives, and a copy apart from the backups. Take the recovery key offline.
+5. Fill in the config, check it, and start.
+6. Sign in, send yourself a message, then [restore a backup](../storage/backup.md#restoring) elsewhere before moving anyone in.
+
+## Relay and drain
+
+| What | Where |
+| --- | --- |
+| Binaries, `x86_64` and `aarch64` Linux | [Releases](https://github.com/hopmail/hopmail/releases). Check one: `gh attestation verify <file> --repo hopmail/hopmail` |
+| Images, multi-arch | `ghcr.io/hopmail/hopmail-relay:<version>`, `ghcr.io/hopmail/hopmail-drain:<version>` |
+| Charts | `oci://ghcr.io/hopmail/charts/hopmail-relay`, `…/hopmail-drain` |
+| Up to 0.1.0-alpha.6 | Images and charts are under `ghcr.io/justin13888` instead |
+| Source | `cargo install hopmail-relay --locked`, `cargo install hopmail-drain --locked` |
+
+Binaries need glibc 2.35 or newer. Images are distroless (glibc, CA certificates, no shell), uid 65532, read-only root. There's no static build because musl's allocator slows under many threads; the [Containerfile](../../Containerfile) has the reasoning.
+
+**Memory** follows from the config: on the relay, SMTP sessions and `inflight_memory`; on the drain, `concurrency` messages of `max_message_size`, each held whole while received and delivered. `size` adds it up: at the defaults about 210 MiB and 380 MiB. Each warns at startup (kind `memory`) when its cgroup's limit is lower.
+
+**Outbound:** the relay makes DNS queries and connects to the OIDC provider. Nothing else.
+
+### On two hosts
+
+```sh
+# Private site. Keep recovery.key offline.
+hopmail-drain keygen --out /etc/hopmail/keys/drain.key          # prints age1pq1…
+hopmail-drain keygen --out recovery.key                         # prints age1pq1…
+hopmail-drain link-key --out /etc/hopmail/keys/drain-link.key   # → the relay's link.drain_key
+# Public host. Back up directory.key apart from data_dir.
+hopmail-relay link-key --out /etc/hopmail/keys/relay-link.key   # → the drain's link.relay_key
+hopmail-relay directory-key --out /etc/hopmail/keys/directory.key
+```
+
+Fill in [`relay.toml`](../../examples/relay.toml) and [`drain.toml`](../../examples/drain.toml), with a certificate for the relay's `hostname` from a public CA. `config check` each, open the relay's link port (UDP) and port 25, `run` each. Then make the addresses:
+
+```sh
+hopmail-relay user add me --target me@mail.internal
+hopmail-relay alias add --user local:me hello@example.org
+hopmail-relay token create --user local:me --scope create bitwarden   # optional
+```
+
+Send a test straight to the relay and see it arrive. Only then point the [MX](dns.md) at it: mail for an address that doesn't exist yet is refused for good.
+
+`mise run dev` runs it all on loopback, with Dex for sign-in and Mailpit as the mail server.
+
+[On Kubernetes →](deploy-edge.md)
+
+---
+<small>Related: [Upgrades](../architecture/upgrades.md) · [Certificates](../identity/certificates.md) · [Observing](observe.md) · [Backup](../storage/backup.md)</small>

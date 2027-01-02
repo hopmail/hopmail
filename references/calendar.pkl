@@ -1,0 +1,177 @@
+amends "Spec.pkl"
+
+area = "calendar"
+
+checked = "2026-12-30"
+
+specs {
+  ["rfc4791"] {
+    title = "Calendaring Extensions to WebDAV (CalDAV)"
+    status = "Proposed Standard"
+    date = "2007-03"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc4791.txt"
+    sha256 = "e1161c41f2839649c6325ffde2c62e44e9ed39b71a3b251f4230ffce045c60ea"
+    file = "calendar/rfc4791.txt"
+    updatedBy { "rfc5689"; "rfc6638"; "rfc6764"; "rfc7809"; "rfc7953"; "rfc8996" }
+  }
+  ["rfc5545"] {
+    title = "Internet Calendaring and Scheduling Core Object Specification (iCalendar)"
+    status = "Proposed Standard"
+    date = "2009-09"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc5545.txt"
+    sha256 = "c256f809479d98aa23d71bbd1658b3800ea9f13f41ca56e59c8d2de1b31cbfcb"
+    file = "calendar/rfc5545.txt"
+    updatedBy { "rfc5546"; "rfc6868"; "rfc7529"; "rfc7953"; "rfc7986"; "rfc9073"; "rfc9074"; "rfc9253"; "rfc10051" }
+    obsoletes { "rfc2445" }
+  }
+  ["rfc5546"] {
+    title = "iCalendar Transport-Independent Interoperability Protocol (iTIP)"
+    status = "Proposed Standard"
+    date = "2009-12"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc5546.txt"
+    sha256 = "a7aad5fd02f4e226e09f5092f0e985131c66af530400b097a6c35bbba01b558a"
+    file = "calendar/rfc5546.txt"
+    updatedBy { "rfc6638" }
+    obsoletes { "rfc2446" }
+  }
+  ["rfc6047"] {
+    title = "iCalendar Message-Based Interoperability Protocol (iMIP)"
+    status = "Proposed Standard"
+    date = "2010-12"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc6047.txt"
+    sha256 = "79d66621adbef4ad5cead0a84b4952fe931e935ad12a50adad4694579711d579"
+    file = "calendar/rfc6047.txt"
+    obsoletes { "rfc2447" }
+  }
+  ["rfc6638"] {
+    title = "Scheduling Extensions to CalDAV"
+    status = "Proposed Standard"
+    date = "2012-06"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc6638.txt"
+    sha256 = "593f01517576305a444cca79ce7a9fcb4c5e6a2d9cbc83e18db3460f0a57cef7"
+    file = "calendar/rfc6638.txt"
+    updatedBy { "rfc7953" }
+  }
+  ["rfc6868"] {
+    title = "Parameter Value Encoding in iCalendar and vCard"
+    status = "Proposed Standard"
+    date = "2013-02"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc6868.txt"
+    sha256 = "f103a889a51b4a629b86a2c3369f16e4c858382899edfc80aeb8502421408e7c"
+    file = "calendar/rfc6868.txt"
+  }
+  ["draft-ietf-calext-jscalendar-icalendar-33"] {
+    title = "JSCalendar: Converting from and to iCalendar"
+    status = "Draft (IESG)"
+    date = "2026-12"
+    level = "required"
+    source = "https://www.ietf.org/archive/id/draft-ietf-calext-jscalendar-icalendar-33.txt"
+    sha256 = "6d9f50297b88eb45299af15528c9c744daf1dd3295db4545a54d4c3d04e86c1f"
+    file = "calendar/draft-ietf-calext-jscalendar-icalendar-33.txt"
+  }
+  ["draft-ietf-calext-jscalendarbis-25"] {
+    title = "JSCalendar 2.0: A JSON Representation of Calendar Data"
+    status = "Draft (IESG)"
+    date = "2026-12"
+    level = "required"
+    source = "https://www.ietf.org/archive/id/draft-ietf-calext-jscalendarbis-25.txt"
+    sha256 = "f96385ba79c61b746c06c2903212591e95da4a9d5b260e4da6dd31f6b3af04e6"
+    file = "calendar/draft-ietf-calext-jscalendarbis-25.txt"
+  }
+  ["rfc7529"] {
+    title = "Non-Gregorian Recurrence Rules in the Internet Calendaring and Scheduling Core Object Specification (iCalendar)"
+    status = "Proposed Standard"
+    date = "2015-05"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc7529.txt"
+    sha256 = "cbb09fa4940a985336f1de808780b0c0ca34724caad5430b2f73feab1678c58a"
+    file = "calendar/rfc7529.txt"
+  }
+  ["rfc7809"] {
+    title = "Calendaring Extensions to WebDAV (CalDAV): Time Zones by Reference"
+    status = "Proposed Standard"
+    date = "2016-03"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc7809.txt"
+    sha256 = "cc6d06762f7698a139a4724430a043e64185d49b78f60d3672a3cbedbf9e4017"
+    file = "calendar/rfc7809.txt"
+  }
+  ["rfc7953"] {
+    title = "Calendar Availability"
+    status = "Proposed Standard"
+    date = "2016-08"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc7953.txt"
+    sha256 = "c5fd4760a8d64bcdff1abef5c4b5fa75a14070ee025fe8df126eaf053358f273"
+    file = "calendar/rfc7953.txt"
+  }
+  ["rfc7986"] {
+    title = "New Properties for iCalendar"
+    status = "Proposed Standard"
+    date = "2016-10"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc7986.txt"
+    sha256 = "c96820d16e0160ea9cdc48d4a8fbd5c1955ed85bf639703223a4946f0f27cc08"
+    file = "calendar/rfc7986.txt"
+  }
+  ["rfc8984"] {
+    title = "JSCalendar: A JSON Representation of Calendar Data"
+    status = "Proposed Standard"
+    date = "2021-07"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc8984.txt"
+    sha256 = "95ca9aa7125de625c0886255f8bd244125c7ed74bd1563f6686910159fc70bd8"
+    file = "calendar/rfc8984.txt"
+  }
+  ["rfc9073"] {
+    title = "Event Publishing Extensions to iCalendar"
+    status = "Proposed Standard"
+    date = "2021-08"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc9073.txt"
+    sha256 = "e9c518b210c60c9dfae14ef724942ea762b5bba9634aef7bf5a7d46e43ab6246"
+    file = "calendar/rfc9073.txt"
+  }
+  ["rfc9074"] {
+    title = "\"VALARM\" Extensions for iCalendar"
+    status = "Proposed Standard"
+    date = "2021-08"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc9074.txt"
+    sha256 = "3725e9134263273b307f75b737525e6bf0e07d53cb2da8b40324855b6a1680ce"
+    file = "calendar/rfc9074.txt"
+  }
+  ["rfc8607"] {
+    title = "Calendaring Extensions to WebDAV (CalDAV): Managed Attachments"
+    status = "Informational"
+    date = "2019-06"
+    level = "optional"
+    source = "https://www.rfc-editor.org/rfc/rfc8607.txt"
+    sha256 = "f97d5b7246ec744105ae191757508dd6299e1b8e58e3e18a389630f1cdadb18a"
+    file = "calendar/rfc8607.txt"
+  }
+  ["rfc9253"] {
+    title = "Support for iCalendar Relationships"
+    status = "Proposed Standard"
+    date = "2022-08"
+    level = "optional"
+    source = "https://www.rfc-editor.org/rfc/rfc9253.txt"
+    sha256 = "c0bc249417a9a3d8660aed44e9f8567aec3f33957a457d33d64831b28e34a745"
+    file = "calendar/rfc9253.txt"
+  }
+  ["rfc10051"] {
+    title = "Task Extensions to iCalendar"
+    status = "Proposed Standard"
+    date = "2026-10"
+    level = "optional"
+    source = "https://www.rfc-editor.org/rfc/rfc10051.txt"
+    sha256 = "129f0d4a3920b12c4f5de4b4c40f9348b0864fea9c0637abe030183d91de92a8"
+    file = "calendar/rfc10051.txt"
+  }
+}

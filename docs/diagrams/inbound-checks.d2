@@ -1,0 +1,17 @@
+# Each check runs at the first stage that has what it needs.
+...@_style
+direction: down
+c: "Connect\nsource limits · talks first?" {class: edge}
+t: "STARTTLS\nrequired" {class: edge}
+r: "Recipient\nexists · rate" {class: edge}
+d: "Message\nline endings · size · From · loops" {class: edge}
+a: "Authentication\nSPF · DKIM · DMARC · ARC" {class: edge}
+s: "Store\nraw bytes, verdicts beside them" {class: trusted}
+f: "Sieve\ninbox · junk · folder" {class: front}
+x: "Refused in the session\n4xx: try again · 5xx: never" {class: bad}
+c -> t -> r -> d -> a -> s -> f
+c -> x: {style.stroke-dash: 3}
+t -> x: {style.stroke-dash: 3}
+r -> x: {style.stroke-dash: 3}
+d -> x: {style.stroke-dash: 3}
+a -> x: {style.stroke-dash: 3}

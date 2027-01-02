@@ -6,6 +6,7 @@ extend-exclude = [
   "pnpm-lock.yaml",
   "target/",
   "supply-chain/",
+  "references/",
   "*.svg",
   "crates/hopmail-relay/web-dist/",
 ]
@@ -13,3 +14,5 @@ extend-exclude = [
 [default.extend-words]
 # SMTP's HELO/EHLO commands.
 helo = "helo"
+# The prefix of threat ids in docs/.
+thr = "thr"

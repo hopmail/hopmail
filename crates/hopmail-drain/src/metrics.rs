@@ -1,4 +1,4 @@
-//! The drain's Prometheus metrics. Every name here is listed in the README's "What to watch".
+//! The drain's Prometheus metrics. Every name here is listed in docs/operate/observe.md.
 
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;

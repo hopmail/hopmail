@@ -1,0 +1,71 @@
+amends "Spec.pkl"
+
+area = "discovery"
+
+checked = "2026-12-30"
+
+specs {
+  ["apple-caldav"] {
+    title = "Apple configuration profile: CalDAV"
+    status = "Vendor schema"
+    date = "2026"
+    level = "required"
+    source = "https://raw.githubusercontent.com/apple/device-management/4247d8083a5d86f9e10df303ba5f60d7e5f48f3c/mdm/profiles/com.apple.caldav.account.yaml"
+    sha256 = "394befc7812dd7587a66851e98271f149a31d284d105b97b814a5d7a160fa50b"
+    file = "discovery/apple-caldav.yaml"
+  }
+  ["apple-carddav"] {
+    title = "Apple configuration profile: CardDAV"
+    status = "Vendor schema"
+    date = "2026"
+    level = "required"
+    source = "https://raw.githubusercontent.com/apple/device-management/4247d8083a5d86f9e10df303ba5f60d7e5f48f3c/mdm/profiles/com.apple.carddav.account.yaml"
+    sha256 = "b697f55df3586f0eca29bfe3100fba0d8b149a6f1eb2b1a47753c4bfc40107c6"
+    file = "discovery/apple-carddav.yaml"
+  }
+  ["apple-mail"] {
+    title = "Apple configuration profile: Mail"
+    status = "Vendor schema"
+    date = "2026"
+    level = "required"
+    source = "https://raw.githubusercontent.com/apple/device-management/4247d8083a5d86f9e10df303ba5f60d7e5f48f3c/mdm/profiles/com.apple.mail.managed.yaml"
+    sha256 = "61f3bb4d175f6a02bab17888dc18b848d6a71a3e2c65a2615cc783f5cf2e9b65"
+    file = "discovery/apple-mail.yaml"
+  }
+  ["draft-ietf-mailmaint-autoconfig-07"] {
+    title = "Mail AutoConfig"
+    status = "Draft (working group)"
+    date = "2026-11"
+    level = "required"
+    source = "https://www.ietf.org/archive/id/draft-ietf-mailmaint-autoconfig-07.txt"
+    sha256 = "bac3f07fd719c18ddfcc78d203583cf5068af019507c04eb970d9718f477469a"
+    file = "discovery/draft-ietf-mailmaint-autoconfig-07.txt"
+  }
+  ["draft-ietf-mailmaint-pacc-05"] {
+    title = "Automatic Configuration of Email, Calendar, and Contact Server Settings"
+    status = "Draft (working group)"
+    date = "2027-06"
+    level = "recommended"
+    source = "https://www.ietf.org/archive/id/draft-ietf-mailmaint-pacc-05.txt"
+    sha256 = "fe46df1f1e9ba6969f6a6fdefab2f69539c001e5ecf7f696a667aafcfe20e258"
+    file = "discovery/draft-ietf-mailmaint-pacc-05.txt"
+  }
+  ["apple-security-acme"] {
+    title = "Apple configuration profile: ACME identity"
+    status = "Vendor schema"
+    date = "2026"
+    level = "optional"
+    source = "https://raw.githubusercontent.com/apple/device-management/4247d8083a5d86f9e10df303ba5f60d7e5f48f3c/mdm/profiles/com.apple.security.acme.yaml"
+    sha256 = "180a30a6d6a77c14411eb1e29857dcfe8fbfea20f419f748f60bdaa1724be2d0"
+    file = "discovery/apple-security-acme.yaml"
+  }
+  ["apple-security-pkcs12"] {
+    title = "Apple configuration profile: PKCS #12 identity"
+    status = "Vendor schema"
+    date = "2026"
+    level = "optional"
+    source = "https://raw.githubusercontent.com/apple/device-management/4247d8083a5d86f9e10df303ba5f60d7e5f48f3c/mdm/profiles/com.apple.security.pkcs12.yaml"
+    sha256 = "46cc2273bea403c3bfd1402f9f71b147bc5b1b50a2abf4cc4065f09cf9fd2c20"
+    file = "discovery/apple-security-pkcs12.yaml"
+  }
+}

@@ -1,0 +1,26 @@
+# Which process holds what. Colour is what a takeover of it yields.
+...@_style
+direction: down
+sup: "Supervisor\nstarts, sandboxes, restarts" {class: note}
+fronts: "Reads hostile bytes from the network" {
+  class: zone
+  jmap: "jmap" {class: front}
+  imap: "imap" {class: front}
+  dav: "dav" {class: front}
+  submission: "submission" {class: front}
+  lmtp: "lmtp" {class: front}
+}
+store: "store\nroot key · credentials · signing keys" {class: trusted}
+work: "Works for the store, holds no key" {
+  class: zone
+  parse: "parse\nno network, no disk" {class: front}
+  egress: "egress\nno disk, carries bytes it can't read" {class: front}
+}
+volume: "volume" {class: disk}
+sup -> fronts: {style.stroke-dash: 3}
+sup -> store: {style.stroke-dash: 3}
+sup -> work: {style.stroke-dash: 3}
+fronts -> store: "credential in, session out"
+store -> work.parse: "bytes in, structure out"
+store -> work.egress: "named request"
+store -> volume: "only the store"

@@ -1,0 +1,84 @@
+amends "Spec.pkl"
+
+area = "contacts"
+
+checked = "2026-12-30"
+
+specs {
+  ["rfc6350"] {
+    title = "vCard Format Specification"
+    status = "Proposed Standard"
+    date = "2011-08"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc6350.txt"
+    sha256 = "763c63b28fb9050111ee4878ea605e9e61ba2cb9f3c316bbbba936eda0dd1980"
+    file = "contacts/rfc6350.txt"
+    updatedBy { "rfc6868"; "rfc9554"; "rfc9555" }
+    obsoletes { "rfc2425"; "rfc2426"; "rfc4770" }
+  }
+  ["rfc6352"] {
+    title = "CardDAV: vCard Extensions to Web Distributed Authoring and Versioning (WebDAV)"
+    status = "Proposed Standard"
+    date = "2011-08"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc6352.txt"
+    sha256 = "fb6206c01b46edac06085186575fb7c1e2e9bfeb1043d222a6a366eb41ac801c"
+    file = "contacts/rfc6352.txt"
+    updatedBy { "rfc6764" }
+  }
+  ["rfc9553"] {
+    title = "JSContact: A JSON Representation of Contact Data"
+    status = "Proposed Standard"
+    date = "2024-05"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc9553.txt"
+    sha256 = "2f000b8e54979662ea37e563c337bdcb4c96a22b74e5fb8ab485a567d90484d9"
+    file = "contacts/rfc9553.txt"
+  }
+  ["rfc9554"] {
+    title = "vCard Format Extensions for JSContact"
+    status = "Proposed Standard"
+    date = "2024-05"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc9554.txt"
+    sha256 = "674b362980a1136df82067fe77cb3a2d5e3f19ca57a7604ea910c0ce9cfda3a8"
+    file = "contacts/rfc9554.txt"
+  }
+  ["rfc9555"] {
+    title = "JSContact: Converting from and to vCard"
+    status = "Proposed Standard"
+    date = "2024-05"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc9555.txt"
+    sha256 = "db21d004ca2a72ddcb33cfea3a716e1c42598cd35dc8403b25ea11f4e2b78f26"
+    file = "contacts/rfc9555.txt"
+    updatedBy { "rfc9982" }
+  }
+  ["rfc9982"] {
+    title = "JSContact Version 2.0: A JSON Representation of Contact Data"
+    status = "Proposed Standard"
+    date = "2026-05"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc9982.txt"
+    sha256 = "62b97952f9ff18de204225669083d4414cfcff768af4339364b3327aedd90eb9"
+    file = "contacts/rfc9982.txt"
+  }
+  ["rfc10050"] {
+    title = "Protocol-Specific Profiles for JSContact"
+    status = "Proposed Standard"
+    date = "2026-09"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc10050.txt"
+    sha256 = "1078762128df637d5df7e3b64eef26d3c41760840e8774c7ac3957e4214f0ba9"
+    file = "contacts/rfc10050.txt"
+  }
+  ["rfc6715"] {
+    title = "vCard Format Extensions: Representing vCard Extensions Defined by the Open Mobile Alliance (OMA) Converged Address Book (CAB) Group"
+    status = "Proposed Standard"
+    date = "2012-08"
+    level = "optional"
+    source = "https://www.rfc-editor.org/rfc/rfc6715.txt"
+    sha256 = "f3b7f565c8563e982bb7b00950b995de21bbc78639f497b1db3f1625e5726533"
+    file = "contacts/rfc6715.txt"
+  }
+}

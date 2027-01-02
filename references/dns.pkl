@@ -1,0 +1,165 @@
+amends "Spec.pkl"
+
+area = "dns"
+
+checked = "2026-12-30"
+
+specs {
+  ["rfc2782"] {
+    title = "A DNS RR for specifying the location of services (DNS SRV)"
+    status = "Proposed Standard"
+    date = "2000-02"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc2782.txt"
+    sha256 = "bacc8972b55f30eb47d7bb07662905ba3a3a7cdefb148174d0d9fbbb313735ac"
+    file = "dns/rfc2782.txt"
+    updatedBy { "rfc6335"; "rfc8553" }
+    obsoletes { "rfc2052" }
+  }
+  ["rfc4033"] {
+    title = "DNS Security Introduction and Requirements"
+    status = "Proposed Standard"
+    date = "2005-03"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc4033.txt"
+    sha256 = "b6803149a879dff56cbaffcb8c5a1795d2a2d2facdc3400ebd9937e38724e4cd"
+    file = "dns/rfc4033.txt"
+    updatedBy { "rfc6014"; "rfc6840" }
+    obsoletes { "rfc2535"; "rfc3008"; "rfc3090"; "rfc3445"; "rfc3655"; "rfc3658"; "rfc3755"; "rfc3757"; "rfc3845" }
+  }
+  ["rfc4034"] {
+    title = "Resource Records for the DNS Security Extensions"
+    status = "Proposed Standard"
+    date = "2005-03"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc4034.txt"
+    sha256 = "6c32963b76808ec4e5f1282b5e13c5216df4670d21e1590bf29af4066f49b355"
+    file = "dns/rfc4034.txt"
+    updatedBy { "rfc4470"; "rfc6014"; "rfc6840"; "rfc6944"; "rfc9077"; "rfc9824"; "rfc9905" }
+    obsoletes { "rfc2535"; "rfc3008"; "rfc3090"; "rfc3445"; "rfc3655"; "rfc3658"; "rfc3755"; "rfc3757"; "rfc3845" }
+  }
+  ["rfc4035"] {
+    title = "Protocol Modifications for the DNS Security Extensions"
+    status = "Proposed Standard"
+    date = "2005-03"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc4035.txt"
+    sha256 = "8978b120636c69b2080b12768266ec48cd4c0879583310863a62f7c409908084"
+    file = "dns/rfc4035.txt"
+    updatedBy { "rfc4470"; "rfc6014"; "rfc6840"; "rfc8198"; "rfc9077"; "rfc9520"; "rfc9824" }
+    obsoletes { "rfc2535"; "rfc3008"; "rfc3090"; "rfc3445"; "rfc3655"; "rfc3658"; "rfc3755"; "rfc3757"; "rfc3845" }
+  }
+  ["rfc6186"] {
+    title = "Use of SRV Records for Locating Email Submission/Access Services"
+    status = "Proposed Standard"
+    date = "2011-03"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc6186.txt"
+    sha256 = "5aa0cbe29fa7106f5a41f37b5189cb1c259897f351dc4c304d82b031b297638c"
+    file = "dns/rfc6186.txt"
+    updatedBy { "rfc8314"; "rfc8553" }
+  }
+  ["rfc6698"] {
+    title = "The DNS-Based Authentication of Named Entities (DANE) Transport Layer Security (TLS) Protocol: TLSA"
+    status = "Proposed Standard"
+    date = "2012-08"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc6698.txt"
+    sha256 = "daecd0cdee8d8b8896c8f463c95237d32d42bbe1ecfc1c65a232cb1300d3f668"
+    file = "dns/rfc6698.txt"
+    updatedBy { "rfc7218"; "rfc7671"; "rfc8749" }
+  }
+  ["rfc7671"] {
+    title = "The DNS-Based Authentication of Named Entities (DANE) Protocol: Updates and Operational Guidance"
+    status = "Proposed Standard"
+    date = "2015-10"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc7671.txt"
+    sha256 = "56547af092d9c7b31e3ec89762329953f513e354f23d556d82161773d41f5037"
+    file = "dns/rfc7671.txt"
+  }
+  ["rfc7858"] {
+    title = "Specification for DNS over Transport Layer Security (TLS)"
+    status = "Proposed Standard"
+    date = "2016-05"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc7858.txt"
+    sha256 = "872e634c8d5ca4219a90147d356570e7d10046ad12d560e7d8b24f3aa340fdf0"
+    file = "dns/rfc7858.txt"
+    updatedBy { "rfc8310" }
+  }
+  ["rfc8310"] {
+    title = "Usage Profiles for DNS over TLS and DNS over DTLS"
+    status = "Proposed Standard"
+    date = "2018-03"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc8310.txt"
+    sha256 = "33d9deb3783b1fa1fefb3b44bbe99ebcbf16495436524674b6d4023148bfdcb2"
+    file = "dns/rfc8310.txt"
+  }
+  ["rfc9250"] {
+    title = "DNS over Dedicated QUIC Connections"
+    status = "Proposed Standard"
+    date = "2022-05"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc9250.txt"
+    sha256 = "1d153f1188ef5f9c78754896a46e07515d0d49279887744e6a141bf4ec37e0b1"
+    file = "dns/rfc9250.txt"
+  }
+  ["rfc9364"] {
+    title = "DNS Security Extensions (DNSSEC)"
+    status = "Best Current Practice"
+    date = "2023-02"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc9364.txt"
+    sha256 = "e49aea6e164aeb9ef1023517aaa65711c15e72ccb140328cbbb64e07928ac508"
+    file = "dns/rfc9364.txt"
+  }
+  ["rfc9905"] {
+    title = "Deprecating the Use of SHA-1 in DNSSEC Signature Algorithms"
+    status = "Proposed Standard"
+    date = "2025-11"
+    level = "required"
+    source = "https://www.rfc-editor.org/rfc/rfc9905.txt"
+    sha256 = "cdd32cd9123cc316a71d15c09c9f09b162eb9bfa9d1d18b1f6be45a765f78fb3"
+    file = "dns/rfc9905.txt"
+  }
+  ["rfc9460"] {
+    title = "Service Binding and Parameter Specification via the DNS (SVCB and HTTPS Resource Records)"
+    status = "Proposed Standard"
+    date = "2023-11"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc9460.txt"
+    sha256 = "0741d5743b7b4cd54762e53633b597e442b3d8299b80a9d5f2acec6d9beae433"
+    file = "dns/rfc9460.txt"
+  }
+  ["rfc9461"] {
+    title = "Service Binding Mapping for DNS Servers"
+    status = "Proposed Standard"
+    date = "2023-11"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc9461.txt"
+    sha256 = "893239820e32384f536b607037a5bca225bd67a7ecbf0414fea5746e1b25c4c0"
+    file = "dns/rfc9461.txt"
+  }
+  ["rfc9718"] {
+    title = "DNSSEC Trust Anchor Publication for the Root Zone"
+    status = "Informational"
+    date = "2025-01"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc9718.txt"
+    sha256 = "6b52bed66d8d7f26a2b4701d644a22c5d080666cd58509afcac409e1034fc475"
+    file = "dns/rfc9718.txt"
+    obsoletes { "rfc7958" }
+  }
+  ["rfc9904"] {
+    title = "DNSSEC Cryptographic Algorithm Recommendation Update Process"
+    status = "Proposed Standard"
+    date = "2025-11"
+    level = "recommended"
+    source = "https://www.rfc-editor.org/rfc/rfc9904.txt"
+    sha256 = "a08ff56dff85f73f1c8f23a16995570ece5aa37fc2ff06e4dd7ec00020760781"
+    file = "dns/rfc9904.txt"
+    obsoletes { "rfc8624" }
+  }
+}

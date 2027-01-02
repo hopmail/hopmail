@@ -1,5 +1,5 @@
 //! `hopmail-relay`: the public side of hopmail. It answers SMTP for your domains, seals each
-//! message to the drain's key, and hands it over. See the README.
+//! message to the drain's key, and hands it over. See docs/operate/relay.md.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
