@@ -661,6 +661,117 @@ mod tests {
         reseal_pass(s, seal, fingerprint(seal), ask, &metrics()).await
     }
 
+    /// A link on loopback: the relay's config and end of it, the drain's end, and both endpoints.
+    async fn linked(
+        dir: &std::path::Path,
+    ) -> (
+        RelayLink,
+        quinn::Connection,
+        quinn::Connection,
+        [quinn::Endpoint; 2],
+    ) {
+        let key = |name| link::LinkKey::create(&dir.join(name)).unwrap().0;
+        let (relay, drain) = (key("relay.key"), key("drain.key"));
+        let span = |s| hopmail_core::units::Span(Duration::from_secs(s));
+        let cfg = RelayLink {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            key: dir.join("relay.key"),
+            drain_key: drain.public(),
+            initial_mtu: None,
+            handoff_timeout: span(5),
+            timeout: span(60),
+            retry_interval: span(1),
+        };
+        let server = quinn::Endpoint::server(prepare(&cfg).unwrap(), cfg.listen).unwrap();
+        let tuning = link::Tuning {
+            initial_mtu: None,
+            streams: 16,
+        };
+        let client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let connecting = client
+            .connect_with(
+                link::client_config(&drain, relay.public(), tuning).unwrap(),
+                server.local_addr().unwrap(),
+                link::SERVER_NAME,
+            )
+            .unwrap();
+        let accepting = async { server.accept().await.unwrap().await.unwrap() };
+        let (ours, theirs) = tokio::join!(accepting, async { connecting.await.unwrap() });
+        (cfg, ours, theirs, [server, client])
+    }
+
+    /// The clock stepping back leaves leases that run further ahead than any is given for. Such a
+    /// message is offered at once, unless its offer is still in hand; others wait as before.
+    #[tokio::test]
+    async fn a_clock_that_steps_back_holds_up_no_offer_and_repeats_none() {
+        const HOUR_MS: i64 = 3_600_000;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state.redb"), HashKey::generate()).unwrap();
+        let limits = Arc::new(hopmail_core::config::Limits::default());
+        let spool = Spool::open(dir.path(), store.clone(), limits).unwrap();
+        let (cfg, ours, theirs, _endpoints) = linked(dir.path()).await;
+        let mut ids = Vec::new();
+        // The first was held back before the clock stepped, the second since.
+        for until in [now_ms() + HOUR_MS, now_ms() + 50_000] {
+            let mut draft = spool.begin();
+            draft.write(b"sealed").await.unwrap();
+            let seq = spool.ledger().assign();
+            let id = spool
+                .commit(draft, seq, vec![], String::new(), vec![])
+                .await
+                .unwrap();
+            let none = std::collections::HashSet::new();
+            let now = now_ms();
+            let leased = store
+                .lease(1, (now, now + 2 * HOUR_MS), &none, 1, || "l".into())
+                .unwrap();
+            assert_eq!(leased[0].0, id);
+            assert!(store.defer(id, until).unwrap());
+            ids.push(id);
+        }
+
+        let (_conn, conn) = watch::channel(Some(ours));
+        let (stop, mut stopped) = watch::channel(false);
+        let offers = {
+            let spool = spool.clone();
+            tokio::spawn(async move {
+                offer_loop(conn, Arc::new(cfg), &spool, &metrics(), &mut stopped).await;
+            })
+        };
+        let (mut send, mut recv) =
+            tokio::time::timeout(Duration::from_secs(20), theirs.accept_bi())
+                .await
+                .expect("the first is offered")
+                .unwrap();
+        let Request::Offer(offer) = link::read_frame(&mut recv).await.unwrap() else {
+            panic!("not an offer");
+        };
+        assert_eq!(offer.id, ids[0].to_string());
+
+        // Again, while the offer is in hand.
+        assert!(store.defer(ids[0], now_ms() + HOUR_MS).unwrap());
+        // The loop looks every second.
+        let more = tokio::time::timeout(Duration::from_secs(4), theirs.accept_bi()).await;
+        assert!(more.is_err(), "neither is offered");
+
+        assert_eq!(recv.read_to_end(100).await.unwrap(), b"sealed");
+        let verdict = Verdict {
+            outcome: Outcome::Durable,
+            detail: String::new(),
+        };
+        link::write_frame(&mut send, &verdict).await.unwrap();
+        send.finish().unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while spool.usage().messages > 1 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the first is the drain's");
+        stop.send(true).unwrap();
+        offers.await.unwrap();
+    }
+
     #[tokio::test]
     async fn a_refused_reseal_records_nothing() {
         let seal = keys(2);
