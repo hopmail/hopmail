@@ -19,7 +19,7 @@ flowchart LR
 | **DRN.2** | Each accepted recipient is recorded before the next is tried | A crash repeats at most the one in hand |
 | **DRN.3** | A message carries the same `X-Hopmail-Id` every time | The server or client can drop the duplicate |
 | **DRN.4** | It adds headers on top (`Received`, `Authentication-Results`, `X-Hopmail-*`) and changes nothing else | DKIM and S/MIME still verify |
-| **DRN.5** | If the server lacks `8BITMIME` and a message needs it, the drain defers and alerts. A missing `SMTPUTF8` counts as a refusal | Never sent altered |
+| **DRN.5** | If the server lacks `8BITMIME` and a message needs it, the drain defers and alerts. `SMTPUTF8` is asked for when an address is beyond ASCII, or a header is in mail [marked as internationalized](relay.md#checks-at-the-earliest-stage-that-can-make-them); if it's missing then, that counts as a refusal. Raw 8-bit headers without the mark go as they came | Never sent altered |
 | **DRN.6** | What downstream refuses for good stays in custody and alerts, or goes to `deliver.fallback`. Nothing is dropped unless `refused_max` is set | |
 
 ## The mail server
