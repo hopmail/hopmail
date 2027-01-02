@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
-use hopmail_model::{Commit, Error, Mail, MailChanges, State, ThreadId};
+use hopmail_model::{Commit, Error, Mail, MailChanges, Message, MessageId, State, ThreadId};
 use serde_json::json;
 
 use crate::args::required;
@@ -105,7 +105,7 @@ async fn fates(
         }
         Kind::Email => {
             let hidden = hidden(call, &[&messages.created[..], &messages.updated].concat()).await?;
-            let hidden: BTreeSet<_> = hidden.iter().map(|m| m.id.to_string()).collect();
+            let hidden: BTreeSet<_> = hidden.iter().map(ToString::to_string).collect();
             let mut all = all(messages);
             for (fate, id) in &mut all {
                 if hidden.contains(id) {
@@ -136,12 +136,13 @@ async fn rethreaded(
     let listed = [&listed.created, &listed.updated, &listed.destroyed];
     let mut seen: BTreeSet<ThreadId> = listed.into_iter().flatten().copied().collect();
     let updated = &changes.messages.updated;
-    let messages = super::messages(call.session, updated).await?;
-    let messages: BTreeMap<_, _> = messages.iter().map(|m| (m.id, m)).collect();
-    let shown = messages.values().filter(|m| m.visible());
-    let shown: BTreeSet<_> = shown.map(|m| m.thread).collect();
+    let thread = |m: Message| Some((m.id, (m.thread, m.visible())));
+    let messages = super::pick(call.session, updated, thread).await?;
+    let messages: BTreeMap<_, _> = messages.into_iter().collect();
+    let shown = messages.values().filter(|(_, visible)| *visible);
+    let shown: BTreeSet<_> = shown.map(|(thread, _)| *thread).collect();
     let firsts = updated.iter().map(|id| {
-        let thread = messages.get(id)?.thread;
+        let thread = messages.get(id)?.0;
         seen.insert(thread).then_some(thread)
     });
     let firsts: Vec<_> = firsts.collect();
@@ -164,12 +165,9 @@ async fn rethreaded(
 }
 
 /// Those of `ids` that are there but not for JMAP.
-async fn hidden(
-    call: &Call<'_>,
-    ids: &[hopmail_model::MessageId],
-) -> Result<Vec<hopmail_model::Message>, Error> {
-    let all = super::messages(call.session, ids).await?;
-    Ok(all.into_iter().filter(|m| !m.visible()).collect())
+async fn hidden(call: &Call<'_>, ids: &[MessageId]) -> Result<Vec<MessageId>, Error> {
+    let hidden = |m: Message| (!m.visible()).then_some(m.id);
+    super::pick(call.session, ids, hidden).await
 }
 
 /// Some changes.

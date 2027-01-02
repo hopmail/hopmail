@@ -12,9 +12,10 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::query::{Comparator, Since, Tree, Window, bad_condition, no_condition, no_sort};
-use super::{messages, visible};
+use super::{pick, visible_ids};
 use crate::args::required;
 use crate::core::{answer, at_most};
+use crate::json::weight;
 use crate::table::Answer;
 use crate::{Args, Call, Failure};
 
@@ -215,11 +216,16 @@ fn build(tree: &Tree<Condition>, mailboxes: &[MailboxId]) -> Filter {
 }
 
 /// The store's filter for a client's.
-async fn filter(call: &Call<'_>, tree: &Tree<Condition>) -> Result<Filter, Failure> {
+async fn filter(call: &mut Call<'_>, tree: &Tree<Condition>) -> Result<Filter, Failure> {
     let mut mailboxes = Vec::new();
-    if tree.any(&|c| matches!(c, Condition::OtherThan(_))) {
+    let lists = tree.count(&|c| matches!(c, Condition::OtherThan(_)));
+    if lists > 0 {
         let all = call.mail()?.mailboxes().await?.mailboxes;
         mailboxes.extend(all.iter().map(|m| m.id));
+        // Each such condition becomes a list of the other mailboxes, and there can be many of both.
+        // `in_mailbox` makes four filters of one.
+        let each = mailboxes.len().saturating_mul(4 * size_of::<Filter>());
+        call.spend(lists.saturating_mul(each))?;
     }
     let filter = Filter::And(vec![Filter::Visible, build(tree, &mailboxes)]);
     let deep = |_| Failure::new("unsupportedFilter").because("it's nested too deep");
@@ -237,7 +243,7 @@ struct Search {
 }
 
 impl Search {
-    async fn take(call: &Call<'_>, args: &mut Args) -> Result<Self, Failure> {
+    async fn take(call: &mut Call<'_>, args: &mut Args) -> Result<Self, Failure> {
         call.account(args)?;
         call.mail()?;
         let tree = take_filter(call, args)?;
@@ -330,8 +336,8 @@ impl Touched {
     /// Adds the other emails of every thread with a change in it.
     async fn spread(&mut self, call: &Call<'_>) -> Result<(), Failure> {
         let ids: Vec<_> = self.created.union(&self.changed).copied().collect();
-        let all = messages(call.session, &ids).await?;
-        self.threads.extend(all.iter().map(|m| m.thread));
+        let threads = pick(call.session, &ids, |m| Some(m.thread)).await?;
+        self.threads.extend(threads);
         let threads: Vec<_> = self.threads.iter().copied().collect();
         let others = super::thread::emails(call, &threads).await?;
         let others = others.into_iter().flatten();
@@ -437,9 +443,12 @@ pub(crate) async fn changes(call: &mut Call<'_>, mut args: Args) -> Answer {
 
 /// Shows a text with its matches as HTML, in at most `most` bytes.
 fn html(marked: &Marked, most: usize) -> String {
-    let all = html_from(marked, 0, usize::MAX);
-    if all.len() <= most {
-        return all;
+    // As HTML it's no shorter, and it can be all of a large message.
+    if marked.text.len() <= most {
+        let all = html_from(marked, 0, usize::MAX);
+        if all.len() <= most {
+            return all;
+        }
     }
     let first = marked.marks.first().map_or(0, |(start, _)| *start);
     let text = &marked.text;
@@ -514,18 +523,19 @@ pub(crate) async fn snippets(call: &mut Call<'_>, mut args: Args) -> Answer {
     let known: Vec<_> = ids.keys().copied().collect();
     let mut list = Vec::new();
     let mut found = BTreeSet::new();
-    let known = visible(call.session, &known).await?;
-    let known: Vec<_> = known.iter().map(|m| m.id).collect();
+    let known = visible_ids(call.session, &known).await?;
     for some in known.chunks(super::AT_A_TIME) {
         let snippets = call.mail()?.snippets(&filter, some).await?;
         for (id, snippet) in some.iter().zip(snippets) {
             let Some(snippet) = snippet else { continue };
             found.insert(*id);
-            list.push(json!({
+            let snippet = json!({
                 "emailId": id.to_string(),
                 "subject": snippet.subject.map(|m| html(&m, usize::MAX)),
                 "preview": snippet.body.map(|m| html(&m, MAX_PREVIEW)),
-            }));
+            });
+            call.spend(weight(&snippet))?;
+            list.push(snippet);
         }
     }
     let lost = asked.iter().filter(|asked| {

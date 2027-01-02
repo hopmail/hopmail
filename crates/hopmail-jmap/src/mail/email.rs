@@ -178,20 +178,28 @@ fn address(address: &hopmail_model::EmailAddress) -> Value {
     json!({"name": address.name, "email": address.address})
 }
 
-fn addresses(groups: &[AddressGroup]) -> Value {
-    groups
-        .iter()
-        .flat_map(|g| &g.addresses)
-        .map(address)
-        .collect()
+/// Two letters of a header field can be someone, so each is counted before the next is made.
+fn addresses(call: &mut Call<'_>, groups: &[AddressGroup]) -> Result<Value, Failure> {
+    let mut all = Vec::new();
+    for one in groups.iter().flat_map(|group| &group.addresses) {
+        let one = address(one);
+        call.spend(weight(&one))?;
+        all.push(one);
+    }
+    Ok(all.into())
 }
 
-fn grouped(groups: &[AddressGroup]) -> Value {
-    let one = |group: &AddressGroup| {
-        let all: Value = group.addresses.iter().map(address).collect();
-        json!({"name": group.name, "addresses": all})
-    };
-    groups.iter().map(one).collect()
+/// The same with the groups they're in.
+fn grouped(call: &mut Call<'_>, groups: &[AddressGroup]) -> Result<Value, Failure> {
+    let mut all: Vec<Value> = Vec::new();
+    for group in groups {
+        let mut shown = Map::new();
+        call.show(&mut shown, "name", json!(group.name))?;
+        let people = addresses(call, std::slice::from_ref(group))?;
+        call.show_counted(&mut shown, "addresses", people)?;
+        all.push(shown.into());
+    }
+    Ok(all.into())
 }
 
 /// `null` for a field that isn't there.
@@ -248,7 +256,14 @@ impl Email<'_> {
                     call.show_counted(&mut shown, name, value)?;
                 }
                 Property::Known(name) => {
-                    if let Some(value) = self.quick(name) {
+                    if let Some(people) = self.people(name) {
+                        let value = if people.is_empty() {
+                            Value::Null
+                        } else {
+                            addresses(call, people)?
+                        };
+                        call.show_counted(&mut shown, *name, value)?;
+                    } else if let Some(value) = self.quick(name) {
                         call.show(&mut shown, *name, value)?;
                     } else {
                         let value = self.body(call, view, name).await?;
@@ -260,10 +275,23 @@ impl Email<'_> {
         Ok(shown.into())
     }
 
+    /// Who's in a property that has people.
+    fn people(&self, name: &str) -> Option<&[AddressGroup]> {
+        let summary = self.summary;
+        Some(match name {
+            "sender" => &summary.sender,
+            "from" => &summary.from,
+            "to" => &summary.to,
+            "cc" => &summary.cc,
+            "bcc" => &summary.bcc,
+            "replyTo" => &summary.reply_to,
+            _ => return None,
+        })
+    }
+
     fn quick(&self, name: &str) -> Option<Value> {
         let (message, summary) = (self.message, self.summary);
         let ids = |ids: &[String]| unless_empty(ids, |ids| json!(ids));
-        let people = |groups: &[AddressGroup]| unless_empty(groups, addresses);
         Some(match name {
             "id" => json!(message.map(|m| m.id.to_string())),
             "blobId" => json!(self.blob.to_string()),
@@ -281,12 +309,6 @@ impl Email<'_> {
             "messageId" => ids(&summary.message_id),
             "inReplyTo" => ids(&summary.in_reply_to),
             "references" => ids(&summary.references),
-            "sender" => people(&summary.sender),
-            "from" => people(&summary.from),
-            "to" => people(&summary.to),
-            "cc" => people(&summary.cc),
-            "bcc" => people(&summary.bcc),
-            "replyTo" => people(&summary.reply_to),
             "subject" => json!(summary.subject),
             "sentAt" => summary.sent.map_or(Value::Null, date),
             "hasAttachment" => json!(summary.has_attachment),
@@ -420,8 +442,7 @@ impl Email<'_> {
                 let raw = usize::try_from(field.value.len).unwrap_or(usize::MAX);
                 // It has to be read, however little is in it.
                 call.spend(raw)?;
-                let value = field_value(call, message, field, wanted.form).await;
-                call.spend(weight(&value).saturating_sub(raw))?;
+                let value = field_value(call, message, field, wanted.form).await?;
                 values.push(value);
             }
         }
@@ -464,17 +485,28 @@ impl Email<'_> {
     }
 }
 
-async fn field_value(call: &Call<'_>, message: &Plaintext, field: &Header, form: Form) -> Value {
-    let Some(parsed) = form.parsed() else {
-        return json!(raw(message, field.value));
+/// What `field` says. Its length is counted already, and what's shown of it beyond that is here.
+async fn field_value(
+    call: &mut Call<'_>,
+    message: &Plaintext,
+    field: &Header,
+    form: Form,
+) -> Result<Value, Failure> {
+    let value = match form.parsed() {
+        None => json!(raw(message, field.value)),
+        Some(parsed) => match call.parser.header(parsed, message.slice(field.value)).await {
+            HeaderValue::Text(text) => json!(text),
+            HeaderValue::Addresses(groups) if form == Form::GroupedAddresses => {
+                return grouped(call, &groups);
+            }
+            HeaderValue::Addresses(groups) => return addresses(call, &groups),
+            HeaderValue::MessageIds(all) | HeaderValue::Urls(all) => json!(all),
+            HeaderValue::Date(sent) => sent.map_or(Value::Null, date),
+        },
     };
-    match call.parser.header(parsed, message.slice(field.value)).await {
-        HeaderValue::Text(text) => json!(text),
-        HeaderValue::Addresses(groups) if form == Form::GroupedAddresses => grouped(&groups),
-        HeaderValue::Addresses(groups) => addresses(&groups),
-        HeaderValue::MessageIds(all) | HeaderValue::Urls(all) => json!(all),
-        HeaderValue::Date(sent) => sent.map_or(Value::Null, date),
-    }
+    let raw = usize::try_from(field.value.len).unwrap_or(usize::MAX);
+    call.spend(weight(&value).saturating_sub(raw))?;
+    Ok(value)
 }
 
 fn headers(call: &mut Call<'_>, message: &Plaintext, all: &[Header]) -> Result<Value, Failure> {

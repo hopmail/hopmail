@@ -9,6 +9,7 @@ mod mailboxes;
 mod pipes;
 mod queries;
 mod requests;
+mod room;
 mod trouble;
 mod writing;
 

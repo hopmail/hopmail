@@ -18,7 +18,7 @@ impl Setup {
     }
 
     /// Makes mailboxes, each as `(name, parent)`, where a parent is the place of one made before.
-    async fn tree(&self, all: &[(&str, Option<usize>)]) -> Vec<String> {
+    pub(super) async fn tree(&self, all: &[(&str, Option<usize>)]) -> Vec<String> {
         let mut create = json!({});
         for (n, (name, parent)) in all.iter().enumerate() {
             let parent = parent.map(|p| format!("#{p}"));

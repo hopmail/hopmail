@@ -68,9 +68,16 @@ impl<T> Tree<T> {
 
     /// Whether there's such a condition anywhere in it.
     pub(crate) fn any(&self, one: &dyn Fn(&T) -> bool) -> bool {
+        self.count(one) > 0
+    }
+
+    /// How many such conditions there are in it.
+    pub(crate) fn count(&self, one: &dyn Fn(&T) -> bool) -> usize {
         match self {
-            Self::All(all) | Self::Any(all) | Self::None(all) => all.iter().any(|f| f.any(one)),
-            Self::One(condition) => one(condition),
+            Self::All(all) | Self::Any(all) | Self::None(all) => {
+                all.iter().map(|f| f.count(one)).sum()
+            }
+            Self::One(condition) => usize::from(one(condition)),
         }
     }
 
@@ -328,28 +335,37 @@ impl Search {
         order.then_with(|| a.id.cmp(&b.id))
     }
 
-    /// From the top down to the mailbox itself.
-    fn path<'m>(all: &All<'m>, mailbox: &'m Mailbox) -> Vec<&'m Mailbox> {
-        let mut path = vec![mailbox];
-        while let Some(above) = path.last().and_then(|m| all.get(&m.parent?)) {
-            path.push(above);
-        }
-        path.reverse();
-        path
+    /// The mailbox itself and all it's in, up to the top.
+    fn up<'m>(all: &All<'m>, mailbox: &'m Mailbox) -> impl Iterator<Item = &'m Mailbox> {
+        std::iter::successors(Some(mailbox), |m| all.get(&m.parent?).copied())
     }
 
-    fn run(&self, call: &Call<'_>, mailboxes: &[Mailbox]) -> Vec<MailboxId> {
+    fn run(&self, call: &mut Call<'_>, mailboxes: &[Mailbox]) -> Result<Vec<MailboxId>, Failure> {
         let all: All<'_> = mailboxes.iter().map(|m| (m.id, m)).collect();
+        if self.sort_as_tree {
+            // Each can be inside the one before, and then all the ways down are long.
+            let steps: usize = mailboxes.iter().map(|m| Self::up(&all, m).count()).sum();
+            call.spend(steps.saturating_mul(size_of::<&Mailbox>()))?;
+        }
+        let call = &*call;
         let matches = |m: &Mailbox| self.filter.matches(&|c| c.matches(call, m));
         let mut found: Vec<_> = mailboxes
             .iter()
-            .map(|m| (Self::path(&all, m), m))
-            .filter(|(path, m)| {
+            .filter(|m| {
                 if self.filter_as_tree {
-                    path.iter().all(|m| matches(m))
+                    Self::up(&all, m).all(&matches)
                 } else {
                     matches(m)
                 }
+            })
+            .map(|m| {
+                // From the top down, if that's what it's sorted by.
+                let mut path = Vec::new();
+                if self.sort_as_tree {
+                    path.extend(Self::up(&all, m));
+                    path.reverse();
+                }
+                (path, m)
             })
             .collect();
         found.sort_by(|(a_path, a), (b_path, b)| {
@@ -360,7 +376,7 @@ impl Search {
             // Without one, one of them is above the other.
             apart.map_or(a_path.len().cmp(&b_path.len()), |(a, b)| self.compare(a, b))
         });
-        found.iter().map(|(_, m)| m.id).collect()
+        Ok(found.iter().map(|(_, m)| m.id).collect())
     }
 }
 
@@ -370,7 +386,7 @@ pub(crate) async fn mailboxes(call: &mut Call<'_>, mut args: Args) -> Answer {
     let window = Window::take(call, &mut args)?;
     args.finish()?;
     let all = call.mail()?.mailboxes().await?;
-    let found = search.run(call, &all.mailboxes);
+    let found = search.run(call, &all.mailboxes)?;
     let at = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
     let start = match &window.anchor {
         Some(anchor) => {
@@ -422,7 +438,7 @@ pub(crate) async fn mailboxes_changed(call: &mut Call<'_>, mut args: Args) -> An
         // One that moves takes those in it along.
         touched.extend(now.mailboxes.iter().map(|m| m.id));
     }
-    let found = search.run(call, &now.mailboxes);
+    let found = search.run(call, &now.mailboxes)?;
     let added = (0..).zip(&found);
     let added = added.filter(|(_, id)| created.contains(id) || touched.contains(id));
     let added: Vec<_> = added.map(|(at, id)| (at, id.to_string())).collect();

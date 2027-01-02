@@ -1,5 +1,6 @@
 //! `urn:ietf:params:jmap:blob` (RFC 9404), and what a blob is here.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -13,7 +14,7 @@ use sha2::{Digest as _, Sha256, Sha512};
 
 use crate::args::required;
 use crate::core::{Get, answer, at_most, no_property, or_null};
-use crate::json::weight_of;
+use crate::json::weight;
 use crate::table::{Answer, DataTypes, Table};
 use crate::{Args, Call, Capability, Failure, Limits};
 
@@ -239,19 +240,19 @@ async fn upload_one(call: &Call<'_>, blob: Value) -> Result<(ObjectInfo, String)
     if sources.len() > MAX_SOURCES {
         return Err(bad("there are too many sources"));
     }
-    let mut all = Vec::new();
+    let (mut all, mut room) = (Vec::new(), call.limits.upload_size);
     for source in sources {
-        let piece = source_bytes(call, source).await?;
-        if (all.len() + piece.len()) as u64 > call.limits.upload_size {
-            return Err(Failure::new("tooLarge"));
-        }
+        let piece = source_bytes(call, source, room).await?;
+        let left = room.checked_sub(piece.len() as u64);
+        room = left.ok_or_else(|| Failure::new("tooLarge"))?;
         all.extend_from_slice(&piece);
     }
     let info = upload(call.session.objects(), all).await;
     Ok((info.map_err(not_kept)?, kind))
 }
 
-async fn source_bytes(call: &Call<'_>, source: Value) -> Result<Plaintext, Failure> {
+/// What a source stands for. More than `most` bytes of a blob aren't read.
+async fn source_bytes(call: &Call<'_>, source: Value, most: u64) -> Result<Plaintext, Failure> {
     let bad = || Failure::properties(["data"]).because("a source isn't valid");
     let Value::Object(mut source) = source else {
         return Err(bad());
@@ -290,7 +291,7 @@ async fn source_bytes(call: &Call<'_>, source: Value) -> Result<Plaintext, Failu
             if start.checked_add(len).is_none_or(|end| end > size) {
                 return Err(bad());
             }
-            if len > call.limits.upload_size {
+            if len > most {
                 return Err(Failure::new("tooLarge"));
             }
             range(call, &id, ByteRange { start, len })
@@ -345,9 +346,11 @@ impl Wanted {
                 other => {
                     let name = other.strip_prefix("digest:");
                     let known = DIGESTS.into_iter().find(|d| Some(*d) == name);
-                    wanted
-                        .digests
-                        .push(known.ok_or_else(|| no_property(other))?);
+                    let known = known.ok_or_else(|| no_property(other))?;
+                    // Each takes reading all of the blob, so none is made twice.
+                    if !wanted.digests.contains(&known) {
+                        wanted.digests.push(known);
+                    }
                 }
             }
         }
@@ -358,7 +361,15 @@ impl Wanted {
         self.text || self.base64 || self.either || !self.digests.is_empty()
     }
 
-    fn show(&self, bytes: &[u8], size: u64, shown: &mut Map<String, Value>) {
+    /// Puts what's wanted of `bytes` in `shown`. What was read is counted already, and so covers
+    /// one copy of it. Any more is counted before it's made.
+    fn show(
+        &self,
+        call: &mut Call<'_>,
+        bytes: &[u8],
+        size: u64,
+        shown: &mut Map<String, Value>,
+    ) -> Result<(), Failure> {
         let end = self.start.saturating_add(self.len.unwrap_or(0));
         if self.start > size || end > size {
             shown.insert("isTruncated".into(), json!(true));
@@ -367,10 +378,19 @@ impl Wanted {
         if text.is_none() && (self.text || self.either) {
             shown.insert("isEncodingProblem".into(), json!(true));
         }
-        if self.text || (self.either && text.is_some()) {
+        let as_text = self.text || (self.either && text.is_some());
+        let as_base64 = self.base64 || (self.either && text.is_none());
+        let texts = text.filter(|_| as_text).map_or(0, str::len);
+        let encoded = if as_base64 {
+            BASE64.encode_len(bytes.len())
+        } else {
+            0
+        };
+        call.spend((texts + encoded).saturating_sub(bytes.len()))?;
+        if as_text {
             shown.insert("data:asText".into(), json!(text));
         }
-        if self.base64 || (self.either && text.is_none()) {
+        if as_base64 {
             shown.insert("data:asBase64".into(), json!(BASE64.encode(bytes)));
         }
         for name in &self.digests {
@@ -380,6 +400,7 @@ impl Wanted {
             };
             shown.insert(format!("digest:{name}"), json!(digest));
         }
+        Ok(())
     }
 }
 
@@ -417,9 +438,7 @@ async fn get(call: &mut Call<'_>, mut args: Args) -> Answer {
                 not_found.push(id);
                 continue;
             };
-            wanted.show(&bytes, size, &mut shown);
-            let most = usize::try_from(most).unwrap_or(usize::MAX);
-            call.spend(weight_of(&shown).saturating_sub(most))?;
+            wanted.show(call, &bytes, size, &mut shown)?;
         }
         list.push(Value::Object(shown));
     }
@@ -429,6 +448,7 @@ async fn get(call: &mut Call<'_>, mut args: Args) -> Answer {
 async fn lookup(call: &mut Call<'_>, mut args: Args) -> Answer {
     let account = account(call, &mut args)?;
     let names = required("typeNames", args.texts("typeNames")?)?;
+    let names: BTreeSet<String> = names.into_iter().collect();
     let ids = required("ids", args.texts("ids")?)?;
     args.finish()?;
     at_most(ids.len(), call.limits.objects_in_get)?;
@@ -441,15 +461,21 @@ async fn lookup(call: &mut Call<'_>, mut args: Args) -> Answer {
             None => not_found.push(id),
         }
     }
-    let objects: Vec<ObjectId> = blobs.iter().map(|(object, ..)| *object).collect();
+    // Any number of blobs can be parts of one object, and any number of records can have that.
+    let objects: BTreeSet<ObjectId> = blobs.iter().map(|(object, ..)| *object).collect();
+    let objects: Vec<_> = objects.into_iter().collect();
     for name in names {
         let types = call
             .types()
             .find(|t| t.with_blobs().contains(&name.as_str()));
         let types = types.ok_or_else(|| Failure::new("unknownDataType"))?;
         let holding = types.holding(call.session, &name, &objects).await?;
-        for ((.., matched), holding) in blobs.iter_mut().zip(holding) {
-            matched.insert(name.clone(), json!(holding));
+        let holding = holding.into_iter().map(Value::from);
+        let holding: BTreeMap<_, _> = objects.iter().zip(holding).collect();
+        for (object, _, matched) in &mut blobs {
+            let ids = holding.get(object).unwrap_or(&Value::Null);
+            call.spend(weight(ids))?;
+            call.show_counted(matched, name.as_str(), ids.clone())?;
         }
     }
     let list = blobs.into_iter();

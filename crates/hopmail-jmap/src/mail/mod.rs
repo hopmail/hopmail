@@ -71,15 +71,17 @@ pub(crate) fn capability(limits: &Limits) -> Capability {
         })
 }
 
-/// Messages by id, as many as are still there.
-pub(crate) async fn messages(
+/// What `take` makes of each message that's still there. Nothing else is kept of them: there can
+/// be as many as the account has.
+pub(crate) async fn pick<T, I: IntoIterator<Item = T>>(
     session: &dyn Session,
     ids: &[MessageId],
-) -> Result<Vec<Message>, Error> {
-    let mut all = Vec::with_capacity(ids.len());
+    take: impl Fn(Message) -> I,
+) -> Result<Vec<T>, Error> {
+    let mut all = Vec::new();
     for some in ids.chunks(AT_A_TIME) {
         let messages = session.mail()?.messages(some).await?;
-        all.extend(messages.into_iter().flatten());
+        all.extend(messages.into_iter().flatten().flat_map(&take));
     }
     Ok(all)
 }
@@ -89,9 +91,15 @@ pub(crate) async fn visible(
     session: &dyn Session,
     ids: &[MessageId],
 ) -> Result<Vec<Message>, Error> {
-    let mut all = messages(session, ids).await?;
-    all.retain(Message::visible);
-    Ok(all)
+    pick(session, ids, |m| m.visible().then_some(m)).await
+}
+
+/// Those of `ids` that are still there and JMAP may show.
+pub(crate) async fn visible_ids(
+    session: &dyn Session,
+    ids: &[MessageId],
+) -> Result<Vec<MessageId>, Error> {
+    pick(session, ids, |m| m.visible().then_some(m.id)).await
 }
 
 /// The mailboxes JMAP shows a message in.
@@ -151,16 +159,17 @@ impl DataTypes for MailTypes {
     ) -> Result<Vec<Vec<String>>, Error> {
         let mut all = Vec::with_capacity(objects.len());
         for messages in session.mail()?.holding(objects).await? {
-            let messages = visible(session, &messages).await?;
-            let mut ids: Vec<String> = match name {
-                MAILBOX => messages
-                    .iter()
-                    .flat_map(mailboxes_of)
-                    .map(|id| id.to_string())
-                    .collect(),
-                THREAD => messages.iter().map(|m| m.thread.to_string()).collect(),
-                _ => messages.iter().map(|m| m.id.to_string()).collect(),
+            let ids = |message: Message| -> Vec<String> {
+                if !message.visible() {
+                    return Vec::new();
+                }
+                match name {
+                    MAILBOX => mailboxes_of(&message).map(|id| id.to_string()).collect(),
+                    THREAD => vec![message.thread.to_string()],
+                    _ => vec![message.id.to_string()],
+                }
             };
+            let mut ids = pick(session, &messages, ids).await?;
             ids.sort_unstable();
             ids.dedup();
             all.push(ids);

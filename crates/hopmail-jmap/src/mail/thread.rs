@@ -2,11 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hopmail_model::{Error, Filter, MessageId, Query, ThreadId};
+use hopmail_model::{Error, Filter, Message, MessageId, Query, ThreadId};
 use serde_json::{Map, Value, json};
 
-use super::visible;
+use super::{pick, visible_ids};
 use crate::core::{Get, answer, at_most};
+use crate::json::weight;
 use crate::table::Answer;
 use crate::{Args, Call};
 
@@ -21,8 +22,8 @@ pub(crate) async fn emails(
         let some = call.session.mail()?.threads(some).await?.into_iter();
         threads.extend(some.map(|thread| thread.map_or_default(|t| t.messages)));
     }
-    let all = visible(call.session, &threads.concat()).await?;
-    let all: BTreeSet<_> = all.iter().map(|m| m.id).collect();
+    let all = visible_ids(call.session, &threads.concat()).await?;
+    let all: BTreeSet<_> = all.into_iter().collect();
     for thread in &mut threads {
         thread.retain(|id| all.contains(id));
     }
@@ -37,8 +38,8 @@ async fn every(call: &Call<'_>) -> Result<Vec<String>, crate::Failure> {
     query.limit = Some(max + 1);
     let first = call.mail()?.query(&query).await?.messages;
     at_most(first.len(), max)?;
-    let threads = visible(call.session, &first).await?;
-    Ok(threads.iter().map(|m| m.thread.to_string()).collect())
+    let id = |m: Message| m.visible().then(|| m.thread.to_string());
+    Ok(pick(call.session, &first, id).await?)
 }
 
 pub(crate) async fn get(call: &mut Call<'_>, mut args: Args) -> Answer {
@@ -54,7 +55,9 @@ pub(crate) async fn get(call: &mut Call<'_>, mut args: Args) -> Answer {
         .iter()
         .filter_map(|id| Some((id.as_str(), call.id(id)?)))
         .collect();
-    let ids: Vec<_> = known.values().copied().collect();
+    // Many creation ids can stand for one thread.
+    let ids: BTreeSet<_> = known.values().copied().collect();
+    let ids: Vec<_> = ids.into_iter().collect();
     let emails: BTreeMap<_, _> = ids.iter().zip(emails(call, &ids).await?).collect();
     let (mut list, mut not_found) = (Vec::new(), Vec::new());
     for asked in &asked {
@@ -65,10 +68,15 @@ pub(crate) async fn get(call: &mut Call<'_>, mut args: Args) -> Answer {
             continue;
         };
         let mut thread = Map::new();
-        thread.insert("id".into(), json!(id.to_string()));
+        call.show(&mut thread, "id", json!(id.to_string()))?;
         if get.wants("emailIds") {
-            let emails: Vec<_> = emails.iter().map(ToString::to_string).collect();
-            thread.insert("emailIds".into(), json!(emails));
+            let mut ids = Vec::new();
+            for email in emails {
+                let id = json!(email.to_string());
+                call.spend(weight(&id))?;
+                ids.push(id);
+            }
+            call.show_counted(&mut thread, "emailIds", ids.into())?;
         }
         list.push(Value::Object(thread));
     }
