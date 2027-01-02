@@ -148,6 +148,7 @@ fn a_copy_that_cannot_be_read_for_another_reason_is_left_alone() {
 fn a_copy_this_build_does_not_know_is_left_alone() {
     /// Writes the copy at `path` as another build might.
     type Change = fn(&Path, &RootKey);
+    type Expected = fn(&Error) -> bool;
     fn set(path: &Path, at: usize, value: u8) {
         let mut bytes = std::fs::read(path).unwrap();
         bytes[at] = value;
@@ -161,7 +162,7 @@ fn a_copy_this_build_does_not_know_is_left_alone() {
     fn empty(root: &RootKey) -> Vec<u8> {
         Keyring::default().encode(root.as_ref()).unwrap().to_vec()
     }
-    let cases: [(Change, fn(&Error) -> bool); 8] = [
+    let cases: [(Change, Expected); 8] = [
         (|p, _| set(p, 9, 2), |e| matches!(e, Error::Version(2))),
         (|p, _| set(p, 11, 2), |e| matches!(e, Error::Recipients)),
         (|p, _| set(p, 11, 3), |e| matches!(e, Error::Suite(3))),
