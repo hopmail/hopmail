@@ -516,7 +516,7 @@ fn what_is_misplaced_still_comes_out() {
     tree.insert(shelf, object);
     let (out, report) = read(&tree);
     says(&report, "isn't in the directory its id starts with");
-    assert!(bodies(out) == expected());
+    assert_eq!(bodies(out), expected());
 
     let file = File::object(1, 1, PLAIN).seal();
     let stray = writer::message(1, &file, PLAIN.len(), &[(INBOX, 1)], &[]);
