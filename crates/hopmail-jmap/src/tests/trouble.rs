@@ -1,20 +1,26 @@
-//! A store that loses answers, or writes something else just before.
+//! A store that loses answers, writes something else just before, refuses what another would, or is
+//! full.
 
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use hopmail_model::contract::message;
 use hopmail_model::{
     ByteRange, Client, Commit, Credential, DeliveryFacts, Ended, Error, Filter, Listing, Mail,
     MailChange, MailChanges, MailWrite, MailboxId, Mailboxes, Message, MessageId, NewMailbox,
-    ObjectId, ObjectInfo, Objects, Plaintext, Profile, Protocol, Query, QueryAnswer, Result,
-    Session, SignIn, Snippet, State, Summary, Thread, ThreadId, Uid, WriteId, Written,
+    ObjectId, ObjectInfo, Objects, OnRefusal, Plaintext, Profile, Protocol, Query, QueryAnswer,
+    Refusal, Result, Role, Session, SignIn, Snippet, State, Summary, Thread, ThreadId, Uid,
+    WriteId, Written,
 };
 use hopmail_parse::MessageReader;
 use serde_json::json;
 
 use super::Setup;
 use crate::{Jmap, Limits};
+
+/// Which changes are refused, and why.
+type Judge = Box<dyn Fn(&MailChange) -> Option<Refusal> + Send + Sync>;
 
 #[derive(Default)]
 struct Trouble {
@@ -23,6 +29,10 @@ struct Trouble {
     /// How many writes are still to come second.
     late: AtomicUsize,
     writes: Mutex<Vec<WriteId>>,
+    /// Refuses changes that the store itself would make.
+    judge: Mutex<Option<Judge>>,
+    /// What every upload is answered.
+    no_upload: Mutex<Option<Error>>,
 }
 
 impl Trouble {
@@ -30,6 +40,17 @@ impl Trouble {
         let left = counter.load(SeqCst);
         counter.store(left.saturating_sub(1), SeqCst);
         left > 0
+    }
+
+    fn refuse(&self, judge: impl Fn(&MailChange) -> Option<Refusal> + Send + Sync + 'static) {
+        *self.judge.lock().unwrap() = Some(Box::new(judge));
+    }
+
+    /// Why each change is refused, if any is.
+    fn refusals(&self, changes: &[MailChange]) -> Option<Vec<Option<Refusal>>> {
+        let judge = self.judge.lock().unwrap();
+        let all: Vec<_> = changes.iter().map(judge.as_ref()?).collect();
+        all.iter().any(Option::is_some).then_some(all)
     }
 
     fn answer<T>(&self, id: WriteId, answer: Result<T>) -> Result<T> {
@@ -91,6 +112,10 @@ impl Session for Troubled {
 #[async_trait]
 impl Objects for Troubled {
     async fn upload(&self, id: WriteId, bytes: Plaintext) -> Result<ObjectInfo> {
+        let refused = self.trouble.no_upload.lock().unwrap().clone();
+        if let Some(error) = refused {
+            return Err(error);
+        }
         let answer = self.session.objects().upload(id, bytes).await;
         self.trouble.answer(id, answer)
     }
@@ -145,7 +170,32 @@ impl Mail for Troubled {
             let other = MailChange::CreateMailbox(NewMailbox::new(name));
             mail.write(&MailWrite::new(vec![other])).await?;
         }
-        self.trouble.answer(write.id, mail.write(write).await)
+        let Some(refusals) = self.trouble.refusals(&write.changes) else {
+            return self.trouble.answer(write.id, mail.write(write).await);
+        };
+        if write.on_refusal == OnRefusal::MakeNone {
+            let answers = refusals.into_iter();
+            return Ok(Written {
+                state: mail.mailboxes().await?.state,
+                answers: answers
+                    .map(|why| Err(why.unwrap_or(Refusal::Abandoned)))
+                    .collect(),
+            });
+        }
+        let mut rest = write.clone();
+        let mut judged = refusals.iter();
+        rest.changes
+            .retain(|_| judged.next().is_some_and(Option::is_none));
+        let written = mail.write(&rest).await?;
+        let mut answers = written.answers.into_iter();
+        let answers = refusals.into_iter().map(|why| match why {
+            Some(why) => Err(why),
+            None => answers.next().unwrap(),
+        });
+        Ok(Written {
+            state: written.state,
+            answers: answers.collect(),
+        })
     }
 }
 
@@ -235,4 +285,87 @@ async fn what_does_not_fit_one_answer_is_asked_for_in_halves() {
         .collect();
     subjects.sort_unstable();
     assert_eq!(subjects, ["0", "1", "2", "3", "4"]);
+}
+
+/// RFC 8621 sections 2.5, 4.6 and 4.8, and RFC 8620 section 5.3.
+#[tokio::test]
+async fn a_limit_of_the_store_is_told_by_its_name() {
+    let (setup, trouble) = troubled().await;
+    let id = setup.mail("one").await.to_string();
+    let blob = setup.desk.upload(message(&["Subject: x"], "x")).await;
+    let role = async |role| setup.desk.role(role).await.to_string();
+    let (inbox, trash) = (role(Role::Inbox).await, role(Role::Trash).await);
+    trouble.refuse(|_| Some(Refusal::OverLimit));
+    for (mailboxes, keywords, kind) in [
+        (json!({&inbox: true}), json!({"a": true}), "tooManyKeywords"),
+        (
+            json!({&inbox: true, &trash: true}),
+            json!({}),
+            "tooManyMailboxes",
+        ),
+        (json!({&inbox: true}), json!({}), "overQuota"),
+    ] {
+        let new = json!({"mailboxIds": mailboxes, "keywords": keywords});
+        let set = setup.call("Email/set", json!({"create": {"a": new}})).await;
+        assert_eq!(set["notCreated"]["a"]["type"], kind);
+        let mut new = new;
+        new["blobId"] = json!(blob.to_string());
+        let set = setup
+            .call("Email/import", json!({"emails": {"a": new}}))
+            .await;
+        assert_eq!(set["notCreated"]["a"]["type"], kind);
+    }
+    for (patch, kind) in [
+        (json!({"keywords/a": true}), "tooManyKeywords"),
+        (
+            json!({format!("mailboxIds/{trash}"): true}),
+            "tooManyMailboxes",
+        ),
+    ] {
+        let set = setup
+            .call("Email/set", json!({"update": {&id: patch}}))
+            .await;
+        assert_eq!(set["notUpdated"][&id]["type"], kind);
+    }
+    let args = json!({"create": {"a": {"name": "A"}}, "update": {&trash: {"name": "B"}}});
+    let set = setup.call("Mailbox/set", args).await;
+    assert_eq!(set["notCreated"]["a"]["type"], "overQuota");
+    assert_eq!(set["notUpdated"][&trash]["type"], "overQuota");
+}
+
+#[tokio::test]
+async fn what_cannot_be_kept_is_refused_alone() {
+    let (setup, trouble) = troubled().await;
+    let inbox = setup.desk.role(Role::Inbox).await.to_string();
+    let inner = [
+        "Content-Type: multipart/mixed; boundary=b",
+        "",
+        "--b",
+        "Content-Type: message/rfc822",
+        "",
+        "Subject: inner",
+        "",
+        "x",
+        "--b--",
+    ];
+    let outer = setup.desk.upload(inner.join("\r\n").into_bytes()).await;
+    for (error, kind) in [
+        (Error::Full, "overQuota"),
+        (Error::TooLarge { max: 1 }, "tooLarge"),
+    ] {
+        *trouble.no_upload.lock().unwrap() = Some(error);
+        let new = json!({"mailboxIds": {&inbox: true}});
+        let set = setup.call("Email/set", json!({"create": {"a": new}})).await;
+        assert_eq!(set["notCreated"]["a"]["type"], kind);
+        // One that's attached to another has to be kept as an object of its own first.
+        let mut new = new;
+        new["blobId"] = json!(format!("{outer}-1"));
+        let set = setup
+            .call("Email/import", json!({"emails": {"a": new}}))
+            .await;
+        assert_eq!(set["notCreated"]["a"]["type"], kind);
+        let args = json!({"create": {"a": {"data": [{"data:asText": "x"}]}}});
+        let set = setup.call("Blob/upload", args).await;
+        assert_eq!(set["notCreated"]["a"]["type"], kind);
+    }
 }
