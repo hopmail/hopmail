@@ -1,0 +1,590 @@
+//! Committed files, sound and damaged, and what comes out of them.
+//!
+//! `fixtures/` was written once by `writer`, which knows the storage pages and nothing else. After a
+//! change to the format: `cargo test -p hopmail-reader -- --ignored`.
+
+#![allow(
+    missing_docs,
+    clippy::unwrap_used,
+    reason = "a test, and its helpers aren't marked as one"
+)]
+
+mod writer;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use ciborium::cbor;
+use hopmail_reader::{
+    Error, Fault, Finding, Key, KeyText, Place, Purpose, Report, extract, open, verify,
+};
+use writer::{
+    ALICE, ALICE_KEY, ALICE_NEXT, CARD, EVENT, File, Head, INBOX, LONG, LOST, PLAIN, RECOVERY,
+    ROOT, Tree, UPLOAD, base, checkpoint, id, load, mailbox, object_path, put, repetitive, save,
+    volume, written,
+};
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+}
+
+#[test]
+#[ignore = "writes the committed files"]
+fn write_the_fixtures() {
+    save(&volume().0, &fixtures().join("volume"));
+    save(&writer::files(), &fixtures().join("files"));
+}
+
+#[test]
+fn the_committed_files_are_the_writers() {
+    assert_eq!(load(&fixtures().join("volume")), volume().0);
+    assert_eq!(load(&fixtures().join("files")), writer::files());
+}
+
+fn recovery() -> Key {
+    Key::from_written(&written("HOPRECOVERY1", &RECOVERY)).unwrap()
+}
+
+/// What's in a volume: what came out by its path, and what was found.
+fn read(tree: &Tree) -> (Tree, Report) {
+    let dir = tempfile::tempdir().unwrap();
+    let (volume, out) = (dir.path().join("volume"), dir.path().join("out"));
+    save(tree, &volume);
+    let (report, _) = extract(&volume, &recovery(), &out).unwrap();
+    assert!(load(&volume) == *tree, "the volume was written to");
+    (load(&out), report)
+}
+
+fn check(tree: &Tree, key: Option<&Key>) -> Report {
+    let dir = tempfile::tempdir().unwrap();
+    save(tree, dir.path());
+    verify(dir.path(), key).unwrap()
+}
+
+fn damages(report: &Report) -> Vec<String> {
+    report.damages().map(Finding::to_string).collect()
+}
+
+#[track_caller]
+fn sound(report: &Report) {
+    assert!(!report.damaged(), "{:#?}", damages(report));
+}
+
+#[track_caller]
+fn says(report: &Report, what: &str) {
+    let all: Vec<String> = report.findings.iter().map(ToString::to_string).collect();
+    assert!(all.iter().any(|f| f.contains(what)), "{what}: {all:#?}");
+}
+
+/// Every message and object of the committed volume, as it comes out.
+fn expected() -> Tree {
+    let long = repetitive(LONG, 100_000).0;
+    let named = |dir: &str, n: u8, end: &str| format!("alice/{dir}/{}.{end}", hex::encode(id(n)));
+    BTreeMap::from([
+        ("alice/mail/Inbox/1.eml".to_owned(), PLAIN.to_vec()),
+        ("alice/mail/Inbox/2.eml".to_owned(), long.clone()),
+        ("alice/mail/Work_2027/1.eml".to_owned(), long.clone()),
+        (named("no-mailbox", 0x83, "eml"), long),
+        (named("uploads", 4, "bin"), UPLOAD.to_vec()),
+        (named("calendars", 5, "ics"), EVENT.to_vec()),
+        (named("contacts", 6, "vcf"), CARD.to_vec()),
+        (named("unnamed", 7, "eml"), LOST.to_vec()),
+    ])
+}
+
+fn bodies(mut out: Tree) -> Tree {
+    out.retain(|path, _| !path.to_ascii_lowercase().ends_with(".json"));
+    out
+}
+
+#[test]
+fn everything_comes_out_of_a_sound_volume() {
+    let (out, report) = read(&load(&fixtures().join("volume")));
+    sound(&report);
+    says(&report, "1 records of kind 39 are skipped");
+    says(&report, "isn't named by the journal");
+
+    let json = |path: &str| -> serde_json::Value { serde_json::from_slice(&out[path]).unwrap() };
+    let account = json("alice/account.json");
+    assert_eq!(account["addresses"][0], "alice@example.org");
+    assert_eq!(account["mailboxes"][0]["role"], "inbox");
+    assert_eq!(account["mailboxes"][1]["name"], "Work/2027");
+    assert_eq!(account["mailboxes"][1]["directory"], "Work_2027");
+    let inbox = json("alice/mail/Inbox/messages.json");
+    assert_eq!(inbox[0]["file"], "1.eml");
+    assert_eq!(inbox[0]["received"], "2027-01-01T00:00:00.001Z");
+    assert_eq!(inbox[0]["keywords"], serde_json::json!(["$seen", "blue"]));
+    assert_eq!(inbox[1]["keywords"], serde_json::json!(["$flagged"]));
+
+    assert_eq!(bodies(out), expected());
+}
+
+#[test]
+fn the_root_key_opens_it_too() {
+    let tree = volume().0;
+    let root = Key::from_written(&written("HOPROOT1", &ROOT)).unwrap();
+    sound(&check(&tree, Some(&root)));
+    sound(&check(&tree, Some(&recovery())));
+    sound(&check(&tree, None));
+}
+
+#[test]
+fn a_wrong_key_opens_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    save(&volume().0, dir.path());
+    let wrong = Key::Recovery(zeroize::Zeroizing::new([1; 32]));
+    let out = tempfile::tempdir().unwrap();
+    let refused = extract(dir.path(), &wrong, out.path());
+    assert!(matches!(refused, Err(Error::Locked(_))));
+    assert!(verify(dir.path(), Some(&wrong)).unwrap().damaged());
+}
+
+#[test]
+fn it_writes_only_to_an_empty_directory_outside_the_volume() {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = volume().0;
+    save(&tree, dir.path());
+    for inside in ["out", "accounts/../out/deep", "."] {
+        let refused = extract(dir.path(), &recovery(), &dir.path().join(inside));
+        assert!(matches!(refused, Err(Error::Inside)), "{inside}");
+    }
+    let out = tempfile::tempdir().unwrap();
+    std::fs::write(out.path().join("mine"), "").unwrap();
+    let refused = extract(dir.path(), &recovery(), out.path());
+    assert!(matches!(refused, Err(Error::NotEmpty)));
+    assert_eq!(load(dir.path()), tree);
+}
+
+#[test]
+fn each_damaged_file_says_what_is_wrong() {
+    let place = Place {
+        purpose: Purpose::Object,
+        account: ALICE,
+        id: Some(id(1)),
+    };
+    let mut files = load(&fixtures().join("files"));
+    let mut open = |name: &str| {
+        let file = files.remove(&format!("{name}.hop")).unwrap();
+        let key = |id: &_| (*id == ALICE_KEY.0).then(|| ALICE_KEY.1.into());
+        open(&file, &place, key)
+    };
+    let good = open("good").unwrap();
+    assert_eq!((good.body.as_slice(), good.flaws.len()), (PLAIN, 0));
+    let compressed = open("compressed").unwrap();
+    assert!(compressed.body == repetitive(LONG, 100_000).0 && compressed.flaws.is_empty());
+    assert_eq!(open("unknown-field").unwrap().meta.unknown, [99]);
+
+    // The body is whole, so it's given, with what's wrong beside it.
+    for (name, flaw) in [
+        ("trailer", Fault::Trailer),
+        ("padding-not-zero", Fault::Padding),
+        ("padding-too-long", Fault::Padding),
+    ] {
+        let opened = open(name).unwrap();
+        assert_eq!((opened.body.as_slice(), opened.flaws), (PLAIN, vec![flaw]));
+    }
+
+    let mut key = ALICE_KEY.0;
+    key[0] ^= 1;
+    for (name, fault) in [
+        ("magic", Fault::Magic),
+        ("version", Fault::Version(0)),
+        ("suite", Fault::Suite(0)),
+        ("recipients", Fault::Header("the number of recipients")),
+        ("key", Fault::Key(key)),
+        ("salt", Fault::Commitment),
+        ("commitment", Fault::Commitment),
+        ("segment", Fault::Segment(0)),
+        ("empty", Fault::Short),
+        ("cut-header", Fault::Short),
+        ("cut", Fault::Segment(0)),
+        ("cut-between-segments", Fault::Cut(0)),
+        ("no-final", Fault::Cut(0)),
+        ("other-id", Fault::Metadata("says it's another file")),
+        (
+            "other-account",
+            Fault::Metadata("says it's another account's"),
+        ),
+        (
+            "other-kind",
+            Fault::Metadata("says it's another kind of file"),
+        ),
+        (
+            "other-schema",
+            Fault::Metadata("is of a schema this reader doesn't know"),
+        ),
+        ("generation", Fault::Metadata("isn't in the schema's form")),
+        (
+            "body-too-long",
+            Fault::Metadata("says the body is longer than the file"),
+        ),
+        ("other-hash", Fault::Body),
+        (
+            "not-zstd",
+            Fault::Compression("its frame's header is wrong"),
+        ),
+        (
+            "bomb",
+            Fault::Metadata("says the body shrank more than it may"),
+        ),
+    ] {
+        assert_eq!(open(name).unwrap_err(), fault, "{name}");
+    }
+    assert!(files.is_empty(), "not read: {:?}", files.keys());
+}
+
+#[test]
+fn either_copy_of_everything_is_enough() {
+    let second = |path: &str| path.ends_with(".2") || path.contains("/journal.2/");
+    let first = |path: &str| path.contains("/journal/") || ["keyring", "recovery"].contains(&path);
+    for lost in [&first as &dyn Fn(&str) -> bool, &second] {
+        let mut tree = volume().0;
+        tree.retain(|path, _| !lost(path));
+        let (out, report) = read(&tree);
+        assert_eq!(bodies(out), expected());
+        assert!(report.damaged());
+        says(&report, "is missing");
+    }
+}
+
+/// And where there are two copies, the other one makes up for it.
+#[test]
+fn a_flipped_byte_is_reported_wherever_it_is() {
+    let tree = volume().0;
+    let keyless = |path: &str| {
+        // Nothing vouches for an open segment but its key.
+        !path.ends_with("3.seg") && !path.contains(&hex::encode([0; 16]))
+    };
+    for (path, file) in tree.iter().filter(|(path, _)| *path != "FORMAT") {
+        let at = [5, 9, 11, 13, 20, 40, 80, 97, file.len() / 2, file.len() - 1];
+        for at in at {
+            let mut tree = tree.clone();
+            tree.get_mut(path).unwrap()[at] ^= 0x10;
+            let (out, report) = read(&tree);
+            let found = report.findings.iter().any(|f| f.place == *path);
+            assert!(found, "{path} at {at}: {:#?}", report.findings);
+            // In the second copy's last commit, it may also be what a crash left.
+            let open = path.contains("journal.2") && at >= file.len() / 2;
+            assert!(report.damaged() || open, "{path} at {at}");
+            if !path.contains("/objects/") {
+                assert!(bodies(out) == expected(), "{path} at {at}");
+            }
+            if keyless(path) {
+                let report = check(&tree, None);
+                assert!(report.damages().any(|f| f.place == *path), "{path} at {at}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_journal_cut_in_both_copies_ends_at_its_last_whole_commit() {
+    let (whole, ends) = volume();
+    let path = |copy: &str| format!("{}/{copy}/3.seg", writer::dir(&ALICE));
+    let messages = |out: &Tree| out.keys().filter(|p| p.contains("/mail/Inbox/")).count() - 1;
+    // The head, commit 4, and the two frames of commit 5.
+    for (n, end) in ends.iter().enumerate() {
+        for more in [0, 1, 4, 30] {
+            let cut = (end + more).min(whole[&path("journal")].len());
+            let mut tree = whole.clone();
+            for copy in ["journal", "journal.2"] {
+                tree.get_mut(&path(copy)).unwrap().truncate(cut);
+            }
+            let (out, report) = read(&tree);
+            assert_eq!(messages(&out), 2);
+            let inbox = &out["alice/mail/Inbox/messages.json"];
+            let inbox: serde_json::Value = serde_json::from_slice(inbox).unwrap();
+            let seen = inbox[0]["keywords"].as_array().unwrap().len() == 2;
+            assert_eq!(seen, n >= 1, "cut after frame {n} and {more}");
+            let third = format!("no-mailbox/{}.eml", hex::encode(id(0x83)));
+            assert_eq!(out.contains_key(&format!("alice/{third}")), n == 3);
+            // Part of a commit in both copies can't come from a crash: the first is whole before
+            // the second is begun.
+            let whole_commits = [0, 1, 3].contains(&n) && (more == 0 || n == 3);
+            assert_eq!(report.damaged(), !whole_commits, "after {n} and {more}");
+
+            // In the second copy alone, it's what a crash leaves.
+            let mut tree = whole.clone();
+            tree.get_mut(&path("journal.2")).unwrap().truncate(cut);
+            let (out, report) = read(&tree);
+            assert_eq!(bodies(out), expected());
+            assert_eq!(report.damaged(), n == 0, "second after {n} and {more}");
+
+            // In the first alone, it's damage, and the second has everything.
+            let mut tree = whole.clone();
+            tree.get_mut(&path("journal")).unwrap().truncate(cut);
+            let (out, report) = read(&tree);
+            assert_eq!(bodies(out), expected());
+            assert_eq!(report.damaged(), n != 3, "first after {n} and {more}");
+        }
+    }
+}
+
+/// Alice's journal alone: its files by name, the same in both copies.
+fn journal(files: &[(&str, &[u8])]) -> Tree {
+    let mut tree = base(1, &[0; 32]);
+    // Without a position: these journals are their own.
+    tree.retain(|path, _| !path.contains(&hex::encode([0; 16])));
+    for (name, file) in files {
+        put(&mut tree, &ALICE, name, file);
+    }
+    tree
+}
+
+fn mailboxes(tree: &Tree) -> (Vec<String>, Report) {
+    let (out, report) = read(tree);
+    let account = out.iter().find(|(path, _)| path.ends_with("account.json"));
+    let account: serde_json::Value = serde_json::from_slice(account.unwrap().1).unwrap();
+    let all = account["mailboxes"].as_array().unwrap().iter();
+    let names = all.map(|m| m["name"].as_str().unwrap().to_owned());
+    (names.collect(), report)
+}
+
+fn inbox(name: &str) -> Vec<Vec<ciborium::Value>> {
+    vec![vec![mailbox(&INBOX, name, None)]]
+}
+
+/// Whether anything's wrong with Alice's journal: the server's isn't there at all.
+fn of_alice(report: &Report) -> Vec<String> {
+    let alice = report.damages().filter(|f| f.place.contains("c1c1"));
+    alice.map(Finding::to_string).collect()
+}
+
+#[test]
+fn a_commit_whose_write_failed_never_happened() {
+    let one = Head::alice(1, [0; 32], 1).start().commit(&inbox("first"));
+    let (chain, next) = (one.chain, one.next);
+    let one = one.commit(&inbox("failed"));
+    let two = Head::alice(2, chain, next).start().commit(&inbox("second"));
+    let (names, report) = mailboxes(&journal(&[("1.seg", &one.bytes), ("2.seg", &two.bytes)]));
+    assert_eq!(names, ["second"]);
+    assert_eq!(of_alice(&report), [""; 0]);
+    says(&report, "commit 2 never happened");
+
+    // After a tail, nothing can be undone.
+    let closed = one.close();
+    let tree = journal(&[("1.seg", &closed.bytes), ("2.seg", &two.bytes)]);
+    let (names, report) = mailboxes(&tree);
+    assert_eq!(names, ["failed"]);
+    assert!(of_alice(&report)[0].contains("doesn't follow commit 2"));
+}
+
+#[test]
+fn a_segment_out_of_the_chain_is_left_out() {
+    let one = Head::alice(1, [0; 32], 1)
+        .start()
+        .commit(&inbox("first"))
+        .close();
+    for (head, why) in [
+        (Head::alice(2, [7; 32], 2), "doesn't follow commit 1"),
+        (Head::alice(2, one.chain, 3), "doesn't follow commit 1"),
+        (Head::alice(3, one.chain, 2), "neither copy can be read"),
+        (
+            Head {
+                term: 0,
+                ..Head::alice(2, one.chain, 2)
+            },
+            "lower term or key epoch",
+        ),
+    ] {
+        let two = head.start().commit(&inbox("second"));
+        let (names, report) = mailboxes(&journal(&[("1.seg", &one.bytes), ("2.seg", &two.bytes)]));
+        assert_eq!(names, ["first"], "{why}");
+        assert!(
+            of_alice(&report)[0].contains(why),
+            "{why}: {:?}",
+            of_alice(&report)
+        );
+    }
+
+    // An older key can't write after a newer one.
+    let newer = Head {
+        key: ALICE_NEXT,
+        epoch: 2,
+        ..Head::alice(1, [0; 32], 1)
+    };
+    let one = newer.start().commit(&inbox("newer")).close();
+    let two = Head::alice(2, one.chain, one.next)
+        .start()
+        .commit(&inbox("older"));
+    let (names, report) = mailboxes(&journal(&[("1.seg", &one.bytes), ("2.seg", &two.bytes)]));
+    assert_eq!(names, ["newer"]);
+    assert!(of_alice(&report)[0].contains("lower term or key epoch"));
+}
+
+#[test]
+fn a_missing_segment_ends_the_chain() {
+    let one = Head::alice(1, [0; 32], 1)
+        .start()
+        .commit(&inbox("first"))
+        .close();
+    let two = Head::alice(2, one.chain, one.next)
+        .start()
+        .commit(&inbox("second"))
+        .close();
+    let three = Head::alice(3, two.chain, two.next)
+        .start()
+        .commit(&inbox("third"));
+    let (names, report) = mailboxes(&journal(&[("1.seg", &one.bytes), ("3.seg", &three.bytes)]));
+    assert_eq!(names, ["first"]);
+    assert!(of_alice(&report)[0].contains("segment 2, before it, is missing"));
+
+    // Without any start, what's there is better than nothing.
+    let (names, report) = mailboxes(&journal(&[("2.seg", &two.bytes), ("3.seg", &three.bytes)]));
+    assert_eq!(names, ["third"]);
+    assert!(
+        of_alice(&report)
+            .iter()
+            .any(|f| f.contains("where reading starts"))
+    );
+}
+
+#[test]
+fn the_newest_sound_checkpoint_is_where_reading_starts() {
+    let one = Head::alice(1, [0; 32], 1);
+    let one = Head { term: 2, ..one }
+        .start()
+        .commit(&inbox("first"))
+        .close();
+    let two = Head {
+        term: 2,
+        ..Head::alice(2, one.chain, one.next)
+    };
+    let two = two.start().commit(&inbox("second")).close();
+    let good = checkpoint(&two, 2, 3, &inbox("checkpoint")[0]);
+    let files =
+        |ckp: &[u8]| journal(&[("1.seg", &one.bytes), ("2.seg", &two.bytes), ("2.ckp", ckp)]);
+    let (names, report) = mailboxes(&files(&good));
+    assert_eq!(names, ["checkpoint"]);
+    assert_eq!(of_alice(&report), [""; 0]);
+
+    // One with a lower term than what it replaced isn't newer, whatever its number says.
+    let (names, report) = mailboxes(&files(&checkpoint(&two, 1, 3, &inbox("old")[0])));
+    assert_eq!(names, ["second"]);
+    assert!(of_alice(&report)[0].contains("passed over"));
+
+    // Damaged in both copies: the segments are still there.
+    let mut bad = good;
+    bad[500] ^= 1;
+    let (names, report) = mailboxes(&files(&bad));
+    assert_eq!(names, ["second"]);
+    assert_ne!(of_alice(&report), [] as [std::string::String; 0]);
+}
+
+#[test]
+fn one_account_rolled_back_alone_shows() {
+    let mut tree = volume().0;
+    // Commit 3 is in segment 2, and the server's journal has seen it.
+    tree.retain(|path, _| !path.ends_with("2.seg") && !path.ends_with("3.seg"));
+    let report = check(&tree, Some(&recovery()));
+    says(
+        &report,
+        "ends at commit 2, and the server's journal has seen commit 3",
+    );
+}
+
+#[test]
+fn a_swapped_object_is_caught_and_kept_apart() {
+    let mut tree = volume().0;
+    let forged = File {
+        key: ALICE_NEXT,
+        ..File::object(1, 1, b"Subject: Forged\r\n\r\n")
+    };
+    tree.insert(object_path(&ALICE, &id(1)), forged.seal());
+    let (out, report) = read(&tree);
+    says(&report, "the commitment is another");
+    assert!(!out.contains_key("alice/mail/Inbox/1.eml"));
+    let apart = format!("alice/unnamed/{}.eml", hex::encode(id(1)));
+    assert_eq!(out[&apart], b"Subject: Forged\r\n\r\n");
+
+    // And one under another's name, or gone.
+    let mut tree = volume().0;
+    let other = tree[&object_path(&ALICE, &id(1))].clone();
+    tree.insert(object_path(&ALICE, &id(3)), other);
+    tree.remove(&object_path(&ALICE, &id(2)));
+    let report = check(&tree, Some(&recovery()));
+    says(&report, "says it's another file");
+    says(&report, "1 message(s) are lost");
+}
+
+#[test]
+fn the_newer_keyring_wins() {
+    let mut tree = volume().0;
+    let older = tree["keyring"].clone();
+    // The newer one, in the second place, has no key of Alice's: she was erased.
+    let body = {
+        let root = writer::bytes(&hopmail_reader::key_id(&ROOT));
+        let key = writer::bytes(&writer::SERVER_KEY.0);
+        let value = writer::bytes(&writer::SERVER_KEY.1);
+        let server = writer::bytes(&hopmail_reader::SERVER);
+        cbor!({ 0 => root, 1 => [[key, server, 1, value, 1, writer::NOW]] }).unwrap()
+    };
+    let newer = File {
+        purpose: 3,
+        key: (hopmail_reader::key_id(&ROOT), ROOT),
+        account: hopmail_reader::SERVER,
+        fields: vec![(9, 2.into())],
+        ..File::object(2, 16, &writer::cbor(&body))
+    };
+    tree.insert("keyring.2".to_owned(), newer.seal());
+    let (_, report) = read(&tree);
+    says(&report, "keyring: is older than the other copy");
+    says(&report, "needs key");
+
+    // Of the same generation, they can't both be right.
+    let same = File {
+        fields: vec![(9, 1.into())],
+        ..newer
+    };
+    tree.insert("keyring.2".to_owned(), same.seal());
+    assert!(tree["keyring"] == older);
+    says(
+        &check(&tree, Some(&recovery())),
+        "the other copy's generation, and other contents",
+    );
+}
+
+#[test]
+fn the_command_says_how_it_went() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (at, out) = (dir.path().join("volume"), dir.path().join("out"));
+    save(&volume().0, &at);
+    let run = |args: &[&std::ffi::OsStr], typed: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hopmail-reader"));
+        let command = command.args(args).stdin(Stdio::piped());
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // It may be gone before it reads anything.
+        let _ = child.stdin.take().unwrap().write_all(typed.as_bytes());
+        let done = child.wait_with_output().unwrap();
+        (done.status.code(), String::from_utf8(done.stdout).unwrap())
+    };
+    let typed = KeyText::new(written("HOPRECOVERY1", &RECOVERY) + "\n");
+    let (extract, verify) = ("extract".as_ref(), "verify".as_ref());
+    let (code, said) = run(&[extract, at.as_ref(), out.as_ref()], &typed);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains("3 messages in 1 accounts"), "{said}");
+    assert_eq!(bodies(load(&out)), expected());
+
+    assert_eq!(
+        run(&[verify, at.as_ref()], "HOPRECOVERY1-AAAA\n").0,
+        Some(2)
+    );
+    assert_eq!(
+        run(&[verify, at.as_ref(), "--no-key".as_ref()], "").0,
+        Some(0)
+    );
+    std::fs::write(at.join("keyring"), b"gone").unwrap();
+    let (code, said) = run(&[verify, at.as_ref()], &typed);
+    assert_eq!(code, Some(1));
+    assert!(
+        said.contains("DAMAGE: keyring: isn't a hopmail container"),
+        "{said}"
+    );
+}

@@ -1,0 +1,439 @@
+//! A volume, or a backup of one: `docs/storage/backup.md`. Nothing here writes.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use crate::container::{MAX_FILE, Opened, Place, Purpose, open};
+use crate::journal::{self, Journal};
+use crate::key::{Key, Keys, unlock};
+use crate::records::{self, Mailbox, Message, Spare};
+use crate::report::Report;
+use crate::{Error, Hash, Id, SERVER, trailers};
+
+/// The volume's files, by their paths from its top.
+pub struct Files {
+    root: PathBuf,
+}
+
+/// What a file's name says it is.
+pub enum Name {
+    Segment(u64),
+    Checkpoint(u64),
+    Temporary,
+    Other,
+}
+
+impl Name {
+    pub fn of(name: &str) -> Self {
+        // In decimal, without zeros in front: two names for one segment would be two segments.
+        let number = |digits: &str| {
+            let n: u64 = digits.parse().ok()?;
+            (n.to_string() == digits).then_some(n)
+        };
+        if name.starts_with(".tmp-") {
+            return Self::Temporary;
+        }
+        if let Some(n) = name.strip_suffix(".seg").and_then(number) {
+            return Self::Segment(n);
+        }
+        match name.strip_suffix(".ckp").and_then(number) {
+            Some(n) => Self::Checkpoint(n),
+            None => Self::Other,
+        }
+    }
+}
+
+/// The id that lower-case hex says.
+pub fn id_of(name: &str) -> Option<Id> {
+    let mut id = Id::default();
+    hex::decode_to_slice(name, &mut id).ok()?;
+    (hex::encode(id) == name).then_some(id)
+}
+
+impl Files {
+    pub fn open(root: &Path) -> Result<Self, Error> {
+        std::fs::read_dir(root).map_err(Error::Volume)?;
+        Ok(Self {
+            root: root.to_owned(),
+        })
+    }
+
+    pub fn exists(&self, path: &str) -> bool {
+        self.root.join(path).exists()
+    }
+
+    pub fn is_dir(&self, path: &str) -> bool {
+        self.root.join(path).is_dir()
+    }
+
+    /// The whole of a file that should be there.
+    pub fn read(&self, path: &str, report: &mut Report) -> Option<Vec<u8>> {
+        let full = self.root.join(path);
+        let read = std::fs::metadata(&full).and_then(|meta| {
+            // A pipe or a device would be waited on for ever.
+            if !meta.is_file() {
+                return Err(std::io::Error::other("it isn't a file"));
+            }
+            let journal = Path::new(path).extension().is_some_and(|e| e == "seg");
+            if meta.len() > MAX_FILE && !journal {
+                return Err(std::io::Error::other("it's larger than any file may be"));
+            }
+            std::fs::read(&full)
+        });
+        match read {
+            Ok(bytes) => {
+                report.files += 1;
+                Some(bytes)
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                report.damage(path, "is missing");
+                None
+            }
+            Err(e) => {
+                report.damage(path, format!("can't be read: {e}"));
+                None
+            }
+        }
+    }
+
+    /// The names in a directory that should be there, in order.
+    pub fn list(&self, path: &str, report: &mut Report) -> Vec<String> {
+        let list = || -> std::io::Result<Vec<String>> {
+            let mut names = Vec::new();
+            for entry in std::fs::read_dir(self.root.join(path))? {
+                names.push(entry?.file_name().to_string_lossy().into_owned());
+            }
+            names.sort_unstable();
+            Ok(names)
+        };
+        match list() {
+            Ok(names) => names,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                report.damage(path, "is missing");
+                Vec::new()
+            }
+            Err(e) => {
+                report.damage(path, format!("can't be listed: {e}"));
+                Vec::new()
+            }
+        }
+    }
+
+    /// Every object of an account, by its id. Nothing if no object was ever written.
+    pub fn objects(&self, dir: &str, report: &mut Report) -> BTreeMap<Id, String> {
+        let mut out = BTreeMap::new();
+        let base = format!("{dir}/objects");
+        if !self.root.join(&base).exists() {
+            return out;
+        }
+        for first in self.list(&base, report) {
+            let shelf = format!("{base}/{first}");
+            if !self.is_dir(&shelf) {
+                report.note(shelf, "isn't a directory of objects");
+                continue;
+            }
+            for name in self.list(&shelf, report) {
+                let path = format!("{shelf}/{name}");
+                match id_of(&name) {
+                    Some(id) if name.starts_with(&first) && first.len() == 2 => {
+                        out.insert(id, path);
+                    }
+                    Some(_) => report.damage(path, "isn't in the directory its id starts with"),
+                    None if name.starts_with(".tmp-") => {
+                        report.note(path, "was left by a write that a crash cut");
+                    }
+                    None => report.note(path, "isn't an object"),
+                }
+            }
+        }
+        out
+    }
+
+    /// The accounts there are directories for, the server's own first.
+    pub fn accounts(&self, report: &mut Report) -> Vec<Id> {
+        let mut out = Vec::new();
+        for name in self.list("accounts", report) {
+            match id_of(&name) {
+                Some(id) => out.push(id),
+                None => report.note(format!("accounts/{name}"), "isn't an account"),
+            }
+        }
+        out
+    }
+
+    /// What lies at the top, apart from what's read elsewhere.
+    fn top(&self, report: &mut Report) {
+        for name in self.list("", report) {
+            match name.as_str() {
+                "FORMAT" | "SPEC" | "recovery" | "recovery.2" | "keyring" | "keyring.2"
+                | "lock" | "accounts" | "index" => {}
+                // Some filesystems make one in every root.
+                "lost+found" => {}
+                _ if name.starts_with(".tmp-") => {
+                    report.note(name, "was left by a write that a crash cut");
+                }
+                _ => report.note(name, "isn't a volume's file"),
+            }
+        }
+        if !self.root.join("FORMAT").exists() {
+            report.damage("FORMAT", "is missing");
+        }
+    }
+}
+
+/// An account, as its journal and the server's have it.
+pub struct Account {
+    pub id: Id,
+    /// What the server's journal says of it.
+    pub info: Option<records::Account>,
+    pub mailboxes: BTreeMap<Id, Mailbox>,
+    /// By the object each is in.
+    pub messages: BTreeMap<Id, Vec<Message>>,
+    pub spares: BTreeMap<Id, Spare>,
+}
+
+/// An object that opened.
+pub struct Object {
+    pub id: Id,
+    pub opened: Opened,
+    /// Whether the journal names it, by this commitment (JRN.7).
+    pub named: bool,
+}
+
+/// Where what's read goes.
+pub trait Sink {
+    fn account(&mut self, account: &Account) -> Result<(), Error>;
+    fn object(&mut self, account: &Account, object: &Object) -> Result<(), Error>;
+    fn end(&mut self, account: &Account) -> Result<(), Error>;
+}
+
+/// For [`verify`], which only looks.
+struct Nowhere;
+
+impl Sink for Nowhere {
+    fn account(&mut self, _: &Account) -> Result<(), Error> {
+        Ok(())
+    }
+    fn object(&mut self, _: &Account, _: &Object) -> Result<(), Error> {
+        Ok(())
+    }
+    fn end(&mut self, _: &Account) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+/// Checks a whole volume and says everything that's wrong with it. Without a key, it checks the
+/// trailers (BAK.4), and that the two copies agree.
+pub fn verify(volume: &Path, key: Option<&Key>) -> Result<Report, Error> {
+    let files = Files::open(volume)?;
+    let mut report = Report::default();
+    let keys = key.and_then(|key| unlock(&files, key, &mut report));
+    if let Some(keys) = keys {
+        if let Some(Key::Root(_)) = key {
+            trailers::pair(&files, "recovery", &mut report);
+        }
+        walk(&files, &keys, &mut report, &mut Nowhere)?;
+    } else {
+        // What the key would have opened, its trailer still vouches for.
+        if key.is_none() {
+            trailers::pair(&files, "recovery", &mut report);
+            trailers::pair(&files, "keyring", &mut report);
+        }
+        files.top(&mut report);
+        trailers::accounts(&files, &mut report);
+    }
+    Ok(report)
+}
+
+/// Reads every account and every object, and hands them on.
+pub fn walk(
+    files: &Files,
+    keys: &Keys,
+    report: &mut Report,
+    sink: &mut impl Sink,
+) -> Result<(), Error> {
+    files.top(report);
+    let mut accounts = files.accounts(report);
+    // The server's own journal names the others, so it's read first. Its id sorts first.
+    if accounts.first() != Some(&SERVER) {
+        accounts.insert(0, SERVER);
+    }
+    let mut known = BTreeMap::new();
+    let mut positions = BTreeMap::new();
+    for id in &accounts {
+        let dir = format!("accounts/{}", hex::encode(id));
+        let place = format!("{dir}/journal");
+        if !files.is_dir(&dir) {
+            report.damage(&dir, "is missing");
+            continue;
+        }
+        let journal = journal::read(files, &dir, *id, keys, report);
+        journal.state.check(&place, report);
+        if *id == SERVER {
+            known = journal.state.accounts(&place, report);
+            positions = journal.state.positions(&place, report);
+        } else if let Some((commit, chain)) = positions.get(id) {
+            position(&journal, *commit, chain, &place, report);
+        }
+        let account = Account::new(*id, known.remove(id), &journal, &place, report);
+        sink.account(&account)?;
+        objects(files, &dir, &account, keys, report, sink)?;
+        sink.end(&account)?;
+    }
+    for id in known.keys() {
+        let dir = format!("accounts/{}", hex::encode(id));
+        report.damage(dir, "is missing, and the server's journal has this account");
+    }
+    Ok(())
+}
+
+/// Whether an account's journal still has what the server's journal says it had (JRN.11).
+fn position(journal: &Journal, commit: u64, chain: &Hash, place: &str, report: &mut Report) {
+    if commit > journal.last {
+        report.damage(
+            place,
+            format!(
+                "ends at commit {}, and the server's journal has seen commit {commit}",
+                journal.last
+            ),
+        );
+    } else if journal.chain.get(&commit).is_some_and(|c| c != chain) {
+        report.damage(
+            place,
+            format!("has another commit {commit} than the server's journal has seen"),
+        );
+    }
+}
+
+impl Account {
+    fn new(
+        id: Id,
+        info: Option<records::Account>,
+        journal: &Journal,
+        place: &str,
+        report: &mut Report,
+    ) -> Self {
+        if info.is_none() && id != SERVER {
+            report.note(
+                place,
+                "is of an account that the server's journal doesn't name",
+            );
+        }
+        let mut messages: BTreeMap<Id, Vec<Message>> = BTreeMap::new();
+        for message in journal.state.messages(place, report) {
+            messages.entry(message.object).or_default().push(message);
+        }
+        Self {
+            id,
+            info,
+            mailboxes: journal.state.mailboxes(place, report),
+            messages,
+            spares: journal.state.spares(place, report),
+        }
+    }
+
+    /// The commitments that the journal names an object by.
+    fn named(&self, object: &Id) -> impl Iterator<Item = &Hash> {
+        let messages = self.messages.get(object).into_iter().flatten();
+        let spare = self.spares.get(object).map(|s| &s.commitment);
+        messages.map(|m| &m.commitment).chain(spare)
+    }
+}
+
+fn objects(
+    files: &Files,
+    dir: &str,
+    account: &Account,
+    keys: &Keys,
+    report: &mut Report,
+    sink: &mut impl Sink,
+) -> Result<(), Error> {
+    let there = files.objects(dir, report);
+    for (id, path) in &there {
+        let Some(bytes) = files.read(path, report) else {
+            continue;
+        };
+        let place = Place {
+            purpose: Purpose::Object,
+            account: account.id,
+            id: Some(*id),
+        };
+        let mut whose = account.id;
+        let opened = open(&bytes, &place, |id| {
+            let key = keys.get(id)?;
+            whose = key.account;
+            Some(key.key.clone())
+        });
+        let opened = match opened {
+            Ok(opened) => opened,
+            Err(fault) => {
+                report.damage(path, fault.explain(&bytes));
+                continue;
+            }
+        };
+        if whose != account.id {
+            report.damage(path, "is sealed with another account's key");
+            continue;
+        }
+        for flaw in &opened.flaws {
+            report.damage(path, flaw.to_string());
+        }
+        for n in &opened.meta.unknown {
+            let what = format!("metadata field {n} is skipped: the schema doesn't number it");
+            report.note(path, what);
+        }
+        let commitments: BTreeSet<&Hash> = account.named(id).collect();
+        let named = commitments.contains(&opened.commitment);
+        if commitments.iter().any(|c| **c != opened.commitment) {
+            report.damage(
+                path,
+                "isn't the object its journal names: the commitment is another",
+            );
+        } else if !named {
+            report.note(
+                path,
+                "isn't named by the journal, as far as this reader can tell",
+            );
+        }
+        let sizes = account.messages.get(id).into_iter().flatten();
+        if named
+            && sizes
+                .into_iter()
+                .any(|m| m.size != opened.body.len() as u64)
+        {
+            report.damage(path, "hasn't the size its journal says");
+        }
+        let object = Object {
+            id: *id,
+            opened,
+            named,
+        };
+        sink.object(account, &object)?;
+    }
+    for (id, messages) in &account.messages {
+        if !there.contains_key(id) {
+            report.damage(
+                format!(
+                    "{dir}/objects/{}/{}",
+                    hex::encode(&id[..1]),
+                    hex::encode(id)
+                ),
+                format!("is missing: {} message(s) are lost", messages.len()),
+            );
+        }
+    }
+    for (id, spare) in &account.spares {
+        if !there.contains_key(id) && !spare.expired && !account.messages.contains_key(id) {
+            report.damage(
+                format!(
+                    "{dir}/objects/{}/{}",
+                    hex::encode(&id[..1]),
+                    hex::encode(id)
+                ),
+                "is missing, and the journal still has it as an upload",
+            );
+        }
+    }
+    Ok(())
+}
