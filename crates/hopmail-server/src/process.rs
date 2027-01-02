@@ -9,7 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use hopmail_core::config::TelemetryConfig;
 use hopmail_core::telemetry::kind;
-use hopmail_model::{Store, VolumeStatus};
+use hopmail_model::{Parsers, Store, VolumeStatus};
 use tokio::signal::unix::SignalKind;
 use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinSet;
@@ -99,13 +99,25 @@ pub async fn run(
     listener: Option<OwnedFd>,
     channel: Channel,
 ) -> Result<(), String> {
+    let store = |settings, parsers| async move { crate::backend::store(&settings, parsers).await };
+    run_with(role, settings, listener, channel, store).await
+}
+
+/// [`run`], with a store that `open` opens.
+pub(crate) async fn run_with<O: Future<Output = Opened>>(
+    role: Role,
+    settings: Settings,
+    listener: Option<OwnedFd>,
+    channel: Channel,
+    open: impl FnOnce(StoreSettings, Arc<dyn Parsers>) -> O,
+) -> Result<(), String> {
     let channel = Arc::new(channel);
     // In a set, so that it ends with this future, however that ends.
     let mut reporting = JoinSet::new();
     reporting.spawn(report(channel.clone()));
     let max = settings.max_message;
     let done = match settings.own {
-        Own::Store(own) => run_store(own, max, &channel).await,
+        Own::Store(own) => run_store(own, max, &channel, open).await,
         Own::Parse => run_parse(max, &channel).await,
         Own::Front(own) => match listener {
             Some(listener) => run_front(role, own, max, listener, &channel).await,
@@ -188,22 +200,25 @@ impl Source for Supervised {
     }
 }
 
-async fn run_store(
+type Opened = Result<Arc<dyn Store>, String>;
+
+async fn run_store<O: Future<Output = Opened>>(
     settings: StoreSettings,
     max_message: u64,
     channel: &Arc<Channel>,
+    open: impl FnOnce(StoreSettings, Arc<dyn Parsers>) -> O,
 ) -> Result<(), String> {
     let source = Supervised::new(channel.clone());
     let parsers = Arc::new(Processes::new(source.clone(), max_message));
     let (opened, store) = watch::channel::<Option<Arc<dyn Store>>>(None);
     // On its own, since it may need parsers, which come through the loop below.
     let opening = async {
-        let opened_store = crate::backend::store(&settings, parsers).await;
-        let store = match opened_store {
+        let first_start = settings.first_start;
+        let store = match open(settings, parsers).await {
             Ok(store) => store,
             Err(e) => return tell(channel, Up::Refuse(e)).await,
         };
-        if !settings.first_start {
+        if !first_start {
             match store.volume().await {
                 Ok(VolumeStatus::Ready) => {}
                 Ok(_) => return tell(channel, Up::Refuse(NOT_READY.to_owned())).await,

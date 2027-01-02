@@ -358,6 +358,13 @@ impl Supervisor {
                 if self.one(role).is_none() || (role == Role::Parse && self.spare.is_none()) {
                     self.start(role);
                 }
+                if role == Role::Parse {
+                    let waiting = self.members.iter().filter(|(_, m)| m.wants > 0);
+                    let waiting: Vec<_> = waiting.map(|(id, _)| *id).collect();
+                    for id in waiting {
+                        self.give_parsers(id);
+                    }
+                }
             }
         }
     }
@@ -562,10 +569,13 @@ async fn mind(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering::SeqCst;
 
     use hopmail_core::config::LogFormat;
+    use hopmail_model::memory::MemoryStore;
     use hopmail_model::{Accounts as _, Delivery as _, Parsers as _, Volumes as _};
     use prometheus_client::registry::Registry;
 
@@ -579,7 +589,7 @@ mod tests {
     const MESSAGE: u64 = 1 << 20;
 
     /// A "process" that is a task.
-    struct Task(Option<tokio::task::JoinHandle<Result<(), String>>>);
+    pub(crate) struct Task(pub Option<tokio::task::JoinHandle<Result<(), String>>>);
 
     #[async_trait]
     impl Process for Task {
@@ -623,7 +633,11 @@ mod tests {
         /// Front ends don't stop when told to.
         deaf: bool,
         /// Ends each store before it does anything.
-        broken: std::sync::atomic::AtomicBool,
+        broken: AtomicBool,
+        /// No parser can be started.
+        no_parsers: AtomicBool,
+        /// The volume's recovery key was never typed back.
+        unconfirmed: AtomicBool,
     }
 
     async fn fake_front(
@@ -680,7 +694,11 @@ mod tests {
 
     impl Launch for Fakes {
         fn launch(&self, role: Role, channel: OwnedFd) -> io::Result<Box<dyn Process>> {
-            let broken = self.broken.load(std::sync::atomic::Ordering::SeqCst);
+            let broken = self.broken.load(SeqCst);
+            let unconfirmed = self.unconfirmed.load(SeqCst);
+            if role == Role::Parse && self.no_parsers.load(SeqCst) {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
             let given = self.given.clone();
             let deaf = self.deaf;
             let task = tokio::spawn(async move {
@@ -694,6 +712,14 @@ mod tests {
                 let Some((Down::Start(settings), _)) = channel.receive().await.unwrap() else {
                     return Ok(());
                 };
+                if unconfirmed {
+                    let open = |_, parsers| async {
+                        let store = MemoryStore::new(parsers);
+                        store.create_volume().await.unwrap();
+                        Ok(Arc::new(store) as Arc<dyn hopmail_model::Store>)
+                    };
+                    return process::run_with(role, *settings, None, channel, open).await;
+                }
                 process::run(role, *settings, None, channel).await
             });
             let mut launched = self.launched.lock().unwrap();
@@ -760,6 +786,8 @@ mod tests {
             launched: Mutex::default(),
             deaf,
             broken: broken.into(),
+            no_parsers: false.into(),
+            unconfirmed: false.into(),
         });
         let mut registry = Registry::default();
         let readiness = Readiness::default();
@@ -857,6 +885,32 @@ mod tests {
         server.everyone(|g| matches!(g, Given::Reload)).await;
     }
 
+    /// KEY.5: the server ends, saying what to do, and nobody could connect meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn a_volume_that_was_never_confirmed_is_not_served() {
+        let server = start(false, false, false);
+        server.fakes.unconfirmed.store(true, SeqCst);
+        let ended = tokio::time::timeout(Duration::from_secs(60), server.done).await;
+        let ended = ended.expect("it doesn't run").unwrap();
+        assert_eq!(ended, Err(process::NOT_READY.to_owned()));
+        let launched = server.fakes.launched.lock().unwrap();
+        assert!(launched.iter().all(|(role, _)| role.access().is_none()));
+    }
+
+    /// Well before whoever asked gives up.
+    #[tokio::test(start_paused = true)]
+    async fn whoever_waits_for_a_parser_is_served_once_one_can_be_started() {
+        let mut server = start(false, false, false);
+        server.fakes.no_parsers.store(true, SeqCst);
+        server.everyone(|g| matches!(g, Given::Started)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(server.launched(Role::Parse), 0);
+        server.fakes.no_parsers.store(false, SeqCst);
+        let served = server.everyone(|g| matches!(g, Given::Parser));
+        let served = tokio::time::timeout(Duration::from_secs(30), served).await;
+        assert!(served.is_ok());
+    }
+
     /// KEY.5.
     #[tokio::test(start_paused = true)]
     async fn front_ends_wait_for_the_volume() {
@@ -936,8 +990,7 @@ mod tests {
         assert_eq!(server.launched(Role::Store), first_minute + 10);
         assert_eq!(server.launched(Role::Imap), 0, "nothing without a store");
         assert!(server.readiness.check().is_err());
-        let fine = std::sync::atomic::Ordering::SeqCst;
-        server.fakes.broken.store(false, fine);
+        server.fakes.broken.store(false, SeqCst);
         server.ready().await;
     }
 

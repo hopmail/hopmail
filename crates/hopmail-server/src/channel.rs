@@ -178,15 +178,13 @@ impl Channel {
     /// The next message, and the socket that came with it. `None` once the other side is gone.
     /// Dropping the future loses nothing.
     pub async fn receive<T: DeserializeOwned>(&self) -> io::Result<Option<(T, Option<OwnedFd>)>> {
-        let received = self
-            .0
-            .async_io(Interest::READABLE, || receive(&self.0))
-            .await;
-        match received {
-            // It died with a message of ours unread.
-            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => Ok(None),
+        let received = || match receive(&self.0) {
+            // It died with a message of ours unread. That's said once, and before what it sent last,
+            // which is still there to read.
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => receive(&self.0),
             other => other,
-        }
+        };
+        self.0.async_io(Interest::READABLE, received).await
     }
 }
 
@@ -218,6 +216,22 @@ mod tests {
         assert!(matches!(message, Down::Stop) && with.is_none());
         drop(a);
         assert!(b.receive::<Down>().await.unwrap().is_none());
+    }
+
+    /// A front end that fails at its start has the store's socket waiting for it.
+    #[tokio::test]
+    async fn last_words_are_heard_from_who_left_a_message_unread() {
+        let (a, b) = pair().unwrap();
+        let (a, b) = (Channel::new(a).unwrap(), Channel::new(b).unwrap());
+        a.send(&Down::Store, None).await.unwrap();
+        b.send(&Up::Ready, None).await.unwrap();
+        b.send(&Up::Failed("TLS".into()), None).await.unwrap();
+        drop(b);
+        let (first, _) = a.receive::<Up>().await.unwrap().unwrap();
+        assert!(matches!(first, Up::Ready));
+        let (last, _) = a.receive::<Up>().await.unwrap().unwrap();
+        assert!(matches!(last, Up::Failed(why) if why == "TLS"));
+        assert!(a.receive::<Up>().await.unwrap().is_none());
     }
 
     #[tokio::test]

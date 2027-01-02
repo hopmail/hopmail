@@ -239,7 +239,168 @@ pub async fn init(
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    use async_trait::async_trait;
+
     use super::*;
+    use crate::first_start::tests::{Does, person};
+    use crate::process;
+    use crate::supervisor::tests::Task;
+    use crate::supervisor::{Exit, Process};
+
+    /// What the store that's launched does.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Kind {
+        Works,
+        Refuses,
+        Fails,
+        Ends,
+        SaysNothing,
+        NeverStops,
+    }
+
+    struct One {
+        does: Kind,
+        launched: Mutex<Vec<Role>>,
+        ended: Arc<AtomicUsize>,
+        killed: Arc<AtomicUsize>,
+    }
+
+    /// A task, and how it came to its end.
+    struct Watched(Task, Arc<AtomicUsize>, Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl Process for Watched {
+        async fn wait(&mut self) -> Exit {
+            let exit = self.0.wait().await;
+            self.1.fetch_add(1, SeqCst);
+            exit
+        }
+        fn kill(&mut self) {
+            self.2.fetch_add(1, SeqCst);
+            self.0.kill();
+        }
+    }
+
+    impl Launch for One {
+        fn launch(&self, role: Role, channel: OwnedFd) -> io::Result<Box<dyn Process>> {
+            self.launched.lock().unwrap().push(role);
+            let does = self.does;
+            let task = tokio::spawn(async move {
+                let channel = Channel::new(channel).unwrap();
+                let Some((Down::Start(settings), _)) = channel.receive().await.unwrap() else {
+                    panic!("the settings come first");
+                };
+                let up = match does {
+                    Kind::Works => {
+                        return process::run(role, *settings, None, channel).await;
+                    }
+                    Kind::NeverStops => {
+                        let _ = process::run(role, *settings, None, channel).await;
+                        return std::future::pending().await;
+                    }
+                    Kind::SaysNothing => return std::future::pending().await,
+                    Kind::Ends => return Ok(()),
+                    Kind::Refuses => Up::Refuse("the disk is full".into()),
+                    Kind::Fails => Up::Failed("no such key".into()),
+                };
+                channel.send(&up, None).await.unwrap();
+                Ok(())
+            });
+            let (ended, killed) = (self.ended.clone(), self.killed.clone());
+            Ok(Box::new(Watched(Task(Some(task)), ended, killed)))
+        }
+    }
+
+    struct Tried {
+        ended: Result<(), String>,
+        launched: Vec<Role>,
+        finished: usize,
+        killed: usize,
+        took: Duration,
+    }
+
+    fn config(directory: &Path) -> Config {
+        let at = |path: &str| directory.join(path).display().to_string();
+        let text = format!(
+            "[server]\nhostname = \"mail.example.org\"\ndomains = [\"example.org\"]\n\
+             volume = \"{}\"\nroot_key = \"{}\"\ncontrol = \"{}\"\n\
+             tls = {{ cert = \"/tls/c.pem\", key = \"/tls/k.pem\" }}\nimap = {{}}",
+            at("volume"),
+            at("keys/root.key"),
+            at("run/server.sock"),
+        );
+        Config::parse(&text).unwrap()
+    }
+
+    async fn try_init(config: &Config, does: Kind, person_does: Vec<Does>) -> Tried {
+        let launch = One {
+            does,
+            launched: Mutex::default(),
+            ended: Arc::default(),
+            killed: Arc::default(),
+        };
+        let began = tokio::time::Instant::now();
+        let ended = init(config, 0, &launch, &mut person(person_does)).await;
+        Tried {
+            ended,
+            launched: launch.launched.into_inner().unwrap(),
+            finished: launch.ended.load(SeqCst),
+            killed: launch.killed.load(SeqCst),
+            took: began.elapsed(),
+        }
+    }
+
+    /// KEY.5.
+    #[tokio::test(start_paused = true)]
+    async fn init_makes_the_volume_in_a_store_of_its_own_and_stops_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let typed = || vec![Does::PressesEnter, Does::TypesIt];
+        let tried = try_init(&config, Kind::Works, typed()).await;
+        assert_eq!(tried.ended, Ok(()));
+        assert_eq!(tried.launched, [Role::Store]);
+        assert_eq!((tried.finished, tried.killed), (1, 0));
+
+        // Whoever leaves hears so, and the store stops all the same.
+        let tried = try_init(&config, Kind::Works, vec![Does::PressesEnter]).await;
+        assert!(tried.ended.unwrap_err().contains("wasn't typed back"));
+        assert_eq!((tried.finished, tried.killed), (1, 0));
+
+        let tried = try_init(&config, Kind::NeverStops, typed()).await;
+        assert_eq!(tried.ended, Ok(()));
+        assert_eq!((tried.finished, tried.killed), (0, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn init_says_why_the_store_does_not_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        for (does, why) in [
+            (Kind::Refuses, "the disk is full"),
+            (Kind::Fails, "no such key"),
+            (Kind::Ends, "the store's process ended"),
+        ] {
+            let tried = try_init(&config, does, vec![]).await;
+            assert_eq!(tried.ended, Err(why.to_owned()));
+            assert!(tried.took < UP);
+        }
+        let tried = try_init(&config, Kind::SaysNothing, vec![]).await;
+        assert_eq!(tried.ended, Err("the store doesn't start".to_owned()));
+        assert!(tried.took >= UP);
+    }
+
+    #[tokio::test]
+    async fn init_leaves_a_running_server_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let _control = Control::bind(&config.control).await.unwrap();
+        let tried = try_init(&config, Kind::Works, vec![]).await;
+        assert!(tried.ended.unwrap_err().contains("is running"));
+        assert_eq!(tried.launched, []);
+    }
 
     #[tokio::test]
     async fn the_control_socket_is_its_owners() {

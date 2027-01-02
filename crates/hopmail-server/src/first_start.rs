@@ -112,7 +112,7 @@ pub async fn converse(volumes: &dyn Volumes, terminal: &mut dyn Terminal) -> Res
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::VecDeque;
     use std::sync::Arc;
 
@@ -121,14 +121,14 @@ mod tests {
     use super::*;
 
     /// What a person does when asked.
-    enum Does {
+    pub(crate) enum Does {
         PressesEnter,
         TypesIt,
         Types(String),
     }
 
     #[derive(Default)]
-    struct Person {
+    pub(crate) struct Person {
         does: VecDeque<Does>,
         screen: Vec<String>,
         /// What was on the screen when it was cleared.
@@ -157,7 +157,7 @@ mod tests {
         }
     }
 
-    fn person(does: impl IntoIterator<Item = Does>) -> Person {
+    pub(crate) fn person(does: impl IntoIterator<Item = Does>) -> Person {
         Person {
             does: does.into_iter().collect(),
             ..Person::default()
