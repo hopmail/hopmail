@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use hopmail_core::secret::SecretVec;
-use hopmail_model::{Ended, Error, Mail, Result, Session, SignIn, Store};
+use hopmail_model::{AccountId, Ended, Error, Mail, Result, Session, SignIn, Store};
 use serde::Serialize;
 
 use super::{Access, Request, SPEAKS, SessionId, SessionRequest};
@@ -14,6 +14,10 @@ use crate::wire::{self, Service, Stream, WireError, encode};
 
 /// Sessions one peer may have open.
 const SESSIONS: usize = 1 << 16;
+
+/// Sessions of one account that one peer may have open: a few devices with a few connections each.
+/// One that loops doesn't take everybody's connections. `docs/mail/access.md` publishes it.
+const PER_ACCOUNT: usize = 32;
 
 /// The longest answer but for an object's bytes and what's short: a list of everything.
 const LIST: usize = 16 << 20;
@@ -56,8 +60,14 @@ pub(super) async fn serve_parts<S: Stream>(
 struct Peer {
     parts: Parts,
     access: Access,
-    sessions: Mutex<HashMap<SessionId, Arc<dyn Session>>>,
+    sessions: Mutex<HashMap<SessionId, Open>>,
     next: AtomicU64,
+}
+
+/// A session, and whose it is.
+struct Open {
+    account: AccountId,
+    session: Arc<dyn Session>,
 }
 
 /// What the peer wasn't given.
@@ -66,19 +76,29 @@ fn refuse() -> SecretVec {
 }
 
 impl Peer {
-    fn sessions(&self) -> MutexGuard<'_, HashMap<SessionId, Arc<dyn Session>>> {
+    fn sessions(&self) -> MutexGuard<'_, HashMap<SessionId, Open>> {
         // Nothing here panics while holding it.
         let sessions = self.sessions.lock();
         sessions.unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn open(&self, session: Arc<dyn Session>) -> Result<SessionId> {
+    fn session(&self, id: SessionId) -> Option<Arc<dyn Session>> {
+        self.sessions().get(&id).map(|open| open.session.clone())
+    }
+
+    async fn open(&self, session: Arc<dyn Session>) -> Result<SessionId> {
+        let account = session.profile().await?.account;
         let mut sessions = self.sessions();
         if sessions.len() >= SESSIONS {
             return Err(Error::Unavailable);
         }
+        let own = sessions.values().filter(|open| open.account == account);
+        if own.count() >= PER_ACCOUNT {
+            let max = PER_ACCOUNT as u64;
+            return Err(Error::TooLarge { max });
+        }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        sessions.insert(id, session);
+        sessions.insert(id, Open { account, session });
         Ok(id)
     }
 
@@ -151,7 +171,7 @@ impl Service for Peer {
             | Request::SignOut(_)
             | Request::In(_, R::Ended | R::State | R::Changed(_) | R::Upload(..) | R::Info(_)) => 0,
             Request::In(id, R::Read(object, range)) => {
-                let session = self.sessions().get(id).cloned();
+                let session = self.session(*id);
                 let Some(session) = session else { return 0 };
                 // Without one there's nothing to read either.
                 let Ok(info) = session.objects().info(*object).await else {
@@ -211,14 +231,18 @@ impl Service for Peer {
             {
                 let sign_in = &self.parts.sign_in;
                 let session = sign_in.sign_in(&credential, protocol, &client).await;
-                encode(&session.and_then(|s| self.open(s)))
+                let opened = match session {
+                    Ok(session) => self.open(session).await,
+                    Err(e) => Err(e),
+                };
+                encode(&opened)
             }
             Request::SignOut(id) => {
                 self.sessions().remove(&id);
                 encode(&Ok::<_, Error>(()))
             }
             Request::In(id, request) => {
-                let session = self.sessions().get(&id).cloned();
+                let session = self.session(id);
                 match session {
                     Some(session) => in_session(&*session, request).await,
                     None => encode(&Err::<(), _>(Error::SessionEnded(Ended::Closed))),
@@ -267,11 +291,42 @@ async fn in_session(session: &dyn Session, request: SessionRequest) -> SecretVec
 
 #[cfg(test)]
 mod tests {
-    use hopmail_model::contract::Desk;
+    use hopmail_model::contract::{Desk, person};
     use hopmail_model::memory::{FakeParser, MemoryStore};
-    use hopmail_model::{ByteRange, ObjectId, WriteId};
+    use hopmail_model::{ByteRange, ObjectId, Protocol, WriteId};
 
     use super::*;
+
+    fn peer(store: &Arc<dyn Store>) -> Peer {
+        Peer {
+            parts: Parts {
+                sign_in: store.clone(),
+                store: store.clone(),
+            },
+            access: Access::sign_in([Protocol::Mail]),
+            sessions: Mutex::default(),
+            next: AtomicU64::new(1),
+        }
+    }
+
+    #[tokio::test]
+    async fn one_account_takes_only_its_share_of_the_sessions() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new(Arc::new(FakeParser)));
+        let desk = Desk::new(store.clone()).await;
+        let bob = person(&*store, "bob").await;
+        let other = bob.sign_in(&*store, Protocol::Mail).await;
+        let peer = peer(&store);
+        let mut open = Vec::new();
+        for _ in 0..PER_ACCOUNT {
+            open.push(peer.open(desk.session.clone()).await.unwrap());
+        }
+        let max = PER_ACCOUNT as u64;
+        let one_more = peer.open(desk.session.clone()).await;
+        assert_eq!(one_more, Err(Error::TooLarge { max }));
+        assert!(peer.open(other).await.is_ok(), "the others don't notice");
+        peer.answer(Request::SignOut(open[0])).await;
+        assert!(peer.open(desk.session.clone()).await.is_ok());
+    }
 
     /// As many unread answers as fit are as much memory as they are long, so a read says its length
     /// first.
@@ -283,16 +338,8 @@ mod tests {
         let bytes = vec![7; SIZE].into();
         let uploaded = desk.session.objects().upload(WriteId::random(), bytes);
         let object = uploaded.await.unwrap().id;
-        let peer = Peer {
-            parts: Parts {
-                sign_in: store.clone(),
-                store,
-            },
-            access: Access::sign_in([hopmail_model::Protocol::Mail]),
-            sessions: Mutex::default(),
-            next: AtomicU64::new(1),
-        };
-        let session = peer.open(desk.session.clone()).unwrap();
+        let peer = peer(&store);
+        let session = peer.open(desk.session.clone()).await.unwrap();
         let read = |object: ObjectId, start, len| {
             Request::In(
                 session,

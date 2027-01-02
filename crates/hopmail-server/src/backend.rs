@@ -1,13 +1,10 @@
-//! Which store and which parser stand behind the contract.
-//!
-//! Until `hopmail-store` and `hopmail-parse` are built, both are the ones in memory from
-//! `hopmail-model`. Each of them is one function here, and nothing else names them.
+//! Which store and which parser stand behind the contract. Nothing else here names them.
 
 use std::sync::Arc;
 
-use hopmail_core::telemetry::kind;
-use hopmail_model::memory::{FakeParser, MemoryStore};
-use hopmail_model::{Parser, Parsers, Store, Volumes as _};
+use hopmail_model::{Parser, Parsers};
+use hopmail_parse::MessageReader;
+use hopmail_store::VolumeStore;
 
 use crate::role::StoreSettings;
 
@@ -15,26 +12,19 @@ use crate::role::StoreSettings;
 pub async fn store(
     settings: &StoreSettings,
     parsers: Arc<dyn Parsers>,
-) -> Result<Arc<dyn Store>, String> {
-    let store = MemoryStore::new(parsers);
-    if !settings.first_start {
-        // What a first start made in memory went with its process. There are no keys to lose here,
-        // so an empty volume is made ready each time, rather than never serving anything.
-        let made = async {
-            let key = store.create_volume().await?;
-            store.confirm_recovery_key(&key).await
-        };
-        made.await.map_err(|e| e.to_string())?;
-        crate::metrics::count(kind::LOST);
-        tracing::warn!(
-            kind = kind::LOST,
-            "this build keeps everything in memory: accounts and mail are gone when it stops"
-        );
+) -> Result<VolumeStore, String> {
+    if !settings.volume.is_dir() {
+        let volume = settings.volume.display();
+        return Err(format!(
+            "there's no volume at {volume}: mount it, or make one with `hopmail-server init`"
+        ));
     }
-    Ok(Arc::new(store))
+    let settings = hopmail_store::Settings::new(&settings.volume, &settings.root_key);
+    let opened = VolumeStore::open(settings, parsers).await;
+    opened.map_err(|e| e.to_string())
 }
 
 /// What reads messages, inside a parser's process.
 pub fn parser() -> Arc<dyn Parser> {
-    Arc::new(FakeParser)
+    Arc::new(MessageReader::new())
 }

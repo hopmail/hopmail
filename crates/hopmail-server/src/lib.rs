@@ -13,7 +13,7 @@
 //! | [`sandbox`] | What each role may touch |
 //! | [`front`], [`tls`] | Connections from outside |
 //! | [`backend`] | Which store and which parser it all runs on |
-//! | [`first_start`], [`admin`] | What a person does on the command line |
+//! | [`cli`], [`first_start`], [`admin`] | What a person does on the command line |
 
 #[cfg(not(target_os = "linux"))]
 compile_error!("hopmail-server needs Linux: its sandbox is Landlock and seccomp (ARC.14)");
@@ -21,6 +21,7 @@ compile_error!("hopmail-server needs Linux: its sandbox is Landlock and seccomp 
 pub mod admin;
 pub mod backend;
 pub mod channel;
+pub mod cli;
 pub mod config;
 pub mod first_start;
 pub mod front;
