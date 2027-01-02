@@ -36,13 +36,21 @@ segment i       = AES-256-GCM(seal_key, nonce(i, final), plaintext, no associate
 final           = 1 for the last segment, else 0
 ```
 
-A reader checks, in order: magic, version, known values, commitment, each tag, that the last segment and only it is final, then the metadata against the file's name and place.
+A reader checks, in order: magic, version, known values, key id and commitment, each tag, that the last segment and only it is final, then the metadata against the file's name, place and purpose. Having read everything it also checks the padding, the trailer and the body's hash.
+
+To read only part of a body, it opens the segments the metadata is in, the last one, which settles the file's length, and those the part needs. A compressed body is read from its start.
 
 ## Inside
 
-`u32 metadata length ‖ metadata ‖ body ‖ zero padding`. Metadata is deterministic CBOR, [defined here](schema.md); unknown keys are kept and ignored. The body's length is in the metadata, and padding that isn't zero is an error.
+`u32 metadata length ‖ metadata ‖ body ‖ zero padding`. Metadata is deterministic CBOR, [defined here](schema.md); unknown keys are kept and ignored. The body's length is in the metadata. Padding that isn't zero, or is more or less than the rule below gives, is an error.
 
 With *L* the bytes before the padding, they are padded to max(3952, Padmé(*L*)), which makes the smallest file 4096 bytes. Padmé rounds *L* up to a multiple of 2^(*E* − *S*), where *E* = ⌊log₂ *L*⌋ and *S* = ⌊log₂ *E*⌋ + 1.
+
+The body is one zstd frame, or stored as it is where that isn't smaller or is smaller than 1⁄1024, and always in a keyring or recovery file ([KEY.6](keys.md#invariants)). A reader needs to allow no more than:
+
+| Metadata | Body | A body over its stored size | zstd window |
+| ---: | ---: | ---: | ---: |
+| 1 MiB | 1 GiB | 1024 times | [8 MiB](../../references/crypto/rfc9659.txt) |
 
 Mail bodies are the exact [RFC 5322](../../references/message/rfc5322.txt) bytes; calendars, [iCalendar](../calendar/model.md); contacts, [vCard](../contacts/model.md).
 
@@ -59,12 +67,12 @@ HPKE base mode, MLKEM1024-P384 · HKDF-SHA384 · AES-256-GCM, `info = header[0..
 
 | | | Because |
 | --- | --- | --- |
-| **STO.1** | A file is written once: temporary name, fsync, rename, fsync the directory and the parent of any directory just made. Never modified; only an open journal segment grows | Nothing to tear |
+| **STO.1** | A file is written once: temporary name, starting `.tmp-`, fsync, rename, fsync the directory and the parent of any directory just made, or found by a process that uses it for the first time. Never modified; only an open journal segment grows | Nothing to tear. What a crash leaves has a temporary name |
 | **STO.2** | Every file has its own key, from 256 fresh random bits of salt | Counter nonces can't repeat |
 | **STO.3** | No byte is released before its segment's tag verifies, and none counts as whole before the final one | Truncation is an error, not a short message |
 | **STO.4** | Names are random. Nothing outside the seal says whose, what or when | A listing tells little |
 | **STO.5** | Padded to at least 4 KiB, then by Padmé: at most 12% | Exact sizes identify messages |
-| **STO.6** | Compressed alone: one zstd frame per file, no dictionary | A shared context leaks one message through another's size, and a lost dictionary loses them all |
+| **STO.6** | Compressed alone, if at all: one zstd frame per file, no dictionary | A shared context leaks one message through another's size, and a lost dictionary loses them all |
 | **STO.7** | Never deduplicated | Equality is information |
 | **STO.8** | Filesystem times are never read, and never shown | Copies change them |
 | **STO.9** | The body's own hash is checked after decompression | Catches our bugs, not just the disk's |
