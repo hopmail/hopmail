@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use hopmail_model::{
     Applied, Contents, MailChange, Mailbox, MailboxId, MailboxName, MailboxUpdate, NewMailbox,
-    Refusal, Role,
+    OnRefusal, Refusal, Role,
 };
 use serde_json::{Map, Value, json};
 
@@ -145,6 +145,12 @@ impl Spot {
         }
     }
 
+    /// Whether it has the name that's kept for the inbox.
+    fn is_reserved(&self) -> bool {
+        let inbox = self.name.eq_ignore_ascii_case("inbox");
+        inbox && self.parent.is_none() && self.role != Some(Role::Inbox)
+    }
+
     fn clashes(&self, other: &Self) -> bool {
         (self.parent == other.parent && self.name == other.name)
             || (self.role.is_some() && self.role == other.role)
@@ -179,7 +185,7 @@ fn is_valid(spots: &Spots) -> bool {
         let alone = spots
             .iter()
             .all(|(other, s)| id == other || !s.clashes(spot));
-        alone && depth(spots, *id).is_some()
+        alone && !spot.is_reserved() && depth(spots, *id).is_some()
     })
 }
 
@@ -191,6 +197,14 @@ struct Planner<'a, 'c> {
     spots: Spots,
     /// The ids for what's to be made, by creation id.
     new: &'a BTreeMap<String, MailboxId>,
+    /// What the store has refused already, in a write that was then not made.
+    given_up: &'a BTreeMap<For, Failure>,
+    /// Whether what's read is still so when it's written.
+    sure: bool,
+    /// Whether a mailbox may step aside for others.
+    may_step: bool,
+    /// Whether one has. If then a change is refused, none may be made: nobody is to be left aside.
+    stepped: bool,
     plan: Plan,
 }
 
@@ -232,6 +246,9 @@ impl Planner<'_, '_> {
     fn creates(&mut self) {
         let mut waiting = Vec::new();
         for (creation, mailbox) in &self.set.create {
+            if self.given_up.contains_key(&For::Create(creation.clone())) {
+                continue;
+            }
             match self.create(self.new[creation], mailbox.clone()) {
                 Ok(new) => waiting.push((creation.clone(), new)),
                 Err(why) => self
@@ -326,6 +343,9 @@ impl Planner<'_, '_> {
     fn updates(&mut self) {
         let mut waiting: Vec<(String, MailboxUpdate)> = Vec::new();
         for (id, patch) in &self.set.update {
+            if self.given_up.contains_key(&For::Update(id.clone())) {
+                continue;
+            }
             let known = self.call.id(id).and_then(|id| self.now.get(&id));
             let update = match known {
                 None => Err(Failure::new("notFound")),
@@ -343,7 +363,7 @@ impl Planner<'_, '_> {
                 *spot = spot.after(update);
             }
         }
-        let valid = is_valid(&after);
+        let valid = self.may_step && is_valid(&after);
         while !waiting.is_empty() {
             let blocker = |update: &MailboxUpdate| {
                 let wanted = self.spots[&update.id].after(update);
@@ -364,6 +384,7 @@ impl Planner<'_, '_> {
                 && let Some(first) = waiting.iter().find_map(|(_, update)| blocker(update))
             {
                 // They wait for each other, so one steps aside.
+                self.stepped = true;
                 let mut aside = MailboxUpdate::new(first);
                 aside.name = MailboxId::random().to_string().parse().ok();
                 aside.role = self.spots[&first].role.map(|_| None);
@@ -393,6 +414,9 @@ impl Planner<'_, '_> {
         let mut all = Vec::new();
         let mut seen = BTreeSet::new();
         for id in &self.set.destroy {
+            if self.given_up.contains_key(&For::Destroy(id.clone())) {
+                continue;
+            }
             let known = self.call.id(id).filter(|id| self.now.contains_key(id));
             match known {
                 Some(mailbox) if seen.insert(mailbox) => all.push((id.clone(), mailbox)),
@@ -407,7 +431,8 @@ impl Planner<'_, '_> {
         for (id, mailbox) in all {
             // For JMAP there's nothing in it if IMAP has marked everything deleted.
             let empty = self.now[&mailbox].counts.emails == 0;
-            let contents = if take_out || empty {
+            // Mail may have come since, unless the write is refused then.
+            let contents = if take_out || (empty && self.sure) {
                 Contents::TakeOut
             } else {
                 Contents::Refuse
@@ -460,6 +485,7 @@ pub(crate) async fn set(call: &mut Call<'_>, mut args: Args) -> Answer {
         .map(|c| (c.clone(), MailboxId::random()))
         .collect();
     let mut tries = Tries::new();
+    let (mut given_up, mut may_step) = (BTreeMap::new(), true);
     loop {
         tries
             .next(call, Kind::Mailbox, set.if_in_state.as_deref())
@@ -471,16 +497,43 @@ pub(crate) async fn set(call: &mut Call<'_>, mut args: Args) -> Answer {
             spots: now.iter().map(|m| (m.id, Spot::of(m))).collect(),
             now: now.into_iter().map(|m| (m.id, m)).collect(),
             new: &new,
+            given_up: &given_up,
+            sure: tries.is_sure(),
+            may_step,
+            stepped: false,
             plan: Plan::default(),
         };
         planner.creates();
         planner.updates();
         planner.destroys(take_out);
         let changes = std::mem::take(&mut planner.plan.changes);
-        let Some((states, answers)) = tries.write(call, &changes).await? else {
+        let on_refusal = if planner.stepped {
+            OnRefusal::MakeNone
+        } else {
+            OnRefusal::MakeTheRest
+        };
+        let Some((states, answers)) = tries.write(call, &changes, on_refusal).await? else {
             continue;
         };
+        if planner.stepped && answers.iter().any(Result::is_err) {
+            // Nothing was written. Plan anew without what was refused, or if that was only the
+            // step aside, without one.
+            let refused = changes
+                .iter()
+                .zip(answers)
+                .filter_map(|((what, change), answer)| {
+                    let why = answer.err().filter(|why| *why != Refusal::Abandoned)?;
+                    (*what != For::Nothing).then(|| (what.clone(), planner.refused(change, why)))
+                });
+            let refused: Vec<_> = refused.collect();
+            may_step = !refused.is_empty();
+            given_up.extend(refused);
+            continue;
+        }
         let mut outcome = std::mem::take(&mut planner.plan.outcome);
+        for (what, why) in &given_up {
+            outcome.refuse(what.clone(), why);
+        }
         let mut made = Vec::new();
         for ((what, change), answer) in changes.iter().zip(answers) {
             let applied = match answer {

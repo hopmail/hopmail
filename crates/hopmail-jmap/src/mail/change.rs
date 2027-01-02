@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use hopmail_model::{
     Applied, HeaderForm, HeaderValue, Keyword, MailChange, MailboxId, Message, MessageId,
-    MessageUpdate, NewMessage, ObjectId, Outcome, Parsed, Plaintext, Problem, Refusal, SetChange,
-    Time,
+    MessageUpdate, NewMessage, ObjectId, OnRefusal, Outcome, Parsed, Plaintext, Problem, Refusal,
+    SetChange, Time,
 };
 use serde_json::{Map, Value, json};
 
@@ -407,7 +407,7 @@ pub(crate) async fn set(call: &mut Call<'_>, mut args: Args) -> Answer {
             }
         }
         all.extend(changes);
-        if let Some((states, answers)) = tries.write(call, &all).await? {
+        if let Some((states, answers)) = tries.write(call, &all, OnRefusal::MakeTheRest).await? {
             note(call, &mut outcome, &all, answers);
             return outcome.answer(call, &states);
         }
@@ -491,7 +491,7 @@ pub(crate) async fn import(call: &mut Call<'_>, mut args: Args) -> Answer {
                 Err(why) => done.refuse(what, why),
             }
         }
-        if let Some((states, answers)) = tries.write(call, &all).await? {
+        if let Some((states, answers)) = tries.write(call, &all, OnRefusal::MakeTheRest).await? {
             note(call, &mut done, &all, answers);
             let mut answer = done.answer(call, &states)?;
             answer.retain(|name, _| !name.contains("pdated") && !name.contains("estroyed"));

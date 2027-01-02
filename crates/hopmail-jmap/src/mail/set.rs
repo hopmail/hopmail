@@ -1,6 +1,6 @@
 //! What the `set` methods share (RFC 8620 section 5.3): one call is one commit (FLO.6).
 
-use hopmail_model::{Applied, Error, MailChange, MailWrite, Refusal, State, Written};
+use hopmail_model::{Applied, Error, MailChange, MailWrite, OnRefusal, Refusal, State, Written};
 use serde_json::{Map, Value, json};
 
 use super::changes::{Kind, check_state};
@@ -45,7 +45,7 @@ impl Set {
 }
 
 /// Which record of the call a change is for.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum For {
     /// The one with this creation id.
     Create(String),
@@ -153,11 +153,17 @@ impl Tries {
         Ok(())
     }
 
+    /// Whether the write is made only if everything is still as it was read.
+    pub(crate) fn is_sure(&self) -> bool {
+        self.now.is_some()
+    }
+
     /// Makes the changes. `None` if something else was written in between: plan anew.
     pub(crate) async fn write(
         &self,
         call: &Call<'_>,
         changes: &[(For, MailChange)],
+        on_refusal: OnRefusal,
     ) -> Result<Option<((Value, State), Vec<Result<Applied, Refusal>>)>, Failure> {
         if changes.is_empty() {
             let now = match self.now {
@@ -169,6 +175,7 @@ impl Tries {
         let all = changes.iter().map(|(_, change)| change.clone());
         let mut write = MailWrite::new(all.collect());
         write.if_state = self.now;
+        write.on_refusal = on_refusal;
         match make(call, &write).await {
             Err(Error::Stale) if self.left > 0 => Ok(None),
             Err(Error::Stale) => Err(Failure::new("serverUnavailable")),

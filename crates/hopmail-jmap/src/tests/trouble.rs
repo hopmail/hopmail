@@ -9,9 +9,9 @@ use hopmail_model::contract::message;
 use hopmail_model::{
     ByteRange, Client, Commit, Credential, DeliveryFacts, Ended, Error, Filter, Listing, Mail,
     MailChange, MailChanges, MailWrite, MailboxId, Mailboxes, Message, MessageId, NewMailbox,
-    ObjectId, ObjectInfo, Objects, OnRefusal, Plaintext, Profile, Protocol, Query, QueryAnswer,
-    Refusal, Result, Role, Session, SignIn, Snippet, State, Summary, Thread, ThreadId, Uid,
-    WriteId, Written,
+    NewMessage, ObjectId, ObjectInfo, Objects, OnRefusal, Plaintext, Profile, Protocol, Query,
+    QueryAnswer, Refusal, Result, Role, Session, SignIn, Snippet, State, Summary, Thread, ThreadId,
+    Uid, WriteId, Written,
 };
 use hopmail_parse::MessageReader;
 use serde_json::json;
@@ -28,6 +28,8 @@ struct Trouble {
     lose: AtomicUsize,
     /// How many writes are still to come second.
     late: AtomicUsize,
+    /// What comes before the last of those. Otherwise a mailbox is made.
+    last: Mutex<Option<MailChange>>,
     writes: Mutex<Vec<WriteId>>,
     /// Refuses changes that the store itself would make.
     judge: Mutex<Option<Judge>>,
@@ -167,7 +169,11 @@ impl Mail for Troubled {
         let mail = self.session.mail()?;
         if Trouble::next(&self.trouble.late) {
             let name = WriteId::random().to_string().parse().unwrap();
-            let other = MailChange::CreateMailbox(NewMailbox::new(name));
+            let mut other = MailChange::CreateMailbox(NewMailbox::new(name));
+            if self.trouble.late.load(SeqCst) == 0 {
+                let last = self.trouble.last.lock().unwrap().take();
+                other = last.unwrap_or(other);
+            }
             mail.write(&MailWrite::new(vec![other])).await?;
         }
         let Some(refusals) = self.trouble.refusals(&write.changes) else {
@@ -368,4 +374,88 @@ async fn what_cannot_be_kept_is_refused_alone() {
         let set = setup.call("Blob/upload", args).await;
         assert_eq!(set["notCreated"]["a"]["type"], kind);
     }
+}
+
+/// Mail that comes while a mailbox is destroyed isn't destroyed with it unasked.
+#[tokio::test]
+async fn a_mailbox_is_kept_if_mail_comes_at_the_last_moment() {
+    let (setup, trouble) = troubled().await;
+    for late in [1, 7, 8] {
+        let work = setup.desk.make_mailbox(&format!("Work {late}")).await;
+        let object = setup.desk.upload(message(&["Subject: x"], "x")).await;
+        let new = NewMessage::new(object, work);
+        let id = new.id;
+        *trouble.last.lock().unwrap() = Some(MailChange::AddMessage(new));
+        trouble.late.store(late, SeqCst);
+        let work = work.to_string();
+        let args = json!({"destroy": [&work]});
+        let set = setup.call("Mailbox/set", args).await;
+        assert_eq!(
+            set["notDestroyed"][&work]["type"], "mailboxHasEmail",
+            "{late}"
+        );
+        assert!(setup.desk.find(id).await.is_some());
+    }
+}
+
+/// Mailboxes that swap go through names and roles made up on the way. Nobody is left there.
+#[tokio::test]
+async fn a_refusal_leaves_no_mailbox_halfway_through_a_swap() {
+    let (setup, trouble) = troubled().await;
+    let state = async || {
+        let all = setup.desk.mail().mailboxes().await.unwrap().mailboxes;
+        let mut all: Vec<_> = all
+            .into_iter()
+            .map(|m| (m.name.as_str().to_owned(), m.role))
+            .collect();
+        all.sort();
+        all
+    };
+    let before = state().await;
+    let archive = setup.desk.role(Role::Archive).await.to_string();
+    let sent = setup.desk.role(Role::Sent).await.to_string();
+    let swap = |name: &str| {
+        json!({
+            &archive: {"role": "sent", "name": name},
+            &sent: {"role": "archive"},
+        })
+    };
+    // A name that's kept for the inbox can be told before.
+    let args = json!({"update": swap("InBox")});
+    let set = setup.call("Mailbox/set", args).await;
+    assert_eq!(set["notUpdated"].as_object().unwrap().len(), 2);
+    assert_eq!(set["oldState"], set["newState"]);
+    assert_eq!(state().await, before);
+
+    // What only the store knows can't. The rest of the call is done all the same.
+    trouble.refuse(|change| match change {
+        MailChange::UpdateMailbox(update) => {
+            let name = update.name.as_ref()?;
+            (name.as_str() == "Full").then_some(Refusal::OverLimit)
+        }
+        _ => None,
+    });
+    let args = json!({"update": swap("Full"), "create": {"n": {"name": "New"}}});
+    let set = setup.call("Mailbox/set", args).await;
+    assert_eq!(set["notUpdated"][&archive]["type"], "overQuota");
+    assert_eq!(set["notUpdated"][&sent]["type"], "invalidProperties");
+    assert!(set["created"]["n"]["id"].is_string());
+    let mut with_new = before.clone();
+    with_new.push(("New".to_owned(), None));
+    with_new.sort();
+    assert_eq!(state().await, with_new);
+
+    // Nor is anything tried for ever if it's the step aside that's refused.
+    trouble.refuse(|change| match change {
+        MailChange::UpdateMailbox(update) => {
+            let name = update.name.as_ref()?;
+            (name.as_str().len() > 20).then_some(Refusal::OverLimit)
+        }
+        _ => None,
+    });
+    let set = setup
+        .call("Mailbox/set", json!({"update": swap("Else")}))
+        .await;
+    assert_eq!(set["notUpdated"].as_object().unwrap().len(), 2);
+    assert_eq!(state().await, with_new);
 }
