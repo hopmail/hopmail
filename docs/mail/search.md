@@ -34,9 +34,9 @@ Calendars and contacts are searched the same way, through their own [JMAP](acces
 | --- | --- | --- |
 | **SEA.1** | Every [index rule](../storage/index.md) holds: sealed, disposable, rebuilt rather than repaired | It's the mailbox in another order |
 | **SEA.2** | One index per account, under that account's key. A shared mailbox is searched as itself | Timing in a common index tells about others |
-| **SEA.3** | Text is taken from attachments only by `parse`, with limits on time, memory, depth and expansion. Failing means "not searchable", noted on the message | Document formats are the worst input there is |
+| **SEA.3** | A forwarded message is part of the body, with its subject and people. Text is taken from attachments only by `parse`, with limits on time, memory, depth and expansion. Failing means "not searchable", noted on the message | Document formats are the worst input there is |
 | **SEA.4** | A scanned image isn't read. No text recognition, no outside service | |
-| **SEA.5** | Words are matched after folding case, accents and width, and splitting by Unicode's rules; languages written without spaces are cut into overlapping pairs | Nobody chooses a language first, and mail mixes them |
+| **SEA.5** | Words are matched after folding case, accents and width, and splitting by Unicode's rules; languages written without spaces are cut into overlapping pairs. Punctuation inside a word splits it too; vowel signs stay | Nobody chooses a language first, and mail mixes them. `2024` finds `report_2024.pdf` |
 | **SEA.6** | Stemming only adds matches, ranked lower | "Post" and "posting", without losing exact ones |
 | **SEA.7** | IMAP's substring search is answered from the index, then checked against the message | The standard means substrings; words alone would miss some |
 | **SEA.8** | A new message is searchable within seconds. While an index rebuilds, the answer says it's partial where the protocol can | Silence looks like "not found" |
