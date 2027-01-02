@@ -178,11 +178,19 @@ impl MailState {
             .map_or_else(ThreadId::random, |m| m.message.thread)
     }
 
-    fn place(&mut self, mailbox: MailboxId, log: &mut Log) -> Option<Place> {
+    /// Logs every mailbox the thread is in. An unread message counts in all of them, so a change to
+    /// one message can change the counts of a mailbox it isn't in. Call it with the thread as it
+    /// was and as it is.
+    fn log_counts(&self, thread: ThreadId, log: &mut Log) {
+        for message in self.thread(thread) {
+            log.counts.extend(message.places.keys());
+        }
+    }
+
+    fn place(&mut self, mailbox: MailboxId) -> Option<Place> {
         let mailbox = self.mailboxes.get_mut(&mailbox)?;
         let uid = mailbox.next_uid;
         mailbox.next_uid = Uid(uid.0.saturating_add(1));
-        log.counts.insert(mailbox.id);
         Some(Place {
             uid,
             deleted: false,
@@ -243,7 +251,7 @@ impl MailState {
         };
         let mut places = BTreeMap::new();
         for &mailbox in &new.mailboxes {
-            places.extend(self.place(mailbox, log).map(|place| (mailbox, place)));
+            places.extend(self.place(mailbox).map(|place| (mailbox, place)));
         }
         let message = Message {
             id: new.id,
@@ -264,6 +272,7 @@ impl MailState {
             facts,
         };
         self.messages.insert(new.id, stored);
+        self.log_counts(thread, log);
         Ok(Applied::Message(Box::new(message)))
     }
 
@@ -333,6 +342,10 @@ impl MailState {
         }
         if new != *old {
             self.check_mailbox(&new)?;
+            if (new.role == Some(Role::Trash)) != (old.role == Some(Role::Trash)) {
+                // The trash's unread threads count apart, so this can change any mailbox's.
+                log.counts.extend(self.mailboxes.keys());
+            }
             new.modified = log.commit;
             log.mailboxes.push((to.id, Event::Updated));
             self.mailboxes.insert(to.id, new);
@@ -387,7 +400,6 @@ impl MailState {
         new.keywords = to.keywords.apply(&old.keywords);
         for mailbox in before.difference(&after) {
             if let Some(place) = new.places.remove(mailbox) {
-                log.counts.insert(*mailbox);
                 log.removed.push(RemovedUid {
                     mailbox: *mailbox,
                     uid: place.uid,
@@ -396,7 +408,7 @@ impl MailState {
             }
         }
         for &mailbox in after.difference(&before) {
-            let place = self.place(mailbox, log);
+            let place = self.place(mailbox);
             new.places.extend(place.map(|place| (mailbox, place)));
         }
         if let Some((mailbox, deleted)) = to.deleted
@@ -407,10 +419,11 @@ impl MailState {
         if new != old {
             new.modified = log.commit;
             log.messages.push((to.id, Event::Updated));
-            log.counts.extend(after);
+            self.log_counts(old.thread, log);
             if let Some(stored) = self.messages.get_mut(&to.id) {
                 stored.message = new.clone();
             }
+            self.log_counts(old.thread, log);
         }
         Ok(Applied::Message(Box::new(new)))
     }
@@ -421,14 +434,17 @@ impl MailState {
         mailbox: MailboxId,
         log: &mut Log,
     ) -> Result<Applied, Refusal> {
-        let stored = self.messages.get_mut(&id).ok_or(Refusal::NotFound)?;
-        let message = &mut stored.message;
+        let message = &self.messages.get(&id).ok_or(Refusal::NotFound)?.message;
         if !message.places.contains_key(&mailbox) {
             return Err(Refusal::NotFound);
         }
         if message.places.len() == 1 {
             return self.remove_message(id, log);
         }
+        // The mailboxes the thread is in afterwards are among these.
+        self.log_counts(message.thread, log);
+        let stored = self.messages.get_mut(&id).ok_or(Refusal::NotFound)?;
+        let message = &mut stored.message;
         let uid = message
             .places
             .remove(&mailbox)
@@ -436,8 +452,6 @@ impl MailState {
             .uid;
         message.modified = log.commit;
         log.messages.push((id, Event::Updated));
-        log.counts.insert(mailbox);
-        log.counts.extend(message.places.keys());
         log.removed.push(RemovedUid {
             mailbox,
             uid,
@@ -448,8 +462,9 @@ impl MailState {
 
     fn remove_message(&mut self, id: MessageId, log: &mut Log) -> Result<Applied, Refusal> {
         let gone = self.messages.remove(&id).ok_or(Refusal::NotFound)?.message;
+        log.counts.extend(gone.places.keys());
+        self.log_counts(gone.thread, log);
         for (&mailbox, place) in &gone.places {
-            log.counts.insert(mailbox);
             log.removed.push(RemovedUid {
                 mailbox,
                 uid: place.uid,

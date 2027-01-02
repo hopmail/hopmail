@@ -60,7 +60,9 @@ pub struct MailChanges {
     /// Mailboxes: their name, parent, role, order or subscription.
     pub mailboxes: IdChanges<MailboxId>,
     /// Mailboxes that didn't change themselves, but whose counts may have. In none of the lists
-    /// above.
+    /// above. None whose counts did change is missing, even if the changed message isn't in it:
+    /// [`unread_threads`](crate::Counts::unread_threads) depends on the whole thread, and on which
+    /// mailbox is the trash.
     pub counts: Vec<MailboxId>,
     /// Messages: their mailboxes, keywords or marks. One whose every place is now marked `\Deleted`
     /// is `updated` here, and gone to a JMAP client ([`Message::visible`](crate::Message::visible)).

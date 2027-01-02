@@ -206,6 +206,81 @@ pub async fn a_mailbox_whose_counts_changed_is_listed_apart(store: Arc<dyn Store
     assert!(!changes.counts.contains(&work));
 }
 
+/// An unread reply counts in every mailbox its thread is in, wherever the reply itself is.
+pub async fn a_reply_elsewhere_changes_the_counts_of_its_thread(store: Arc<dyn Store>) {
+    let desk = Desk::new(store).await;
+    let (inbox, trash) = (desk.role(Role::Inbox).await, desk.role(Role::Trash).await);
+    let archive = desk.role(Role::Archive).await;
+    let read = desk
+        .deliver(&["Subject: tea", "Message-ID: <1@x>"], "")
+        .await;
+    desk.mark(read, &[Keyword::SEEN]).await;
+
+    // Makes one change, which leaves the inbox with this many unread threads.
+    let step = async |what: &str, change: MailChange, unread: u64| {
+        let before = desk.mail().mailboxes().await.unwrap();
+        desk.change(change).await.unwrap();
+        let after = desk.mail().mailboxes().await.unwrap();
+        let changes = desk.mail().changes(before.state, None).await.unwrap();
+        for now in &after.mailboxes {
+            let then = before.mailboxes.iter().find(|m| m.id == now.id).unwrap();
+            let told = changes.counts.contains(&now.id) || changes.mailboxes.updated == [now.id];
+            assert!(told || now.counts == then.counts, "{what}: {:?}", now.role);
+            if now.id == inbox {
+                assert_ne!(now.counts, then.counts, "{what} changes the inbox");
+                assert_eq!(now.counts.unread_threads, unread, "{what}");
+            }
+        }
+    };
+    let reply = message(&["Subject: tea", "References: <1@x>"], "");
+    let new = NewMessage::new(desk.upload(reply.clone()).await, archive);
+    let id = new.id;
+    let update = |change: fn(&mut MessageUpdate, MailboxId), mailbox| {
+        let mut update = MessageUpdate::new(id);
+        change(&mut update, mailbox);
+        MailChange::UpdateMessage(update)
+    };
+    let add = |to: &mut MessageUpdate, mailbox| to.mailboxes = SetChange::add([mailbox]);
+    let only = |to: &mut MessageUpdate, m| to.mailboxes = SetChange::Replace([m].into());
+    let take_out = |mailbox| MailChange::TakeOut {
+        message: id,
+        mailbox,
+        unchanged_since: None,
+    };
+
+    step("adding", MailChange::AddMessage(new), 1).await;
+    let mut seen = MessageUpdate::new(id);
+    seen.keywords = SetChange::add([keyword(Keyword::SEEN)]);
+    step("reading", MailChange::UpdateMessage(seen), 0).await;
+    let mut unseen = MessageUpdate::new(id);
+    unseen.keywords = SetChange::remove([keyword(Keyword::SEEN)]);
+    step("unreading", MailChange::UpdateMessage(unseen), 1).await;
+    step(
+        "marking",
+        update(|to, m| to.deleted = Some((m, true)), archive),
+        0,
+    )
+    .await;
+    step(
+        "unmarking",
+        update(|to, m| to.deleted = Some((m, false)), archive),
+        1,
+    )
+    .await;
+    step("moving to the trash", update(only, trash), 0).await;
+    step("copying back", update(add, archive), 1).await;
+    step("taking out of one", take_out(archive), 0).await;
+    let mut no_trash = MailboxUpdate::new(trash);
+    no_trash.role = Some(None);
+    step("having no trash", MailChange::UpdateMailbox(no_trash), 1).await;
+    step("taking out of the last", take_out(trash), 0).await;
+
+    let new = NewMessage::new(desk.upload(reply).await, archive);
+    let gone = remove(new.id);
+    step("adding again", MailChange::AddMessage(new), 1).await;
+    step("removing", gone, 0).await;
+}
+
 /// For IDLE and push.
 pub async fn a_commit_wakes_whoever_waits(store: Arc<dyn Store>) {
     let desk = Desk::new(store).await;

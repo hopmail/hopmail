@@ -121,6 +121,7 @@ macro_rules! contract_tests {
                 changes_come_in_pages_of_whole_commits,
                 changes_since_an_unknown_state_cannot_be_calculated,
                 a_mailbox_whose_counts_changed_is_listed_apart,
+                a_reply_elsewhere_changes_the_counts_of_its_thread,
                 a_commit_wakes_whoever_waits,
                 a_wait_ends_with_its_session,
             ]
