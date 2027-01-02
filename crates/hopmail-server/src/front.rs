@@ -9,7 +9,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use hopmail_core::telemetry::kind;
 use hopmail_core::tls::{LOOK, REMIND};
-use hopmail_model::{Delivery, EdgeChecks, Parsers, SignIn};
+use hopmail_imap::Imap;
+use hopmail_lmtp::Lmtp;
+use hopmail_model::{Client, Delivery, EdgeChecks, Parsers, SignIn};
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
@@ -47,7 +49,7 @@ pub struct Parts {
     pub settings: FrontSettings,
     /// The largest message taken.
     pub max_message: u64,
-    /// The store, for a protocol people sign in to. They come from a network nobody knows (PWD.15).
+    /// The store, for a protocol people sign in to.
     pub sign_in: Arc<dyn SignIn>,
     /// The store, for LMTP.
     pub delivery: Arc<dyn Delivery>,
@@ -65,16 +67,57 @@ pub trait Protocol: Send + Sync + 'static {
 }
 
 /// The protocol of `role`. A crate that's built takes its line here.
-pub fn protocol(role: Role, _parts: &Parts) -> Option<Arc<dyn Protocol>> {
-    let goodbye: &[u8] = match role {
+pub fn protocol(role: Role, parts: &Parts) -> Option<Arc<dyn Protocol>> {
+    Some(match role {
         Role::Store | Role::Parse => return None,
-        Role::Lmtp => b"421 4.3.2 LMTP isn't available yet\r\n",
-        Role::Imap => b"* BYE IMAP isn't available yet\r\n",
-        Role::Jmap => {
-            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        }
-    };
-    Some(Arc::new(Goodbye(goodbye)))
+        Role::Lmtp => Arc::new(lmtp(parts)),
+        Role::Imap => Arc::new(imap(parts)),
+        Role::Jmap => Arc::new(Goodbye(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )),
+    })
+}
+
+fn lmtp(parts: &Parts) -> Lmtp {
+    let told = &parts.settings;
+    let peers = told.peers.iter().map(|peer| hopmail_lmtp::Peer {
+        name: peer.name.clone(),
+        role: match peer.role {
+            PeerRole::Edge => hopmail_lmtp::Role::Edge,
+            PeerRole::Drain => hopmail_lmtp::Role::Drain,
+            PeerRole::Mta => hopmail_lmtp::Role::Mta,
+        },
+    });
+    let hostname = told.hostname.as_str();
+    let mut settings = hopmail_lmtp::Settings::new(hostname, peers.collect(), parts.max_message);
+    settings.domains.clone_from(&told.domains);
+    let (delivery, checks) = (parts.delivery.clone(), parts.edge_checks.clone());
+    Lmtp::new(settings, delivery, checks, parts.parsers.clone())
+}
+
+fn imap(parts: &Parts) -> Imap {
+    let hostname = parts.settings.hostname.as_str();
+    let settings = hopmail_imap::Settings::new(hostname, parts.max_message);
+    Imap::new(settings, parts.sign_in.clone(), parts.parsers.clone())
+}
+
+#[async_trait]
+impl Protocol for Lmtp {
+    async fn serve(&self, connection: Connection) {
+        // One without a name that's known doesn't get this far.
+        let names = connection.peer.map(|peer| peer.names).unwrap_or_default();
+        Self::serve(self, connection.stream, &names, connection.stop).await;
+    }
+}
+
+#[async_trait]
+impl Protocol for Imap {
+    async fn serve(&self, connection: Connection) {
+        // The address may be a proxy's, which is everybody's: so it's no client's until proxies can
+        // be listed (PWD.15, NET.7).
+        let client = Client::at(None);
+        Self::serve(self, connection.stream, &client, connection.stop).await;
+    }
 }
 
 /// Says that the protocol isn't there, and closes.
@@ -529,11 +572,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_protocol_that_is_not_there_yet_says_so() {
+    async fn each_role_speaks_its_protocol() {
         let store = Arc::new(MemoryStore::new(Arc::new(FakeParser)));
         for (role, says) in [
-            (Role::Lmtp, "421 4.3.2 "),
-            (Role::Imap, "* BYE "),
+            (Role::Lmtp, "220 "),
+            (Role::Imap, "* OK "),
             (Role::Jmap, "HTTP/1.1 503 "),
         ] {
             let parts = Parts {
@@ -545,7 +588,7 @@ mod tests {
                         key: "k".into(),
                     },
                     clients: Clients::Anyone { alpn: vec![] },
-                    peers: vec![],
+                    peers: vec![peer("mta.example.org", PeerRole::Mta)],
                     max_connections: 1,
                 },
                 max_message: 1,

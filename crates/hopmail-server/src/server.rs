@@ -247,7 +247,7 @@ mod tests {
     use super::*;
     use crate::first_start::tests::{Does, person};
     use crate::process;
-    use crate::supervisor::tests::Task;
+    use crate::supervisor::tests::{Task, in_memory};
     use crate::supervisor::{Exit, Process};
 
     /// What the store that's launched does.
@@ -293,12 +293,13 @@ mod tests {
                 let Some((Down::Start(settings), _)) = channel.receive().await.unwrap() else {
                     panic!("the settings come first");
                 };
+                let open = |settings, parsers| in_memory(settings, parsers, true);
                 let up = match does {
                     Kind::Works => {
-                        return process::run(role, *settings, None, channel).await;
+                        return process::run_with(role, *settings, None, channel, open).await;
                     }
                     Kind::NeverStops => {
-                        let _ = process::run(role, *settings, None, channel).await;
+                        let _ = process::run_with(role, *settings, None, channel, open).await;
                         return std::future::pending().await;
                     }
                     Kind::SaysNothing => return std::future::pending().await,

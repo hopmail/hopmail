@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::os::fd::OwnedFd;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -99,8 +99,22 @@ pub async fn run(
     listener: Option<OwnedFd>,
     channel: Channel,
 ) -> Result<(), String> {
-    let store = |settings, parsers| async move { crate::backend::store(&settings, parsers).await };
-    run_with(role, settings, listener, channel, store).await
+    let opened = Arc::new(OnceLock::new());
+    let keep = opened.clone();
+    let open = |settings, parsers| async move {
+        let store = Arc::new(crate::backend::store(&settings, parsers).await?);
+        let _ = keep.set(store.clone());
+        Ok(store as Arc<dyn Store>)
+    };
+    let done = run_with(role, settings, listener, channel, open).await;
+    if let Some(store) = opened.get()
+        && let Err(error) = store.close().await
+    {
+        // Like a crash, that's safe.
+        metrics::count(kind::STATE_DB);
+        tracing::error!(kind = kind::STATE_DB, %error, "closing the volume: the next start repairs it");
+    }
+    done
 }
 
 /// [`run`], with a store that `open` opens.
