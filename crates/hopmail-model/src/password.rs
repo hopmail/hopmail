@@ -50,6 +50,15 @@ impl Password {
         })
     }
 
+    /// The one with this id and secret, to test that a store tells them apart.
+    #[cfg(feature = "contract")]
+    pub(crate) fn from_parts(id: &str, secret: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            secret: secret.into(),
+        }
+    }
+
     /// Finds its record. Safe to show and to log.
     pub fn id(&self) -> &str {
         &self.id

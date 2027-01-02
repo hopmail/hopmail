@@ -26,7 +26,7 @@ fn a_write() {
     let (mailbox, message) = (MailboxId::random(), MessageId::random());
     let unchanged_since = Some(Commit(7));
     let seen: Keyword = Keyword::SEEN.parse().unwrap();
-    let mut new = NewMailbox::new("Calf\u{e9}".parse().unwrap());
+    let mut new = NewMailbox::new("Men\u{fc}".parse().unwrap());
     new.role = Some(Role::Archive);
     let mut to_top = MailboxUpdate::new(mailbox);
     to_top.parent = Some(None);
@@ -75,7 +75,7 @@ fn a_query() {
     let mailbox = MailboxId::random();
     let text = Filter::Text {
         field: TextField::Anywhere,
-        text: "calf\u{e9}".into(),
+        text: "men\u{fc}".into(),
         matching: Matching::Substring,
     };
     let mut query = Query::new(Filter::And(vec![

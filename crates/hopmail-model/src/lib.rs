@@ -21,6 +21,11 @@
 //! has to change. Types a caller fills in are `#[non_exhaustive]` with a `new`, so a field can be
 //! added; types only a store or a parser fills in are plain, so a new field shows every place that
 //! must supply it.
+//!
+//! # Features
+//!
+//! `memory` has [`memory::MemoryStore`] and a fake parser. `contract` has the tests every
+//! implementation must pass ([`contract_tests!`]) and helpers to fill a store.
 
 mod address;
 mod admin;
@@ -37,6 +42,11 @@ mod plaintext;
 mod search;
 mod session;
 mod write;
+
+#[cfg(feature = "contract")]
+pub mod contract;
+#[cfg(feature = "memory")]
+pub mod memory;
 
 pub use address::{Address, BadAddress};
 pub use admin::{

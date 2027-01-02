@@ -165,7 +165,7 @@ mod tests {
     #[test]
     fn a_name_has_one_form() {
         let name = |s: &str| s.parse::<MailboxName>();
-        assert_eq!(name("Cafe\u{301}"), name("Calf\u{e9}"));
+        assert_eq!(name("Menu\u{308}"), name("Men\u{fc}"));
         assert_eq!(name("Work").unwrap().as_str(), "Work");
     }
 
