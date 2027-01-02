@@ -64,7 +64,7 @@ sign mail.example.org tls/tls && sign mx.example.org mx
 hopmail-server config check && hopmail-server init
 ```
 
-Then run it, make an account and an app password, deliver a message as `mx.example.org`, and read it:
+Then run it, make an account and an app password, deliver a message as `mx.example.org`, and read it. The server runs on even once the terminal is closed: `kill %1` in the same one stops it.
 
 ```sh
 hopmail-server run 2> server.log & sleep 2
