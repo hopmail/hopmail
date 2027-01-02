@@ -1438,9 +1438,6 @@ impl Session {
         let odd = body.odd(smtputf8);
         let mut verdict = self.ctx.verify.verify(env, &tx.spf, body.auth).await;
         verdict.record(&odd);
-        if smtputf8 {
-            verdict.record(&["SMTPUTF8".to_owned()]);
-        }
         let dmarc = verdict
             .results
             .iter()
@@ -1568,6 +1565,7 @@ impl Session {
                 .collect(),
             authentication_results: verdict.header.clone(),
             handoff,
+            smtputf8,
         };
         let size = body.size;
         hopmail_core::crash::point("relay.data");

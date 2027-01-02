@@ -93,6 +93,7 @@ require = {{ spf_domain = "fwd.example" }}
     let mut shop_id = String::new();
     for (email, class) in [
         ("shop@example.org", None),
+        ("sh\u{f6}p@example.org", None),
         ("duck@example.org", Some("duck")),
         ("fwd@example.org", Some("fwd")),
     ] {
@@ -103,7 +104,7 @@ require = {{ spf_domain = "fwd.example" }}
             ..NewAlias::default()
         };
         let a = parts.aliases.create("local:me", req).await.unwrap();
-        if class.is_none() {
+        if email == "shop@example.org" {
             shop_id = a.id;
         }
     }
@@ -1203,29 +1204,30 @@ async fn envelope_empty_sender_is_accepted() {
 /// The mark travels inside the seal, with the address as it was written.
 #[tokio::test]
 async fn envelope_internationalized_mail_stays_marked() {
-    for (from, params, marked) in [
-        ("j\u{fc}rgen@b\u{fc}cher.test", " SMTPUTF8", true),
-        ("j\u{fc}rgen@b\u{fc}cher.test", "", true),
-        ("a@shop.test", " SMTPUTF8", true),
-        ("a@shop.test", "", false),
+    const SHOP: &str = "shop@example.org";
+    for (from, params, to, marked) in [
+        ("j\u{fc}rgen@b\u{fc}cher.test", " SMTPUTF8", SHOP, true),
+        ("j\u{fc}rgen@b\u{fc}cher.test", "", SHOP, true),
+        ("a@shop.test", " SMTPUTF8", SHOP, true),
+        ("a@shop.test", "", "sh\u{f6}p@example.org", true),
+        ("a@shop.test", "", SHOP, false),
     ] {
         let q = start("", Offline::default()).await;
         let mut c = Client::connect(&q).await;
         let r = c.cmd(&format!("MAIL FROM:<{from}>{params}")).await;
         assert!(r.starts_with("250"), "{r}");
-        assert!(c.cmd("RCPT TO:<shop@example.org>").await.starts_with("250"));
+        let r = c.cmd(&format!("RCPT TO:<{to}>")).await;
+        assert!(r.starts_with("250"), "{r}");
         assert!(c.cmd("DATA").await.starts_with("354"));
         c.w.write_all(MSG).await.unwrap();
         c.w.write_all(b"\r\n.\r\n").await.unwrap();
         assert!(c.reply().await.starts_with("250"));
         let meta = spooled(&q).meta;
         assert_eq!(meta.mail_from, from);
+        assert_eq!(meta.recipients[0].original, to);
+        assert_eq!(meta.smtputf8, marked, "{from}{params} {to}");
         let results = &meta.authentication_results;
-        assert_eq!(
-            results.contains("SMTPUTF8"),
-            marked,
-            "{from}{params}: {results}"
-        );
+        assert!(!results.contains("SMTPUTF8"), "{results}");
     }
 }
 
@@ -1343,11 +1345,7 @@ async fn message_that_is_odd_is_recorded_and_unchanged() {
             format!("{WHOLE}X: \u{fc}\r\n\r\nhi"),
             " (8-bit header without SMTPUTF8)",
         ),
-        (
-            " SMTPUTF8",
-            format!("{WHOLE}X: \u{fc}\r\n\r\n\u{fc}"),
-            " (SMTPUTF8)",
-        ),
+        (" SMTPUTF8", format!("{WHOLE}X: \u{fc}\r\n\r\n\u{fc}"), ""),
         // Unknown fields, odd MIME and any character set are nothing to note.
         (
             "",

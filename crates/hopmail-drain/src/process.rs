@@ -16,7 +16,7 @@ use hopmail_core::telemetry::kind;
 use tracing::{error, info, warn};
 
 use crate::custody::{Custody, Millis, now_ms};
-use crate::deliver::{Downstream, Outcome, Reply};
+use crate::deliver::{Downstream, Mail, Outcome, Reply, utf8_headers};
 use crate::metrics::{DrainMetrics, inc};
 
 /// The result for a whole message.
@@ -95,6 +95,16 @@ fn one_line(s: &str) -> String {
     s.chars()
         .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
         .collect()
+}
+
+/// `s` on one line of a header. If `ascii`, anything beyond ASCII is `?`.
+fn header_text(s: &str, ascii: bool) -> String {
+    let line = one_line(s);
+    if ascii {
+        line.replace(|c: char| !c.is_ascii(), "?")
+    } else {
+        line
+    }
 }
 
 /// Whether downstream itself answered, rather than the connection failing.
@@ -200,7 +210,16 @@ impl Processor {
         (get("forDomain"), get("tag"))
     }
 
-    fn headers(&self, meta: &Meta, original: &str, note: Option<&str>, junk: bool) -> SecretVec {
+    /// The drain's own headers. If `ascii`, so is all that comes from the envelope; what the operator
+    /// chose (a note, `junk_header`, `add_headers`) is always as written.
+    fn headers(
+        &self,
+        meta: &Meta,
+        original: &str,
+        note: Option<&str>,
+        junk: bool,
+        ascii: bool,
+    ) -> SecretVec {
         // Room for every header up front: a `String` that grows leaves copies behind.
         let mut h = Zeroizing::new(String::with_capacity(4096));
         let with = if meta.tls.is_some() {
@@ -215,22 +234,26 @@ impl Processor {
         let _ = write!(
             h,
             "Received: from {} ([{}])\r\n\tby {} (hopmail) with {with}{tls}\r\n\tid {} for <{}>;\r\n\t{}\r\n",
-            one_line(&meta.helo),
+            header_text(&meta.helo, ascii),
             one_line(&meta.client_ip),
             one_line(&meta.received_by),
             meta.id,
-            one_line(original),
+            header_text(original, ascii),
             rfc5322_date(&meta.received_at),
         );
         if !meta.authentication_results.is_empty() {
             let _ = write!(
                 h,
                 "Authentication-Results: {}\r\n",
-                one_line(&meta.authentication_results)
+                header_text(&meta.authentication_results, ascii)
             );
         }
         let _ = write!(h, "X-Hopmail-Id: {}\r\n", meta.id);
-        let _ = write!(h, "X-Hopmail-Original-To: {}\r\n", one_line(original));
+        let _ = write!(
+            h,
+            "X-Hopmail-Original-To: {}\r\n",
+            header_text(original, ascii)
+        );
         let (for_domain, tag) = note.map_or_default(|n| self.note(n));
         if let Some(d) = for_domain {
             let _ = write!(h, "X-Hopmail-Alias-For: {d}\r\n");
@@ -239,7 +262,7 @@ impl Processor {
             let _ = write!(h, "X-Hopmail-Tag: {t}\r\n");
         }
         if let Some(hand) = &meta.handoff {
-            let _ = write!(h, "X-Hopmail-Handoff: {}\r\n", one_line(hand));
+            let _ = write!(h, "X-Hopmail-Handoff: {}\r\n", header_text(hand, ascii));
         }
         if junk && !self.junk_header.is_empty() {
             h.push_str(&one_line(&self.junk_header));
@@ -268,7 +291,7 @@ impl Processor {
         meta: &Meta,
         target: &str,
         refusal: &Reply,
-        (headers, message): (&SecretVec, &SecretVec),
+        mail: Mail<'_>,
         rcpt: &str,
         patient: bool,
     ) -> Result<Reply, Outcome> {
@@ -283,16 +306,20 @@ impl Processor {
             refusal.code,
             one_line(&refusal.enhanced)
         );
-        let mut h = SecretVec::with_capacity(headers.len() + why.len() + 2);
-        h.extend_from_slice(headers);
-        h.extend_from_slice(why.trim_end().as_bytes());
-        h.extend_from_slice(b"\r\n");
+        let explained = |headers: &[u8]| {
+            let mut h = SecretVec::with_capacity(headers.len() + why.len() + 2);
+            h.extend_from_slice(headers);
+            h.extend_from_slice(why.trim_end().as_bytes());
+            h.extend_from_slice(b"\r\n");
+            h
+        };
+        let (h, ascii) = (explained(mail.headers), explained(mail.ascii_headers));
         let from = format!(
             "X-Hopmail-Original-From: {}\r\n",
             printable(&meta.mail_from)
         );
-        let mut unsent = SecretVec::with_capacity(h.len() + from.len());
-        unsent.extend_from_slice(&h);
+        let mut unsent = SecretVec::with_capacity(ascii.len() + from.len());
+        unsent.extend_from_slice(&ascii);
         unsent.extend_from_slice(from.as_bytes());
         // The whole body is the attachment, so nothing has to follow the message.
         let cover = format!(
@@ -309,19 +336,34 @@ impl Processor {
         let mut attached = SecretVec::with_capacity(cover.len() + unsent.len());
         attached.extend_from_slice(cover.as_bytes());
         attached.extend_from_slice(&unsent);
-        for (sender, headers) in [
-            (meta.mail_from.as_str(), &h),
-            ("", &unsent),
-            ("", &attached),
+        // Without the sender, the drain's headers are ASCII whatever is offered, so they ask for
+        // nothing. An attached message's own headers are content.
+        let as_it_came = Mail {
+            headers: &h,
+            ascii_headers: &ascii,
+            ..mail
+        };
+        let without_sender = Mail {
+            headers: &unsent,
+            ascii_headers: &unsent,
+            utf8_original: false,
+            ..mail
+        };
+        let as_attachment = Mail {
+            headers: &attached,
+            ascii_headers: &attached,
+            utf8_headers: false,
+            ..without_sender
+        };
+        for (sender, mail) in [
+            (meta.mail_from.as_str(), as_it_came),
+            ("", without_sender),
+            ("", as_attachment),
         ]
         .into_iter()
         .skip(usize::from(fallback.eq_ignore_ascii_case(target)))
         {
-            match self
-                .downstream
-                .deliver(sender, fallback, headers, message)
-                .await
-            {
+            match self.downstream.hand_over(sender, fallback, mail).await {
                 Outcome::Delivered(reply) => {
                     warn!(
                         kind = kind::FALLBACK,
@@ -432,6 +474,7 @@ impl Processor {
                 Err(e) => return self.custody_failed(&e.to_string()),
             }
         };
+        let internationalized = meta.smtputf8 && utf8_headers(&opened.message);
         // Every recipient is tried whatever became of the others: one inbox that refuses never
         // costs another its copy.
         let (mut deferred, mut refused, mut unopenable) = (None::<Reply>, None, None);
@@ -470,10 +513,19 @@ impl Processor {
             let waited = patience.alone_ms.get(&who_key).copied().unwrap_or(0);
             let given_up =
                 patience.out || took_other && patience.max_ms.is_some_and(|max| waited >= max);
-            let headers = self.headers(meta, &r.original, r.note.as_deref(), r.state == "disabled");
+            let (note, junk) = (r.note.as_deref(), r.state == "disabled");
+            let headers = self.headers(meta, &r.original, note, junk, false);
+            let ascii_headers = self.headers(meta, &r.original, note, junk, true);
+            let mail = Mail {
+                headers: &headers,
+                ascii_headers: &ascii_headers,
+                utf8_original: !r.original.is_ascii(),
+                message: &opened.message,
+                utf8_headers: internationalized,
+            };
             let outcome = self
                 .downstream
-                .deliver(&meta.mail_from, &target, &headers, &opened.message)
+                .hand_over(&meta.mail_from, &target, mail)
                 .await;
             let outcome = match outcome {
                 Outcome::TempFail(r)
@@ -498,14 +550,7 @@ impl Processor {
                     (Outcome::Delivered(reply), "fallback")
                 }
                 Outcome::PermFail(refusal) => match self
-                    .fall_back(
-                        meta,
-                        &target,
-                        &refusal,
-                        (&headers, &opened.message),
-                        &rcpt,
-                        !given_up,
-                    )
+                    .fall_back(meta, &target, &refusal, mail, &rcpt, !given_up)
                     .await
                 {
                     Ok(reply) => (Outcome::Delivered(reply), "fallback"),
@@ -638,50 +683,108 @@ mod tests {
     use hopmail_core::secret::ExposeSecret as _;
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
-    /// A one-connection SMTP server that takes the message and answers its end with `last`.
-    async fn downstream(last: &'static str) -> String {
+    /// An SMTP server that offers `extensions`, takes each message and answers its end with `last`.
+    /// Also returns every line it was sent.
+    async fn downstream(
+        extensions: &'static [&'static str],
+        last: &'static str,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap().to_string();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&lines);
+        let hello = format!("250-{}\r\n250 ok\r\n", extensions.join("\r\n250-"));
         tokio::spawn(async move {
-            let (s, _) = l.accept().await.unwrap();
-            let (r, mut w) = s.into_split();
-            let mut r = BufReader::new(r);
-            w.write_all(b"220 mail.internal\r\n").await.unwrap();
-            let (mut line, mut in_data) = (String::new(), false);
-            while r.read_line(&mut line).await.unwrap() > 0 {
-                let answer = match (in_data, line.trim_end()) {
-                    (true, ".") => {
-                        in_data = false;
-                        last
-                    }
-                    (true, _) => "",
-                    (false, "DATA") => {
-                        in_data = true;
-                        "354 go ahead\r\n"
-                    }
-                    (false, "QUIT") => "221 bye\r\n",
-                    (false, _) => "250 ok\r\n",
-                };
-                w.write_all(answer.as_bytes()).await.unwrap();
-                line.clear();
+            // The drain opens a connection for each delivery, one after the other.
+            loop {
+                let (s, _) = l.accept().await.unwrap();
+                converse(s, &hello, last, &seen).await;
             }
         });
-        addr
+        (addr, lines)
+    }
+
+    async fn converse(
+        s: tokio::net::TcpStream,
+        hello: &str,
+        last: &str,
+        seen: &Mutex<Vec<String>>,
+    ) {
+        let (r, mut w) = s.into_split();
+        let mut r = BufReader::new(r);
+        w.write_all(b"220 mail.internal\r\n").await.unwrap();
+        let (mut line, mut in_data) = (String::new(), false);
+        while r.read_line(&mut line).await.unwrap() > 0 {
+            seen.lock().unwrap().push(line.trim_end().to_owned());
+            let answer = match (in_data, line.trim_end()) {
+                (true, ".") => {
+                    in_data = false;
+                    last
+                }
+                (true, _) => "",
+                (false, "DATA") => {
+                    in_data = true;
+                    "354 go ahead\r\n"
+                }
+                (false, "QUIT") => "221 bye\r\n",
+                (false, l) if l.starts_with("EHLO") => hello,
+                (false, _) => "250 ok\r\n",
+            };
+            w.write_all(answer.as_bytes()).await.unwrap();
+            line.clear();
+        }
+    }
+
+    /// What is delivered, and to what server.
+    #[derive(Clone, Copy)]
+    struct Case {
+        mail_from: &'static str,
+        original: &'static str,
+        smtputf8: bool,
+        message: &'static str,
+        authentication_results: &'static str,
+        extensions: &'static [&'static str],
+        /// The server's answer to the message.
+        last: &'static str,
+        fallback: Option<&'static str>,
+    }
+
+    const PLAIN: Case = Case {
+        mail_from: "a@shop.test",
+        original: "shop@example.org",
+        smtputf8: false,
+        message: "Subject: t\r\n\r\nhello\r\n",
+        authentication_results: "",
+        extensions: &[],
+        last: "250 2.0.0 Saved\r\n",
+        fallback: None,
+    };
+
+    /// How [`deliver`] went.
+    struct Ran {
+        handled: Handled,
+        events: Events,
+        hash: HashKey,
+        /// Every line the server was sent.
+        lines: Vec<String>,
+    }
+
+    impl Ran {
+        /// The `MAIL` commands.
+        fn mail(&self) -> Vec<&str> {
+            let lines = self.lines.iter().map(String::as_str);
+            lines.filter(|l| l.starts_with("MAIL FROM:")).collect()
+        }
     }
 
     /// Delivers one message for `shop@example.org` (target `me@mail.internal`) to a downstream
     /// that answers its end with `last`, recording what gets logged.
     async fn deliver_once(last: &'static str) -> (Handled, Events, HashKey) {
-        let r = deliver_with(last, None).await;
-        (r.0, r.1, r.2)
+        let r = deliver(Case { last, ..PLAIN }).await;
+        (r.handled, r.events, r.hash)
     }
 
-    /// [`deliver_once`] with a fallback mailbox. Also returns whether custody recorded the
-    /// recipient, and the metrics.
-    async fn deliver_with(
-        last: &'static str,
-        fallback: Option<&str>,
-    ) -> (Handled, Events, HashKey, bool, String) {
+    async fn deliver(case: Case) -> Ran {
         let dir = tempfile::tempdir().unwrap();
         let (drain, recovery) = (generate(), generate());
         let key = dir.path().join("drain.key");
@@ -695,19 +798,20 @@ mod tests {
             client_ip: String::new(),
             helo: String::new(),
             tls: None,
-            mail_from: "a@shop.test".into(),
+            mail_from: case.mail_from.into(),
             recipients: vec![SealedRecipient {
-                original: "shop@example.org".into(),
+                original: case.original.into(),
                 target: "me@mail.internal".into(),
                 sealed_target: None,
                 state: "enabled".into(),
                 note: None,
             }],
-            authentication_results: String::new(),
+            authentication_results: case.authentication_results.into(),
             handoff: None,
+            smtputf8: case.smtputf8,
         };
-        let sealed = seal_all(&to, b"Subject: t\r\n\r\nhello\r\n", &meta).unwrap();
-        let addr = downstream(last).await;
+        let sealed = seal_all(&to, case.message.as_bytes(), &meta).unwrap();
+        let (addr, lines) = downstream(case.extensions, case.last).await;
         let deliver = hopmail_core::config::Deliver {
             lmtp: None,
             smtp: Some(addr),
@@ -717,7 +821,7 @@ mod tests {
             key: None,
             timeout: hopmail_core::units::Span(std::time::Duration::from_secs(5)),
             helo: "drain.test".into(),
-            fallback: fallback.map(Into::into),
+            fallback: case.fallback.map(Into::into),
             add_headers: std::collections::BTreeMap::new(),
         };
         let mut registry = prometheus_client::registry::Registry::default();
@@ -750,10 +854,168 @@ mod tests {
                 },
             )
             .await;
-        let mut text = String::new();
-        prometheus_client::encoding::text::encode(&mut text, &registry).unwrap();
-        let done = !custody.delivered(&id).unwrap().is_empty();
-        (handled, events, hash, done, text)
+        let lines = lines.lock().unwrap().clone();
+        Ran {
+            handled,
+            events,
+            hash,
+            lines,
+        }
+    }
+
+    const UTF8_HEADER: &str = "Subject: \u{fc}\r\n\r\nhello\r\n";
+
+    /// DRN.5: only what needs `SMTPUTF8` asks for it.
+    #[tokio::test]
+    async fn smtputf8_is_asked_for_when_an_address_or_a_marked_header_needs_it() {
+        let offers = Case {
+            extensions: &["8BITMIME", "SMTPUTF8"],
+            ..PLAIN
+        };
+        let marked = Case {
+            smtputf8: true,
+            ..offers
+        };
+        for (case, asks) in [
+            (offers, false),
+            (marked, false),
+            (
+                Case {
+                    message: "Subject: t\r\n\r\n\u{fc}\r\n",
+                    ..marked
+                },
+                false,
+            ),
+            (
+                Case {
+                    message: UTF8_HEADER,
+                    ..marked
+                },
+                true,
+            ),
+            // The sender never said so: it goes as it came. So does one sealed before the mark.
+            (
+                Case {
+                    message: UTF8_HEADER,
+                    ..offers
+                },
+                false,
+            ),
+            // Nor is it asked for because of what was checked.
+            (
+                Case {
+                    authentication_results: "mx.example.org; dkim=pass header.d=b\u{fc}cher.test",
+                    ..offers
+                },
+                false,
+            ),
+            (
+                Case {
+                    original: "sh\u{f6}p@example.org",
+                    ..marked
+                },
+                true,
+            ),
+            (
+                Case {
+                    mail_from: "\u{fc}@shop.test",
+                    ..offers
+                },
+                true,
+            ),
+        ] {
+            let ran = deliver(case).await;
+            assert!(matches!(ran.handled, Handled::Delivered(_)));
+            let params = if asks { " SMTPUTF8" } else { "" };
+            assert_eq!(
+                ran.mail(),
+                [format!(
+                    "MAIL FROM:<{}> BODY=8BITMIME{params}",
+                    case.mail_from
+                )],
+                "{:?}",
+                case.message
+            );
+        }
+    }
+
+    /// DRN.5: a header that needs `SMTPUTF8` is never sent without it, except inside an attachment.
+    #[tokio::test]
+    async fn a_marked_header_is_refused_where_smtputf8_is_missing() {
+        let case = Case {
+            smtputf8: true,
+            message: UTF8_HEADER,
+            extensions: &["8BITMIME"],
+            ..PLAIN
+        };
+        let ran = deliver(case).await;
+        let Handled::Refused(reply) = &ran.handled else {
+            panic!("{:?}", ran.handled);
+        };
+        assert_eq!((reply.code, reply.enhanced.as_str()), (553, "5.6.7"));
+        assert!(reply.text.contains("headers"), "{}", reply.text);
+        assert!(ran.mail().is_empty(), "nothing was sent");
+
+        let ran = deliver(Case {
+            fallback: Some("fallback@mail.internal"),
+            ..case
+        })
+        .await;
+        assert!(matches!(ran.handled, Handled::Delivered(_)));
+        assert_eq!(ran.mail(), ["MAIL FROM:<> BODY=8BITMIME"]);
+        let end = ran.lines.iter().position(String::is_empty).unwrap();
+        let (cover, attached) = ran.lines.split_at(end);
+        assert!(cover.iter().all(|l| l.is_ascii()), "{cover:?}");
+        assert!(attached.contains(&"Subject: \u{fc}".to_owned()));
+    }
+
+    /// DRN.5: what the drain writes itself never gets a message refused, nor goes without `SMTPUTF8`
+    /// unless it's ASCII.
+    #[tokio::test]
+    async fn an_original_address_is_written_in_ascii_where_smtputf8_is_missing() {
+        for (extensions, params, written) in [
+            (&[][..], "", "sh?p@example.org"),
+            (&["8BITMIME"], " BODY=8BITMIME", "sh?p@example.org"),
+            (
+                &["8BITMIME", "SMTPUTF8"],
+                " BODY=8BITMIME SMTPUTF8",
+                "sh\u{f6}p@example.org",
+            ),
+        ] {
+            let ran = deliver(Case {
+                original: "sh\u{f6}p@example.org",
+                smtputf8: true,
+                extensions,
+                ..PLAIN
+            })
+            .await;
+            assert!(matches!(ran.handled, Handled::Delivered(_)));
+            assert_eq!(ran.mail(), [format!("MAIL FROM:<a@shop.test>{params}")]);
+            let named: Vec<_> = ran.lines.iter().filter(|l| l.contains(written)).collect();
+            assert_eq!(named.len(), 2, "both headers name it: {:?}", ran.lines);
+        }
+    }
+
+    /// DRN.5: without the sender, a message that is ASCII asks for nothing, and the address in
+    /// `Authentication-Results` is ASCII too.
+    #[tokio::test]
+    async fn the_fallback_form_without_a_sender_is_ascii() {
+        let ran = deliver(Case {
+            mail_from: "\u{fc}@shop.test",
+            smtputf8: true,
+            authentication_results: "mx.example.org; spf=pass smtp.mailfrom=\u{fc}@shop.test",
+            extensions: &["8BITMIME"],
+            fallback: Some("fallback@mail.internal"),
+            ..PLAIN
+        })
+        .await;
+        assert!(matches!(ran.handled, Handled::Delivered(_)));
+        assert_eq!(ran.mail(), ["MAIL FROM:<> BODY=8BITMIME"]);
+        assert!(ran.lines.iter().all(|l| l.is_ascii()), "{:?}", ran.lines);
+        let results = "Authentication-Results: mx.example.org; spf=pass smtp.mailfrom=?@shop.test";
+        assert!(ran.lines.iter().any(|l| l == results), "{:?}", ran.lines);
+        let cover = "Subject: A message your mail server refuses";
+        assert!(!ran.lines.iter().any(|l| l == cover), "not attached");
     }
 
     fn assert_no_plaintext_address(line: &impl std::fmt::Debug) {

@@ -19,7 +19,7 @@ flowchart LR
 | **DRN.2** | Each accepted recipient is recorded before the next is tried | A crash repeats at most the one in hand |
 | **DRN.3** | A message carries the same `X-Hopmail-Id` every time | The server or client can drop the duplicate |
 | **DRN.4** | It adds headers on top (`Received`, `Authentication-Results`, `X-Hopmail-*`) and changes nothing else | DKIM and S/MIME still verify |
-| **DRN.5** | If the server lacks `8BITMIME` and a message needs it, the drain defers and alerts. A missing `SMTPUTF8` counts as a refusal | Never sent altered |
+| **DRN.5** | If the server lacks `8BITMIME` and a message needs it, the drain defers and alerts. `SMTPUTF8` is asked for when the sender, the target or the original address is beyond ASCII, or a header is in mail [marked as internationalized](relay.md#checks-at-the-earliest-stage-that-can-make-them). If it's missing, that counts as a refusal, except for the original address: the headers the drain adds then name it in ASCII, with `?` for the rest. Raw 8-bit headers without the mark go as they came | Never sent altered |
 | **DRN.6** | What downstream refuses for good stays in custody and alerts, or goes to `deliver.fallback`. Nothing is dropped unless `refused_max` is set | |
 
 ## The mail server
@@ -30,6 +30,7 @@ Give the drain its own listener, reachable by nothing else: LMTP for hopmail-ser
 - Aliases needn't exist there. Mail goes to each alias's target, a real mailbox.
 - It sees the drain as the client, so its own SPF result is meaningless; ours is in `Authentication-Results`.
 - Spam scoring and Sieve still apply, and belong there.
+- If its `EHLO` or `LHLO` reply doesn't list `SMTPUTF8`, set [`fallback`](#fallback) before upgrading to 0.1.0-alpha.7 or later. From then on, marked mail with a header beyond ASCII is refused for such a server (DRN.5), even if the server took it before. The fallback mailbox gets it as an attachment; without one it stays in custody and alerts.
 
 ## Settings: `[drain]`
 

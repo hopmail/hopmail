@@ -5,6 +5,7 @@
 //! smtp-proto's; the conversation is small enough to write out.
 
 use hopmail_core::secret::SecretVec;
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -101,6 +102,23 @@ impl std::fmt::Display for Reply {
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
+/// What is handed over after `DATA`: the drain's own headers, then the `message`, complete and with
+/// CRLF line endings.
+#[derive(Clone, Copy)]
+pub(crate) struct Mail<'a> {
+    /// The drain's headers as sent with `SMTPUTF8`.
+    pub(crate) headers: &'a [u8],
+    /// The same with every address in ASCII, as sent without `SMTPUTF8`: what the drain writes
+    /// itself never gets a message refused.
+    pub(crate) ascii_headers: &'a [u8],
+    /// `headers` name an original address beyond ASCII, so `SMTPUTF8` is asked for if it's offered.
+    pub(crate) utf8_original: bool,
+    pub(crate) message: &'a [u8],
+    /// A header field of `message` is internationalized, so the server has to take `SMTPUTF8` even
+    /// if both addresses are ASCII.
+    pub(crate) utf8_headers: bool,
+}
+
 /// A delivery target and how to reach it.
 #[derive(Clone)]
 pub struct Downstream {
@@ -165,18 +183,23 @@ impl Downstream {
         headers: &[u8],
         message: &[u8],
     ) -> Outcome {
+        let mail = Mail {
+            headers,
+            ascii_headers: headers,
+            utf8_original: false,
+            message,
+            utf8_headers: false,
+        };
+        self.hand_over(mail_from, rcpt, mail).await
+    }
+
+    /// [`Self::deliver`], for mail that may have internationalized headers.
+    pub(crate) async fn hand_over(&self, mail_from: &str, rcpt: &str, mail: Mail<'_>) -> Outcome {
         let mut answered = None;
         let mut greeted = false;
         let result = tokio::time::timeout(
             self.timeout * 4,
-            self.session(
-                mail_from,
-                rcpt,
-                headers,
-                message,
-                &mut greeted,
-                &mut answered,
-            ),
+            self.session(mail_from, rcpt, mail, &mut greeted, &mut answered),
         )
         .await;
         // The answer stands, however long the goodbye takes.
@@ -216,8 +239,7 @@ impl Downstream {
         &self,
         mail_from: &str,
         rcpt: &str,
-        headers: &[u8],
-        message: &[u8],
+        mail: Mail<'_>,
         greeted: &mut bool,
         answered: &mut Option<Conn>,
     ) -> std::io::Result<Outcome> {
@@ -273,7 +295,7 @@ impl Downstream {
             }
         }
         // The message is never altered, so one downstream can't take must wait for one that can.
-        let eight_bit = !message.is_ascii();
+        let eight_bit = !mail.message.is_ascii();
         let utf8_addresses = !mail_from.is_ascii() || !rcpt.is_ascii();
         if eight_bit && !has_cap(&caps, "8BITMIME") {
             return Ok(Outcome::TempFail(Reply::local(
@@ -282,20 +304,29 @@ impl Downstream {
                 "the message has 8-bit content and downstream doesn't offer 8BITMIME",
             )));
         }
-        if utf8_addresses && !has_cap(&caps, "SMTPUTF8") {
+        let needed = utf8_addresses || mail.utf8_headers;
+        let offered = has_cap(&caps, "SMTPUTF8");
+        if needed && !offered {
             // Permanent: trying again can't change it, but a fallback mailbox can take it.
+            let what = if utf8_addresses {
+                "addresses"
+            } else {
+                "headers"
+            };
             return Ok(Outcome::PermFail(Reply::local(
                 553,
                 "5.6.7",
-                "the addresses need SMTPUTF8, which downstream doesn't offer",
+                format!("the {what} need SMTPUTF8, which downstream doesn't offer"),
             )));
         }
         let mut params = String::new();
         if has_cap(&caps, "8BITMIME") {
             params.push_str(" BODY=8BITMIME");
         }
-        if utf8_addresses {
+        let mut headers = mail.ascii_headers;
+        if needed || offered && mail.utf8_original {
             params.push_str(" SMTPUTF8");
+            headers = mail.headers;
         }
         let r = c
             .command(&format!("MAIL FROM:<{mail_from}>{params}\r\n"))
@@ -311,7 +342,7 @@ impl Downstream {
         if r.code != 354 {
             return Ok(r.classify_not_delivered());
         }
-        write_data(&mut c.io, headers, message).await?;
+        write_data(&mut c.io, headers, mail.message).await?;
         // LMTP answers once per accepted recipient; there's exactly one here.
         let r = c.read_reply().await?;
         *answered = Some(c);
@@ -456,6 +487,99 @@ fn has_cap(caps: &Reply, name: &str) -> bool {
             .any(|w| w == name)
 }
 
+/// Whether `message` has bytes beyond ASCII in a header field, its own or that of a part at any level
+/// (RFC 6531, 3.2). Text that only looks like a header, as in a quoted reply, doesn't count.
+pub(crate) fn utf8_headers(message: &[u8]) -> bool {
+    // Every boundary named so far, whichever part it belongs to.
+    let mut boundaries = HashSet::new();
+    // Whether this line may be in a header section, and whether it has a field to continue.
+    let (mut header, mut open) = (true, false);
+    // Whether the field is a Content-Type, and whether its media type is still to come.
+    let (mut content_type, mut untyped) = (false, false);
+    // The part is a message, whose own header section follows the part's.
+    let mut nested = false;
+    for line in message.split_inclusive(|b| *b == b'\n') {
+        if let Some(delimiter) = line.trim_ascii_end().strip_prefix(b"--") {
+            let begins = boundaries.contains(delimiter);
+            let ends = || delimiter.strip_suffix(b"--");
+            if begins || ends().is_some_and(|b| boundaries.contains(b)) {
+                (header, open, nested) = (begins, false, false);
+                continue;
+            }
+        }
+        if !header {
+            continue;
+        }
+        if line == b"\r\n" {
+            (header, open, nested) = (nested, false, false);
+            continue;
+        }
+        let value = if open && matches!(line[0], b' ' | b'\t') {
+            line
+        } else if let Some((name, value)) = field(line) {
+            content_type = name.eq_ignore_ascii_case(b"Content-Type");
+            untyped = content_type;
+            value
+        } else {
+            header = false;
+            continue;
+        };
+        if !line.is_ascii() {
+            return true;
+        }
+        open = true;
+        if content_type {
+            boundaries.extend(boundary(value));
+        }
+        if untyped && !value.trim_ascii().is_empty() {
+            untyped = false;
+            nested |= is_message(value);
+        }
+    }
+    false
+}
+
+/// Whether a part with this Content-Type is itself a message. The other `message/` types, like a
+/// delivery status, aren't.
+fn is_message(content_type: &[u8]) -> bool {
+    let media_type = content_type
+        .trim_ascii_start()
+        .split(|b| matches!(b, b';' | b'(') || b.is_ascii_whitespace())
+        .next()
+        .unwrap_or_default();
+    [&b"message/rfc822"[..], b"message/global"]
+        .iter()
+        .any(|t| media_type.eq_ignore_ascii_case(t))
+}
+
+/// Where `what` begins in `line`, whatever its case.
+fn find(line: &[u8], what: &[u8]) -> Option<usize> {
+    line.windows(what.len())
+        .position(|w| w.eq_ignore_ascii_case(what))
+}
+
+/// The `boundary` parameter on this line of a header (RFC 2046, 5.1.1).
+fn boundary(line: &[u8]) -> Option<&[u8]> {
+    const NAME: &[u8] = b"boundary=";
+    let value = &line[find(line, NAME)? + NAME.len()..];
+    let value = match value.strip_prefix(b"\"") {
+        Some(quoted) => quoted.split(|b| *b == b'"').next()?,
+        None => value
+            .split(|b| *b == b';' || b.is_ascii_whitespace())
+            .next()?,
+    };
+    (!value.is_empty()).then_some(value)
+}
+
+/// The name and value of the header field that begins on this line, if one does (RFC 5322, 2.2), even
+/// with blanks before the colon.
+fn field(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    let colon = line.iter().position(|b| *b == b':')?;
+    let name = line[..colon].trim_ascii_end();
+    let valid = !name.is_empty() && name.iter().all(u8::is_ascii_graphic);
+    valid.then_some((name, &line[colon + 1..]))
+}
+
 /// Dot-stuffing for DATA, a piece at a time, so the message is never copied whole.
 struct DotStuffer {
     at_line_start: bool,
@@ -591,6 +715,82 @@ mod tests {
             s.feed(&msg[cut..], &mut out);
             s.finish(&mut out);
             assert_eq!(out.as_slice(), dot_stuff(msg).as_slice(), "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn internationalized_headers_are_found_at_any_level() {
+        const PART: &str = "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n";
+        for (message, want) in [
+            ("Subject: \u{fc}\r\n\r\nhi\r\n".to_owned(), true),
+            ("Subject: a\r\n \u{fc}\r\n\r\nhi\r\n".to_owned(), true),
+            ("Subject : \u{fc}\r\n\r\nhi\r\n".to_owned(), true),
+            ("Subject: a\r\n\r\nhi\r\n".to_owned(), false),
+            // Only the text is.
+            (
+                "Subject: a\r\n\r\nTo: \u{fc}\r\n\r\nTo: \u{fc}\r\n".to_owned(),
+                false,
+            ),
+            (
+                "Subject: a\r\n\r\n-----Original Message-----\r\nFrom: \u{fc}\r\n".to_owned(),
+                false,
+            ),
+            (format!("{PART}\u{fc}: x\r\n"), false),
+            (format!("{PART}\r\nhi\r\n--b--\r\nTo: \u{fc}\r\n"), false),
+            (
+                format!("{PART}Content-Type: text/plain\r\n\r\n\u{fc}\r\n--b--\r\n"),
+                false,
+            ),
+            (format!("{PART}\r\nTo: \u{fc}\r\n--b--\r\n"), false),
+            // A part's are.
+            (
+                "Content-Type: multipart/mixed;\r\n\tBoundary=\"a b\"; x=y\r\n\r\n--a b\r\nX: \u{fc}\r\n".to_owned(),
+                true,
+            ),
+            (
+                format!(
+                    "{PART}\r\nhi\r\n--b\r\nContent-Disposition: attachment;\r\n\tfilename=\"\u{fc}\"\r\n\r\nx\r\n--b--\r\n"
+                ),
+                true,
+            ),
+            (
+                format!("{PART}Content-Type: Message/RFC822\r\n\r\nSubject: \u{fc}\r\n\r\nhi\r\n"),
+                true,
+            ),
+            (
+                format!(
+                    "{PART}Content-Type:\r\n message/global\r\n\r\nTo: a\r\n\r\nTo: \u{fc}\r\n"
+                ),
+                false,
+            ),
+            (
+                format!("{PART}Content-Type:\r\n message/global; x=y\r\n\r\nTo: \u{fc}\r\n"),
+                true,
+            ),
+            // What only looks like an attached message isn't one.
+            (
+                format!(
+                    "{PART}Content-Type: message/global-delivery-status\r\n\r\nX: \u{fc}\r\n"
+                ),
+                false,
+            ),
+            (
+                format!("{PART}Content-Type: message/global-headers\r\n\r\nTo: \u{fc}\r\n"),
+                false,
+            ),
+            (
+                format!(
+                    "{PART}Content-Type: text/plain;\r\n name=\"message/rfc822\"\r\n\r\nTo: \u{fc}\r\n"
+                ),
+                false,
+            ),
+            (
+                "Subject: message/rfc822; boundary=b\r\n\r\nTo: \u{fc}\r\n--b\r\nTo: \u{fc}\r\n"
+                    .to_owned(),
+                false,
+            ),
+        ] {
+            assert_eq!(utf8_headers(message.as_bytes()), want, "{message}");
         }
     }
 
