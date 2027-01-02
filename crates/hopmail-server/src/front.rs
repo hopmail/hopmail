@@ -1,0 +1,569 @@
+//! A front end's process: it takes connections, ends their TLS, and hands each to the protocol.
+//!
+//! It keeps nothing that outlives a connection (ARC.17).
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use hopmail_core::telemetry::kind;
+use hopmail_model::{Delivery, EdgeChecks, Parsers, SignIn};
+use tokio::io::AsyncWriteExt as _;
+use tokio::net::TcpListener;
+use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinSet;
+
+use crate::config::{Peer, PeerRole};
+use crate::metrics;
+use crate::role::{FrontSettings, Role};
+use crate::tls::{Accepted, PeerCertificate, Tls, is_post_quantum};
+use crate::wire::Stream;
+
+/// How often files are looked at (NET.5).
+const LOOK: Duration = Duration::from_secs(60);
+/// How often a certificate that expires soon is mentioned (NET.6).
+const REMIND: Duration = Duration::from_hours(24);
+
+/// A connection inside TLS, as a protocol gets it.
+pub struct Connection {
+    /// What the client says and hears.
+    pub stream: Box<dyn Stream>,
+    /// Who it is, by its certificate. Only LMTP has any.
+    pub peer: Option<KnownPeer>,
+    /// Turns true when the server stops: finish politely.
+    pub stop: watch::Receiver<bool>,
+}
+
+/// A peer whose certificate names it, and which the config knows by that name (INB.20).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KnownPeer {
+    /// Its name and what it may do.
+    pub peer: Peer,
+    /// Every name in its certificate.
+    pub names: Vec<String>,
+}
+
+/// What a protocol is made from. Each takes what it needs; the store refuses it the rest.
+#[derive(Clone)]
+pub struct Parts {
+    /// What the front end was told.
+    pub settings: FrontSettings,
+    /// The largest message taken.
+    pub max_message: u64,
+    /// The store, for a protocol people sign in to. They come from a network nobody knows (PWD.15).
+    pub sign_in: Arc<dyn SignIn>,
+    /// The store, for LMTP.
+    pub delivery: Arc<dyn Delivery>,
+    /// The store, for LMTP.
+    pub edge_checks: Arc<dyn EdgeChecks>,
+    /// Parsers, each in its own process.
+    pub parsers: Arc<dyn Parsers>,
+}
+
+/// A protocol.
+#[async_trait]
+pub trait Protocol: Send + Sync + 'static {
+    /// Serves one connection until it's over.
+    async fn serve(&self, connection: Connection);
+}
+
+/// The protocol of `role`. A crate that's built takes its line here.
+pub fn protocol(role: Role, _parts: &Parts) -> Option<Arc<dyn Protocol>> {
+    let goodbye: &[u8] = match role {
+        Role::Store | Role::Parse => return None,
+        Role::Lmtp => b"421 4.3.2 LMTP isn't available yet\r\n",
+        Role::Imap => b"* BYE IMAP isn't available yet\r\n",
+        Role::Jmap => {
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        }
+    };
+    Some(Arc::new(Goodbye(goodbye)))
+}
+
+/// Says that the protocol isn't there, and closes.
+struct Goodbye(&'static [u8]);
+
+#[async_trait]
+impl Protocol for Goodbye {
+    async fn serve(&self, mut connection: Connection) {
+        // Whether the client still listens doesn't matter.
+        let _ = connection.stream.write_all(self.0).await;
+        let _ = connection.stream.shutdown().await;
+    }
+}
+
+/// Where connections come from: a listener, or pipes in a test.
+#[async_trait]
+pub trait Accept: Send {
+    /// What a connection is.
+    type Stream: Stream;
+    /// The next one.
+    async fn next(&mut self) -> std::io::Result<Self::Stream>;
+}
+
+#[async_trait]
+impl Accept for TcpListener {
+    type Stream = tokio::net::TcpStream;
+    async fn next(&mut self) -> std::io::Result<Self::Stream> {
+        let (stream, _): (_, SocketAddr) = self.accept().await?;
+        stream.set_nodelay(true)?;
+        Ok(stream)
+    }
+}
+
+/// Takes connections until `stop`, then waits for those that are open.
+pub async fn serve<A: Accept>(
+    mut connections: A,
+    tls: Arc<Tls>,
+    settings: &FrontSettings,
+    protocol: Arc<dyn Protocol>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let places = Arc::new(Semaphore::new(settings.max_connections as usize));
+    let peers: Arc<[Peer]> = settings.peers.clone().into();
+    let mut open = JoinSet::new();
+    loop {
+        // With every place taken, the next ones wait in the listener's queue.
+        let next = async {
+            let place = places.clone().acquire_owned().await;
+            (place, connections.next().await)
+        };
+        let (place, stream) = tokio::select! {
+            biased;
+            _ = stop.wait_for(|stop| *stop) => break,
+            next = next => next,
+        };
+        while open.try_join_next().is_some() {}
+        let (Ok(place), Ok(stream)) = (place, stream) else {
+            // A client that left again, or no descriptors left: don't spin.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        };
+        metrics::with(|c| {
+            c.accepted += 1;
+            c.open += 1;
+        });
+        let (tls, peers, protocol) = (tls.clone(), peers.clone(), protocol.clone());
+        let stop = stop.clone();
+        open.spawn(async move {
+            let _open = Open;
+            let _place = place;
+            one(stream, &tls, &peers, &*protocol, stop).await;
+        });
+    }
+    drop(connections);
+    while open.join_next().await.is_some() {}
+}
+
+struct Open;
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        metrics::with(|c| c.open = c.open.saturating_sub(1));
+    }
+}
+
+fn refused(reason: &str) {
+    metrics::with(|c| *c.refused.entry(reason.to_owned()).or_default() += 1);
+}
+
+async fn one<S: Stream>(
+    stream: S,
+    tls: &Tls,
+    peers: &[Peer],
+    protocol: &dyn Protocol,
+    stop: watch::Receiver<bool>,
+) {
+    let Accepted {
+        stream,
+        peer,
+        chain,
+        group,
+    } = match tls.accept(stream).await {
+        Ok(accepted) => accepted,
+        Err(e) => {
+            refused("handshake");
+            // Anyone can fail one, so it's no warning.
+            tracing::debug!(error = %e, "TLS handshake failed");
+            return;
+        }
+    };
+    let hybrid = is_post_quantum(group);
+    let label = if hybrid { "hybrid" } else { "classical" };
+    metrics::with(|c| *c.tls.entry(label.to_owned()).or_default() += 1);
+    let until = peer.as_ref().map(|p| p.until);
+    let peer = match peer.map(|p| known(p, peers)).transpose() {
+        Ok(peer) => peer,
+        Err(names) => {
+            refused("name");
+            metrics::count(kind::TLS);
+            tracing::warn!(
+                kind = kind::TLS,
+                names = names.join(","),
+                "a peer with a good certificate isn't in `server.lmtp.peer`"
+            );
+            return;
+        }
+    };
+    if !hybrid
+        && peer
+            .as_ref()
+            .is_some_and(|p| p.peer.role == PeerRole::Drain)
+    {
+        // Between our own parts there's nothing else (NET.2).
+        refused("group");
+        metrics::count(kind::TLS);
+        tracing::warn!(
+            kind = kind::TLS,
+            "the drain offered no post-quantum key exchange"
+        );
+        return;
+    }
+    let connection = Connection {
+        stream: Box::new(stream),
+        peer,
+        stop,
+    };
+    let served = protocol.serve(connection);
+    let Some(until) = until else {
+        return served.await;
+    };
+    // A connection ends with the certificate it was opened with, or the trust in it (CRT.7).
+    let left = until.saturating_sub(now());
+    let left = Duration::from_secs(left.try_into().unwrap_or_default());
+    let over = tokio::select! {
+        () = served => return,
+        () = tokio::time::sleep(left) => "expired",
+        () = tls.distrusted(&chain) => "is from no CA in `server.service_ca` any more",
+    };
+    tracing::info!("a connection was ended: the peer's certificate {over}");
+}
+
+/// The one peer a certificate names, or its names if it's none of them, or more than one.
+fn known(certificate: PeerCertificate, peers: &[Peer]) -> Result<KnownPeer, Vec<String>> {
+    let names = certificate.names;
+    let mut named = peers.iter().filter(|p| names.contains(&p.name));
+    match (named.next(), named.next()) {
+        (Some(peer), None) => Ok(KnownPeer {
+            peer: peer.clone(),
+            names,
+        }),
+        _ => Err(names),
+    }
+}
+
+fn now() -> i64 {
+    hopmail_model::Time::now().0 / 1000
+}
+
+/// Takes over certificates and trust that have changed, now and then and when told to, and says
+/// when one expires soon.
+pub async fn watch_files(tls: Arc<Tls>, reload: Arc<tokio::sync::Notify>) {
+    let mut look = tokio::time::interval(LOOK);
+    let mut reminded = None;
+    loop {
+        tokio::select! {
+            _ = look.tick() => {}
+            () = reload.notified() => {}
+        }
+        // Reading files blocks, if briefly.
+        let looked = tls.clone();
+        let expiry = tokio::task::spawn_blocking(move || {
+            looked.reload();
+            looked.expiry(now())
+        });
+        let Ok((first, soon)) = expiry.await else {
+            continue;
+        };
+        metrics::with(|c| c.certificate_expires = Some(first));
+        if soon.is_empty() {
+            reminded = None;
+            continue;
+        }
+        if reminded.is_some_and(|at: tokio::time::Instant| at.elapsed() < REMIND) {
+            continue;
+        }
+        reminded = Some(tokio::time::Instant::now());
+        for (file, until) in soon {
+            metrics::count(kind::CERTIFICATE);
+            let days = (until - now()).div_euclid(86_400);
+            tracing::error!(
+                kind = kind::CERTIFICATE,
+                file = %file.display(),
+                days,
+                "a certificate {}", if days < 0 { "has expired" } else { "expires soon" }
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hopmail_model::memory::{FakeParser, MemoryStore};
+    use tempfile::TempDir;
+    use tokio::io::{AsyncReadExt as _, DuplexStream};
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::tls::Clients;
+    use crate::tls::tests::{Ca, connect};
+
+    struct Pipes(mpsc::Receiver<DuplexStream>);
+
+    #[async_trait]
+    impl Accept for Pipes {
+        type Stream = DuplexStream;
+        async fn next(&mut self) -> std::io::Result<DuplexStream> {
+            match self.0.recv().await {
+                Some(pipe) => Ok(pipe),
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    /// Says who the peer is, then waits for the server to stop.
+    struct Whoami;
+
+    #[async_trait]
+    impl Protocol for Whoami {
+        async fn serve(&self, mut connection: Connection) {
+            let name = match &connection.peer {
+                Some(known) => format!("{} {:?}\n", known.peer.name, known.peer.role),
+                None => "nobody\n".to_owned(),
+            };
+            let _ = connection.stream.write_all(name.as_bytes()).await;
+            let _ = connection.stream.flush().await;
+            let _ = connection.stop.wait_for(|stop| *stop).await;
+            let _ = connection.stream.write_all(b"bye\n").await;
+            let _ = connection.stream.shutdown().await;
+        }
+    }
+
+    struct Server {
+        pipes: mpsc::Sender<DuplexStream>,
+        stop: watch::Sender<bool>,
+        done: tokio::task::JoinHandle<()>,
+        ca: Ca,
+        service: Ca,
+        tls: Arc<Tls>,
+        dir: TempDir,
+    }
+
+    fn peer(name: &str, role: PeerRole) -> Peer {
+        let name = name.to_owned();
+        Peer { name, role }
+    }
+
+    fn server(protocol: Arc<dyn Protocol>, max_connections: u32) -> Server {
+        let (ca, service, dir) = (Ca::new(), Ca::new(), TempDir::new().unwrap());
+        let bundle = dir.path().join("service.pem");
+        std::fs::write(&bundle, &service.pem).unwrap();
+        let settings = FrontSettings {
+            hostname: "mail.example.org".into(),
+            domains: vec!["example.org".into()],
+            tls: ca.write(&dir, &["mail.example.org"], (-1, 90)),
+            clients: Clients::WithCertificate { ca: bundle },
+            peers: vec![
+                peer("drain.example.org", PeerRole::Drain),
+                peer("mta.example.org", PeerRole::Mta),
+            ],
+            max_connections,
+        };
+        let tls = Arc::new(Tls::new(&settings.tls, settings.clients.clone()).unwrap());
+        let (pipes, taken) = mpsc::channel(10);
+        let (stop, stopped) = watch::channel(false);
+        let used = tls.clone();
+        let done = tokio::spawn(async move {
+            serve(Pipes(taken), used, &settings, protocol, stopped).await;
+        });
+        Server {
+            pipes,
+            stop,
+            done,
+            ca,
+            service,
+            tls,
+            dir,
+        }
+    }
+
+    impl Server {
+        async fn pipe(&self) -> DuplexStream {
+            let (ours, theirs) = tokio::io::duplex(1 << 16);
+            self.pipes.send(theirs).await.unwrap();
+            ours
+        }
+
+        /// What someone with a certificate for `name` from the service CA is told first.
+        async fn as_peer(&self, name: &str) -> String {
+            self.told(self.ca.client(Some((&self.service, name)))).await
+        }
+
+        /// What this client is told first.
+        async fn told(&self, client: rustls::ClientConfig) -> String {
+            let mut heard = [0; 100];
+            let Ok(mut stream) = connect(client, self.pipe().await).await else {
+                return String::new();
+            };
+            let n = stream.read(&mut heard).await.unwrap_or(0);
+            String::from_utf8_lossy(&heard[..n]).into_owned()
+        }
+    }
+
+    /// INB.20, NET.4.
+    #[tokio::test]
+    async fn a_peer_is_known_by_the_name_in_its_certificate() {
+        let server = server(Arc::new(Whoami), 10);
+        assert_eq!(
+            server.as_peer("Drain.example.org").await,
+            "drain.example.org Drain\n"
+        );
+        assert_eq!(
+            server.as_peer("mta.example.org").await,
+            "mta.example.org Mta\n"
+        );
+        for stranger in ["web.example.org", "example.org", "*.example.org"] {
+            assert_eq!(server.as_peer(stranger).await, "", "{stranger}");
+        }
+    }
+
+    /// NET.2.
+    #[tokio::test]
+    async fn the_drain_has_to_be_post_quantum() {
+        let server = server(Arc::new(Whoami), 10);
+        let old = |name| server.ca.classical_client(Some((&server.service, name)));
+        assert_eq!(server.told(old("drain.example.org")).await, "");
+        // An MTA isn't ours to upgrade.
+        let mta = server.told(old("mta.example.org")).await;
+        assert_eq!(mta, "mta.example.org Mta\n");
+    }
+
+    /// Waits for the end of a connection that has just been told who it is, at most two days.
+    async fn end(mut stream: impl tokio::io::AsyncRead + Unpin) -> Duration {
+        stream.read_exact(&mut [0; 20]).await.unwrap();
+        let began = tokio::time::Instant::now();
+        let mut rest = Vec::new();
+        let days = Duration::from_hours(48);
+        let read = tokio::time::timeout(days, stream.read_to_end(&mut rest)).await;
+        assert!(read.is_ok(), "it's still open");
+        assert!(rest.is_empty(), "the protocol had no say in it");
+        began.elapsed()
+    }
+
+    /// CRT.7.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_ends_when_its_certificate_expires() {
+        let server = server(Arc::new(Whoami), 10);
+        let client = server
+            .ca
+            .client_for((&server.service, "mta.example.org"), 1);
+        let stream = connect(client, server.pipe().await).await.unwrap();
+        let took = end(stream).await;
+        let day = Duration::from_hours(24);
+        assert!((Duration::from_hours(23)..=day).contains(&took), "{took:?}");
+    }
+
+    /// CRT.7.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_ends_when_its_ca_is_no_longer_trusted() {
+        let server = server(Arc::new(Whoami), 10);
+        let replace = |pem: String, seconds| {
+            let bundle = server.dir.path().join("service.pem");
+            std::fs::write(&bundle, pem).unwrap();
+            let file = std::fs::File::options().write(true).open(&bundle).unwrap();
+            let later = std::time::SystemTime::now() + Duration::from_secs(seconds);
+            file.set_modified(later).unwrap();
+            server.tls.reload();
+        };
+        let client = server.ca.client(Some((&server.service, "mta.example.org")));
+        let stream = connect(client, server.pipe().await).await.unwrap();
+        let ended = tokio::spawn(end(stream));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        // Another beside it changes nothing.
+        replace(format!("{}{}", server.service.pem, server.ca.pem), 10);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(!ended.is_finished());
+        replace(server.ca.pem.clone(), 20);
+        let took = ended.await.unwrap();
+        assert!(took <= Duration::from_secs(121), "{took:?}");
+    }
+
+    #[test]
+    fn a_certificate_with_two_roles_is_refused() {
+        let peers = [
+            peer("drain.example.org", PeerRole::Drain),
+            peer("mta.example.org", PeerRole::Mta),
+        ];
+        let with = |names: &[&str]| {
+            let names = names.iter().map(ToString::to_string).collect();
+            known(PeerCertificate { names, until: 0 }, &peers)
+        };
+        assert!(with(&["drain.example.org", "other"]).is_ok());
+        assert!(with(&["drain.example.org", "mta.example.org"]).is_err());
+        assert!(with(&[]).is_err());
+    }
+
+    #[tokio::test]
+    async fn stopping_lets_open_connections_finish() {
+        let server = server(Arc::new(Whoami), 10);
+        let client = server.ca.client(Some((&server.service, "mta.example.org")));
+        let mut stream = connect(client, server.pipe().await).await.unwrap();
+        let mut first = [0; 20];
+        stream.read_exact(&mut first).await.unwrap();
+        assert!(!server.done.is_finished());
+        server.stop.send_replace(true);
+        let mut rest = String::new();
+        stream.read_to_string(&mut rest).await.unwrap();
+        assert_eq!(rest, "bye\n");
+        server.done.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_too_many_waits_for_a_place() {
+        let server = server(Arc::new(Whoami), 1);
+        let client = || server.ca.client(Some((&server.service, "mta.example.org")));
+        let mut first = connect(client(), server.pipe().await).await.unwrap();
+        first.read_exact(&mut [0; 20]).await.unwrap();
+        let second = tokio::spawn(connect(client(), server.pipe().await));
+        tokio::task::yield_now().await;
+        assert!(!second.is_finished());
+        server.stop.send_replace(true);
+        assert!(second.await.unwrap().is_err(), "the server stopped first");
+    }
+
+    #[tokio::test]
+    async fn a_protocol_that_is_not_there_yet_says_so() {
+        let store = Arc::new(MemoryStore::new(Arc::new(FakeParser)));
+        for (role, says) in [
+            (Role::Lmtp, "421 4.3.2 "),
+            (Role::Imap, "* BYE "),
+            (Role::Jmap, "HTTP/1.1 503 "),
+        ] {
+            let parts = Parts {
+                settings: FrontSettings {
+                    hostname: String::new(),
+                    domains: vec![],
+                    tls: crate::config::CertFiles {
+                        cert: "c".into(),
+                        key: "k".into(),
+                    },
+                    clients: Clients::Anyone { alpn: vec![] },
+                    peers: vec![],
+                    max_connections: 1,
+                },
+                max_message: 1,
+                sign_in: store.clone(),
+                delivery: store.clone(),
+                edge_checks: store.clone(),
+                parsers: Arc::new(FakeParser),
+            };
+            let server = server(protocol(role, &parts).unwrap(), 10);
+            let heard = server.as_peer("mta.example.org").await;
+            assert!(
+                heard.starts_with(says) && heard.ends_with("\r\n"),
+                "{heard}"
+            );
+        }
+    }
+}

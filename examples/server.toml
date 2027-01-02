@@ -1,0 +1,41 @@
+# The server (`hopmail-server`). Every key is described in docs/operate/configuration.md.
+
+[log]
+level = "info"
+format = "json"
+
+[telemetry]
+listen = "[::]:9092"
+
+[server]
+hostname = "mail.example.org"
+domains = ["example.org"]
+volume = "/var/lib/hopmail"
+# Made by `hopmail-server init`. Never on the volume, nor in its backups.
+root_key = "/etc/hopmail/keys/root.key"
+tls = { cert = "/etc/hopmail/tls/tls.crt", key = "/etc/hopmail/tls/tls.key" }
+# The CAs of the certificates that whoever delivers by LMTP presents.
+service_ca = "/etc/hopmail/tls/service-ca.crt"
+
+# Each of these tables runs a front end.
+[server.imap]
+listen = "[::]:993"
+
+[server.jmap]
+listen = "[::]:443"
+
+[server.lmtp]
+listen = "[::]:24"
+
+# Who may deliver, by the name in its certificate, and as what.
+[[server.lmtp.peer]]
+name = "mx.example.org"
+role = "edge"
+
+[[server.lmtp.peer]]
+name = "drain.example.org"
+role = "drain"
+
+[[server.lmtp.peer]]
+name = "mta.example.org"
+role = "mta"
