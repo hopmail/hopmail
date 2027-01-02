@@ -29,7 +29,7 @@ pub type Hash = [u8; 32];
 /// The server's own account.
 pub const SERVER: Id = [0; 16];
 
-/// Why nothing could be written out.
+/// Why not everything was read or written out.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -45,7 +45,17 @@ pub enum Error {
     /// The directory to write to has something in it.
     #[error("the output directory isn't empty")]
     NotEmpty,
-    /// Writing failed.
+    /// The directory to write to can't be used. Nothing was written out.
     #[error("can't write the output: {0}")]
     Output(std::io::Error),
+    /// Writing failed partway: some of the output is there, and some isn't.
+    #[error("the output isn't complete, as writing it failed: {why}")]
+    Stopped {
+        /// What was found until then.
+        report: Report,
+        /// What was written until then.
+        written: Written,
+        /// What failed.
+        why: std::io::Error,
+    },
 }

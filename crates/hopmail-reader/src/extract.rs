@@ -12,9 +12,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{DirBuilder, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::io::{self, ErrorKind, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -43,19 +43,25 @@ pub struct Written {
 }
 
 /// Writes everything in the volume to `out`, which has to be empty or not there yet, and outside
-/// the volume. The report says what couldn't be read.
+/// the volume. The report says what couldn't be read, also where writing fails partway and ends it:
+/// see [`Error::Stopped`].
 pub fn extract(volume: &Path, key: &Key, out: &Path) -> Result<(Report, Written), Error> {
     let files = Files::open(volume)?;
     let mut report = Report::default();
     let Some(keys) = unlock(&files, key, &mut report) else {
         return Err(Error::Locked(report));
     };
-    let volume = volume.canonicalize().map_err(Error::Volume)?;
-    if inside(out, &volume).map_err(Error::Output)? {
+    // From here on only the resolved path is used: what's checked is what's written to.
+    let out = resolve(out).map_err(Error::Output)?;
+    if inside(&out, volume)? {
         return Err(Error::Inside);
     }
-    make_dir(out)?;
-    if std::fs::read_dir(out)
+    make_dir(&out).map_err(Error::Output)?;
+    // And again, now that it's there.
+    if inside(&out.canonicalize().map_err(Error::Output)?, volume)? {
+        return Err(Error::Inside);
+    }
+    if std::fs::read_dir(&out)
         .map_err(Error::Output)?
         .next()
         .is_some()
@@ -63,41 +69,66 @@ pub fn extract(volume: &Path, key: &Key, out: &Path) -> Result<(Report, Written)
         return Err(Error::NotEmpty);
     }
     let mut writer = Writer {
-        out: out.to_owned(),
+        out,
         accounts: Names::default(),
         now: None,
         written: Written::default(),
     };
-    walk(&files, &keys, &mut report, &mut writer)?;
-    Ok((report, writer.written))
+    let walked = walk(&files, &keys, &mut report, &mut writer);
+    let written = writer.written;
+    match walked {
+        Ok(()) => Ok((report, written)),
+        Err(why) => Err(Error::Stopped {
+            report,
+            written,
+            why,
+        }),
+    }
 }
 
-/// Whether `out`, which may not be there yet, would be in the volume.
-fn inside(out: &Path, volume: &Path) -> std::io::Result<bool> {
-    let out = std::path::absolute(out)?;
-    let there = out.ancestors().find_map(|dir| dir.canonicalize().ok());
-    Ok(there.is_some_and(|dir| dir.starts_with(volume)))
+/// Where a path leads, though its end may not be there yet: no link and no `..` is left in it.
+fn resolve(path: &Path) -> io::Result<PathBuf> {
+    let mut at = PathBuf::new();
+    for component in std::path::absolute(path)?.components() {
+        if component == Component::ParentDir {
+            at.pop();
+            continue;
+        }
+        at.push(component);
+        match at.canonicalize() {
+            Ok(there) => at = there,
+            // Not there, unless it's a link that leads nowhere.
+            Err(e) if e.kind() == ErrorKind::NotFound && !at.is_symlink() => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(at)
+}
+
+/// Whether a resolved path is in the volume, by whatever name or mount it gets there.
+fn inside(out: &Path, volume: &Path) -> Result<bool, Error> {
+    let volume = volume.metadata().map_err(Error::Volume)?;
+    let volume = (volume.dev(), volume.ino());
+    let mut above = out.ancestors().filter_map(|dir| dir.metadata().ok());
+    Ok(above.any(|dir| (dir.dev(), dir.ino()) == volume))
 }
 
 /// Mail is private: nobody else on this machine may read what's written.
-fn make_dir(dir: &Path) -> Result<(), Error> {
-    let made = DirBuilder::new().recursive(true).mode(0o700).create(dir);
-    made.map_err(Error::Output)
+fn make_dir(dir: &Path) -> io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)
 }
 
-fn write(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path);
-    let written = file.and_then(|mut file| file.write_all(bytes));
-    written.map_err(Error::Output)
+    file?.write_all(bytes)
 }
 
-fn write_json(path: &Path, value: &impl Serialize) -> Result<(), Error> {
-    let json = serde_json::to_vec_pretty(value);
-    write(path, &json.map_err(|e| Error::Output(e.into()))?)
+fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    write(path, &serde_json::to_vec_pretty(value)?)
 }
 
 /// Names already given in one directory, as a filesystem that ignores case sees them.
@@ -105,14 +136,20 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<(), Error> {
 struct Names(BTreeSet<String>);
 
 impl Names {
-    /// A file name for `wanted`, which may be anything, with the id added if it's taken.
+    /// A file name for `wanted`, which may be anything, with the id added if it's taken. That may be
+    /// taken too, since a name can be chosen to look like one of these: then a number is added.
     fn give(&mut self, wanted: &str, id: &Id) -> String {
-        let name = safe(wanted);
-        if self.0.insert(name.to_lowercase()) {
-            return name;
+        let plain = safe(wanted);
+        let mut name = plain.clone();
+        let mut more = 1_u64;
+        // By way of upper case, as some letters only meet there.
+        while !self.0.insert(name.to_uppercase().to_lowercase()) {
+            name = format!("{plain}-{}", hex::encode(id));
+            if more > 1 {
+                name = format!("{name}-{more}");
+            }
+            more += 1;
         }
-        let name = format!("{name}-{}", hex::encode(id));
-        self.0.insert(name.to_lowercase());
         name
     }
 }
@@ -223,7 +260,7 @@ impl Folder {
         message: &Message,
         place: Option<(u64, bool)>,
         body: &[u8],
-    ) -> Result<(), Error> {
+    ) -> io::Result<()> {
         let id = hex::encode(message.id);
         let wanted = place.map_or_else(|| id.clone(), |(uid, _)| uid.to_string());
         let file = format!("{}.eml", self.names.give(&wanted, &message.id));
@@ -241,7 +278,7 @@ impl Folder {
         Ok(())
     }
 
-    fn end(mut self) -> Result<(), Error> {
+    fn end(mut self) -> io::Result<()> {
         self.entries.sort_by_key(|e| (e.uid, e.id.clone()));
         write_json(&self.dir.join("messages.json"), &self.entries)
     }
@@ -262,7 +299,9 @@ struct Writer {
 }
 
 impl Sink for Writer {
-    fn account(&mut self, account: &Account) -> Result<(), Error> {
+    type Error = io::Error;
+
+    fn account(&mut self, account: &Account) -> io::Result<()> {
         let id = hex::encode(account.id);
         let name = account.info.as_ref().map(|info| info.name.clone());
         let wanted = match &name {
@@ -311,7 +350,7 @@ impl Sink for Writer {
         Ok(())
     }
 
-    fn object(&mut self, account: &Account, object: &Object) -> Result<(), Error> {
+    fn object(&mut self, account: &Account, object: &Object) -> io::Result<()> {
         let Some(now) = &mut self.now else {
             return Ok(());
         };
@@ -360,7 +399,7 @@ impl Sink for Writer {
         write(&dir.join(format!("{}.{end}", hex::encode(object.id))), body)
     }
 
-    fn end(&mut self, _: &Account) -> Result<(), Error> {
+    fn end(&mut self, _: &Account) -> io::Result<()> {
         let Some(now) = self.now.take() else {
             return Ok(());
         };
@@ -396,6 +435,20 @@ mod tests {
             names.give("work", &[2; 16]),
             format!("work-{}", "02".repeat(16))
         );
+    }
+
+    #[test]
+    fn a_name_that_looks_like_a_given_one_is_not_given_twice() {
+        let mut names = Names::default();
+        let id = [3; 16];
+        let taken = format!("X-{}", hex::encode(id));
+        for wanted in ["X", &taken, &format!("{taken}-2")] {
+            assert_eq!(names.give(wanted, &[1; 16]), wanted);
+        }
+        assert_eq!(names.give("X", &id), format!("{taken}-3"));
+        // Both are an S in upper case.
+        assert_eq!(names.give("s", &id), "s");
+        assert_ne!(names.give("\u{17f}", &id), "\u{17f}");
     }
 
     #[test]

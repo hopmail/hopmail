@@ -1,6 +1,7 @@
 //! A volume, or a backup of one: `docs/storage/backup.md`. Nothing here writes.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -207,22 +208,25 @@ pub struct Object {
 
 /// Where what's read goes.
 pub trait Sink {
-    fn account(&mut self, account: &Account) -> Result<(), Error>;
-    fn object(&mut self, account: &Account, object: &Object) -> Result<(), Error>;
-    fn end(&mut self, account: &Account) -> Result<(), Error>;
+    type Error;
+    fn account(&mut self, account: &Account) -> Result<(), Self::Error>;
+    fn object(&mut self, account: &Account, object: &Object) -> Result<(), Self::Error>;
+    fn end(&mut self, account: &Account) -> Result<(), Self::Error>;
 }
 
 /// For [`verify`], which only looks.
 struct Nowhere;
 
 impl Sink for Nowhere {
-    fn account(&mut self, _: &Account) -> Result<(), Error> {
+    type Error = Infallible;
+
+    fn account(&mut self, _: &Account) -> Result<(), Infallible> {
         Ok(())
     }
-    fn object(&mut self, _: &Account, _: &Object) -> Result<(), Error> {
+    fn object(&mut self, _: &Account, _: &Object) -> Result<(), Infallible> {
         Ok(())
     }
-    fn end(&mut self, _: &Account) -> Result<(), Error> {
+    fn end(&mut self, _: &Account) -> Result<(), Infallible> {
         Ok(())
     }
 }
@@ -237,7 +241,7 @@ pub fn verify(volume: &Path, key: Option<&Key>) -> Result<Report, Error> {
         if let Some(Key::Root(_)) = key {
             trailers::pair(&files, "recovery", &mut report);
         }
-        walk(&files, &keys, &mut report, &mut Nowhere)?;
+        let Ok(()) = walk(&files, &keys, &mut report, &mut Nowhere);
     } else {
         // What the key would have opened, its trailer still vouches for.
         if key.is_none() {
@@ -251,12 +255,12 @@ pub fn verify(volume: &Path, key: Option<&Key>) -> Result<Report, Error> {
 }
 
 /// Reads every account and every object, and hands them on.
-pub fn walk(
+pub fn walk<S: Sink>(
     files: &Files,
     keys: &Keys,
     report: &mut Report,
-    sink: &mut impl Sink,
-) -> Result<(), Error> {
+    sink: &mut S,
+) -> Result<(), S::Error> {
     files.top(report);
     let mut accounts = files.accounts(report);
     // The server's own journal names the others, so it's read first. Its id sorts first.
@@ -354,14 +358,14 @@ impl Account {
     }
 }
 
-fn objects(
+fn objects<S: Sink>(
     files: &Files,
     dir: &str,
     account: &Account,
     keys: &Keys,
     report: &mut Report,
-    sink: &mut impl Sink,
-) -> Result<(), Error> {
+    sink: &mut S,
+) -> Result<(), S::Error> {
     let there = files.objects(dir, report);
     for (id, path) in &there {
         let Some(bytes) = files.read(path, report) else {

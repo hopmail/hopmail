@@ -148,6 +148,29 @@ fn it_writes_only_to_an_empty_directory_outside_the_volume() {
         let refused = extract(dir.path(), &recovery(), &dir.path().join(inside));
         assert!(matches!(refused, Err(Error::Inside)), "{inside}");
     }
+
+    // By way of a directory that isn't there yet, and of a link.
+    let beside = tempfile::tempdir().unwrap();
+    let name = dir.path().file_name().unwrap();
+    std::os::unix::fs::symlink(dir.path(), beside.path().join("link")).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("new"), beside.path().join("nowhere")).unwrap();
+    let up = Path::new("nope/../..").join(name);
+    for way in [
+        up.join("out"),
+        up.join("no/../out"),
+        "link/out".into(),
+        "nope/../link/out".into(),
+    ] {
+        let refused = extract(dir.path(), &recovery(), &beside.path().join(&way));
+        assert!(matches!(refused, Err(Error::Inside)), "{}", way.display());
+    }
+    let refused = extract(dir.path(), &recovery(), &beside.path().join("nowhere"));
+    assert!(matches!(refused, Err(Error::Output(_))));
+    assert_eq!(std::fs::read_dir(beside.path()).unwrap().count(), 2);
+    // Such a path is fine where it leads elsewhere.
+    extract(dir.path(), &recovery(), &beside.path().join("nope/../out")).unwrap();
+    assert!(beside.path().join("out/alice").is_dir());
+
     let out = tempfile::tempdir().unwrap();
     std::fs::write(out.path().join("mine"), "").unwrap();
     let refused = extract(dir.path(), &recovery(), out.path());
@@ -507,6 +530,21 @@ fn a_swapped_object_is_caught_and_kept_apart() {
     says(&report, "1 message(s) are lost");
 }
 
+/// Anyone who names a mailbox may pick what another one gets when its own name is taken.
+#[test]
+fn mailboxes_never_share_a_directory() {
+    let third = [0xd9; 16];
+    let boxes = vec![
+        mailbox(&[0xd1; 16], "X", None),
+        mailbox(&[0xd2; 16], &format!("X-{}", hex::encode(third)), None),
+        mailbox(&third, "X", None),
+    ];
+    let one = Head::alice(1, [0; 32], 1).start().commit(&[boxes]);
+    let (out, _) = read(&journal(&[("1.seg", &one.bytes)]));
+    let listed = out.keys().filter(|p| p.ends_with("/messages.json"));
+    assert_eq!(listed.count(), 3, "{:?}", out.keys());
+}
+
 #[test]
 fn what_is_misplaced_still_comes_out() {
     let mut tree = volume().0;
@@ -585,7 +623,8 @@ fn the_command_says_how_it_went() {
         // It may be gone before it reads anything.
         let _ = child.stdin.take().unwrap().write_all(typed.as_bytes());
         let done = child.wait_with_output().unwrap();
-        (done.status.code(), String::from_utf8(done.stdout).unwrap())
+        let said = [done.stdout, done.stderr].concat();
+        (done.status.code(), String::from_utf8(said).unwrap())
     };
     let typed = KeyText::new(written("HOPRECOVERY1", &RECOVERY) + "\n");
     let (extract, verify) = ("extract".as_ref(), "verify".as_ref());
@@ -609,4 +648,41 @@ fn the_command_says_how_it_went() {
         said.contains("DAMAGE: keyring: isn't a hopmail container"),
         "{said}"
     );
+}
+
+/// The disk is full, say: what was found until then is still said, and that the output isn't whole.
+#[test]
+fn a_write_that_fails_partway_keeps_the_report() {
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (at, out, key) = (
+        dir.path().join("volume"),
+        dir.path().join("out"),
+        dir.path().join("key"),
+    );
+    let mut tree = volume().0;
+    tree.remove("keyring.2");
+    save(&tree, &at);
+    std::fs::write(&key, written("HOPRECOVERY1", &RECOVERY)).unwrap();
+    // No file may have more than 64 KiB, and two messages do.
+    let done = Command::new("bash")
+        .args(["-c", "trap '' XFSZ; ulimit -f 64; exec \"$0\" \"$@\""])
+        .arg(env!("CARGO_BIN_EXE_hopmail-reader"))
+        .args([
+            "extract".as_ref(),
+            at.as_os_str(),
+            out.as_ref(),
+            "--key-file".as_ref(),
+            key.as_ref(),
+        ])
+        .output()
+        .unwrap();
+    let said = String::from_utf8(done.stdout).unwrap();
+    let why = String::from_utf8(done.stderr).unwrap();
+    assert_eq!(done.status.code(), Some(3), "{said}{why}");
+    assert!(said.contains("DAMAGE: keyring.2: is missing"), "{said}");
+    assert!(said.contains("messages in 1 accounts"), "{said}");
+    assert!(why.contains("the output isn't complete"), "{why}");
+    assert!(out.join("alice/mail/Inbox/1.eml").is_file());
 }
