@@ -50,6 +50,53 @@ pub(crate) fn blobs_of(email: &Map<String, Value>) -> BTreeMap<String, u64> {
     found
 }
 
+/// What's left of the largest message. Whatever is copied into one is counted first: a client can
+/// name one text many times over.
+struct Room {
+    texts: u64,
+    fields: u64,
+    /// Something didn't fit. What was made until then is of no use.
+    over: bool,
+}
+
+impl Room {
+    fn new(most: u64) -> Self {
+        Self {
+            texts: most,
+            fields: most,
+            over: false,
+        }
+    }
+
+    /// Whether a text of `bytes` still fits.
+    fn text(&mut self, bytes: usize) -> bool {
+        match self.texts.checked_sub(bytes as u64) {
+            Some(left) if !self.over => self.texts = left,
+            _ => self.over = true,
+        }
+        !self.over
+    }
+
+    /// Whether the value of a header field still fits, in the pieces it's folded from.
+    fn field(&mut self, value: &Value) -> bool {
+        /// What a piece takes, besides what's in it.
+        const PIECE: u64 = 64;
+        fn size(value: &Value) -> u64 {
+            match value {
+                Value::String(text) => text.len() as u64 + text.matches(' ').count() as u64 * PIECE,
+                Value::Array(all) => all.iter().map(size).sum(),
+                Value::Object(all) => all.values().map(size).sum(),
+                _ => 0,
+            }
+        }
+        match self.fields.checked_sub(size(value)) {
+            Some(left) if !self.over => self.fields = left,
+            _ => self.over = true,
+        }
+        !self.over
+    }
+}
+
 /// Header fields: each name and everything after the colon.
 #[derive(Default)]
 struct Fields(Vec<(String, String)>);
@@ -64,8 +111,14 @@ impl Fields {
     }
 
     /// Takes every `header:` property of `record`. `names` are the fields it has already, which
-    /// can't be given again.
-    fn take(&mut self, record: &mut Record, names: &mut BTreeSet<String>, mime: bool) {
+    /// can't be given again. Stops at one there's no room for.
+    fn take(
+        &mut self,
+        record: &mut Record,
+        names: &mut BTreeSet<String>,
+        room: &mut Room,
+        mime: bool,
+    ) {
         for property in record.names() {
             let Some(header) = HeaderProperty::read(&property) else {
                 continue;
@@ -74,6 +127,9 @@ impl Fields {
             let content = name.starts_with("content-");
             let allowed = !content || (mime && name != "content-transfer-encoding");
             let value = record.value(&property).unwrap_or_default();
+            if !room.field(&value) {
+                return;
+            }
             let fresh = names.insert(name);
             let fields = match (header.all, value) {
                 (true, Value::Array(all)) => all.into_iter(),
@@ -139,10 +195,40 @@ fn encoding(kind: &str, bytes: &[u8]) -> &'static str {
     }
 }
 
+/// How long [`with_crlf`] makes a text.
+fn len_with_crlf(text: &str) -> usize {
+    let ends = text.bytes().filter(|b| matches!(b, b'\r' | b'\n')).count();
+    text.len() + ends - 2 * text.matches("\r\n").count()
+}
+
 /// Text with the line ends that mail has.
 fn with_crlf(text: &str) -> Vec<u8> {
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    text.replace('\n', "\r\n").into_bytes()
+    let mut all = Vec::with_capacity(len_with_crlf(text));
+    let mut rest = text;
+    while let Some(at) = rest.find(['\r', '\n']) {
+        let (line, end) = rest.split_at(at);
+        all.extend(line.as_bytes());
+        all.extend(b"\r\n");
+        rest = end.strip_prefix("\r\n").unwrap_or(&end[1..]);
+    }
+    all.extend(rest.as_bytes());
+    all
+}
+
+/// The text of `bodyValues` with this id, if it's all there.
+fn value_of<'v>(values: &'v Map<String, Value>, id: &str) -> Option<&'v str> {
+    let value = values.get(id)?;
+    let flawed = |name| !matches!(value.get(name), None | Some(Value::Bool(false)));
+    let bad = flawed("isEncodingProblem") || flawed("isTruncated");
+    value.get("value")?.as_str().filter(|_| !bad)
+}
+
+/// The items of a list.
+fn items(value: Value) -> Option<Vec<Value>> {
+    match value {
+        Value::Array(all) => Some(all),
+        _ => None,
+    }
 }
 
 impl Part {
@@ -222,25 +308,22 @@ enum Place {
 struct Maker<'a> {
     values: Map<String, Value>,
     blobs: &'a Blobs,
+    room: Room,
 }
 
 impl Maker<'_> {
-    /// The text of `bodyValues` with this id, if it's all there.
-    fn value(&self, id: &str) -> Option<&str> {
-        let value = self.values.get(id)?;
-        let flawed = |name| !matches!(value.get(name), None | Some(Value::Bool(false)));
-        let bad = flawed("isEncodingProblem") || flawed("isTruncated");
-        value.get("value")?.as_str().filter(|_| !bad)
-    }
-
-    /// An `EmailBodyPart` to make. `names` are the fields the message has above it. `None` if
-    /// there's something wrong with it.
-    fn part(&self, part: &Value, place: Place, mut names: BTreeSet<String>) -> Option<Part> {
-        let mut part = Record::new(part.clone()).ok()?;
+    /// An `EmailBodyPart` to make, taken apart and not copied, because all that's in it comes
+    /// along. `names` are the fields the message has above it. `None` if there's something wrong
+    /// with it, or no room for it.
+    fn part(&mut self, part: Value, place: Place, mut names: BTreeSet<String>) -> Option<Part> {
+        let mut part = Record::new(part).ok()?;
         let mut fields = Fields::default();
-        fields.take(&mut part, &mut names, true);
+        fields.take(&mut part, &mut names, &mut self.room, true);
+        if self.room.over {
+            return None;
+        }
         let (part_id, blob_id) = (part.take("partId", text), part.take("blobId", text));
-        let parts = part.take("subParts", |v| serde_json::from_value::<Vec<Value>>(v).ok());
+        let parts = part.take("subParts", items);
         let size = part.take("size", |v| v.as_u64());
         let charset = part.take("charset", |v| text(v).filter(|c| is_token(c)));
         let name = part.take("name", |v| {
@@ -299,7 +382,11 @@ impl Maker<'_> {
                 if size.is_some() || charset.is_some() || !kind.starts_with("text/") {
                     return None;
                 }
-                let bytes = with_crlf(self.value(&id)?);
+                let text = value_of(&self.values, &id)?;
+                if !self.room.text(len_with_crlf(text)) {
+                    return None;
+                }
+                let bytes = with_crlf(text);
                 parameters.push("charset=utf-8".to_owned());
                 Content::Bytes(bytes.into())
             }
@@ -315,7 +402,7 @@ impl Maker<'_> {
                 Content::Bytes(bytes)
             }
             (None, None, Some(parts)) if !parts.is_empty() && written.is_none() => {
-                let parts = parts.iter();
+                let parts = parts.into_iter();
                 let parts = parts.map(|part| self.part(part, place, BTreeSet::new()));
                 Content::Parts(parts.collect::<Option<_>>()?)
             }
@@ -382,15 +469,15 @@ impl Maker<'_> {
     }
 
     /// The one part of `textBody` or `htmlBody`.
-    fn only(&self, record: &mut Record, name: &str, place: Place) -> Option<Part> {
-        record.take(name, |parts| match parts.as_array()?.as_slice() {
-            [part] => self.part(part, place, BTreeSet::new()),
-            _ => None,
+    fn only(&mut self, record: &mut Record, name: &str, place: Place) -> Option<Part> {
+        record.take(name, |parts| {
+            let [part] = <[Value; 1]>::try_from(items(parts)?).ok()?;
+            self.part(part, place, BTreeSet::new())
         })
     }
 
     /// The body, from the three lists or the structure.
-    fn body(&self, record: &mut Record, names: &BTreeSet<String>) -> Part {
+    fn body(&mut self, record: &mut Record, names: &BTreeSet<String>) -> Part {
         let structure = record.value("bodyStructure").filter(|v| !v.is_null());
         if let Some(structure) = structure {
             for other in ["textBody", "htmlBody", "attachments"] {
@@ -398,7 +485,7 @@ impl Maker<'_> {
                     record.wrong(other);
                 }
             }
-            if let Some(part) = self.part(&structure, Place::Structure, names.clone()) {
+            if let Some(part) = self.part(structure, Place::Structure, names.clone()) {
                 return part;
             }
             record.wrong("bodyStructure");
@@ -406,7 +493,7 @@ impl Maker<'_> {
         let text = self.only(record, "textBody", Place::Text);
         let html = self.only(record, "htmlBody", Place::Html);
         let attached = record.take("attachments", |parts| {
-            let all = parts.as_array()?.iter();
+            let all = items(parts)?.into_iter();
             let all = all.map(|part| self.part(part, Place::Attachment, BTreeSet::new()));
             all.collect::<Option<Vec<_>>>()
         });
@@ -444,21 +531,31 @@ impl Maker<'_> {
 }
 
 /// Writes the message that `email` stands for, without what only the store knows of it. `host` is
-/// for its `Message-ID`, if it has none.
-pub(crate) fn compose(mut email: Record, blobs: &Blobs, host: &str) -> Result<Vec<u8>, Failure> {
+/// for its `Message-ID`, if it has none. Stops before there's much more of it than `most` bytes.
+pub(crate) fn compose(
+    mut email: Record,
+    blobs: &Blobs,
+    host: &str,
+    most: u64,
+) -> Result<Vec<u8>, Failure> {
+    let too_large = || Failure::new("tooLarge");
     let values = email.take("bodyValues", |values| match values {
         Value::Object(map) if map.values().all(Value::is_object) => Some(map),
         _ => None,
     });
-    let maker = Maker {
+    let mut maker = Maker {
         values: values.unwrap_or_default(),
         blobs,
+        room: Room::new(most),
     };
     let (mut fields, mut names) = (Fields::default(), BTreeSet::new());
     for (property, name, form) in FIELDS {
         let Some(value) = email.value(property) else {
             continue;
         };
+        if !maker.room.field(&value) {
+            return Err(too_large());
+        }
         names.insert(name.to_ascii_lowercase());
         match field(name, form, value) {
             Ok(Some(value)) => fields.add(name, value),
@@ -466,8 +563,14 @@ pub(crate) fn compose(mut email: Record, blobs: &Blobs, host: &str) -> Result<Ve
             Err(()) => email.wrong(property),
         }
     }
-    fields.take(&mut email, &mut names, false);
+    fields.take(&mut email, &mut names, &mut maker.room, false);
+    if maker.room.over {
+        return Err(too_large());
+    }
     let body = maker.body(&mut email, &names);
+    if maker.room.over {
+        return Err(too_large());
+    }
     email.finish()?;
     let missing: Vec<_> = blobs.iter().filter(|(_, blob)| blob.is_none()).collect();
     if !missing.is_empty() {
@@ -489,4 +592,99 @@ pub(crate) fn compose(mut email: Record, blobs: &Blobs, host: &str) -> Result<Ve
     fields.write(&mut message);
     body.write(&mut message);
     Ok(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn composed(email: Value, most: u64) -> Result<Vec<u8>, &'static str> {
+        let email = Record::new(email).unwrap();
+        compose(email, &Blobs::new(), "x", most).map_err(|why| why.kind())
+    }
+
+    #[test]
+    fn lines_end_as_mail_has_them() {
+        for (text, written) in [
+            ("", ""),
+            ("a", "a"),
+            ("a\nb\rc\r\nd", "a\r\nb\r\nc\r\nd"),
+            ("\n\r\r\n\n", "\r\n\r\n\r\n\r\n"),
+            ("\u{e9}\n", "\u{e9}\r\n"),
+        ] {
+            assert_eq!(with_crlf(text), written.as_bytes(), "{text:?}");
+            assert_eq!(len_with_crlf(text), written.len(), "{text:?}");
+        }
+    }
+
+    /// A text is counted each time it's used, before it's copied: what comes after the first that
+    /// doesn't fit isn't looked at, though it's wrong.
+    #[test]
+    fn a_text_used_again_is_counted_again() {
+        let email = |times: usize, last: Value| {
+            let mut parts = vec![json!({"partId": "1"}); times];
+            parts.push(last);
+            json!({
+                "bodyStructure": {"type": "multipart/mixed", "subParts": parts},
+                "bodyValues": {"1": {"value": "x\n".repeat(1000)}, "2": {"value": ""}},
+            })
+        };
+        let (good, bad) = (json!({"partId": "2"}), json!({"partId": "none"}));
+        // The line ends count as they're written.
+        let message = composed(email(3, good.clone()), 9000).unwrap();
+        assert!(message.len() > 9000);
+        assert_eq!(
+            composed(email(3, bad.clone()), 9000),
+            Err("invalidProperties")
+        );
+        assert_eq!(composed(email(3, good), 8999), Err("tooLarge"));
+        assert_eq!(composed(email(4, bad), 9000), Err("tooLarge"));
+    }
+
+    /// Every word is a piece of its own until the lines are folded.
+    #[test]
+    fn the_words_of_a_header_field_are_counted() {
+        let words = "a ".repeat(1000);
+        let address = json!([{"name": words, "email": "a@x"}]);
+        let part = json!({"partId": "1", "header:X:asText": words});
+        for email in [
+            json!({"subject": words}),
+            json!({"to": address}),
+            json!({"header:X:asText:all": [words]}),
+            json!({"bodyStructure": part, "bodyValues": {"1": {"value": ""}}}),
+        ] {
+            assert!(composed(email.clone(), 100_000).is_ok(), "{email:.40}");
+            assert_eq!(composed(email, 50_000), Err("tooLarge"));
+        }
+    }
+
+    /// The most memory this process has had, in kibibytes.
+    fn peak() -> Option<u64> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let line = status.lines().find_map(|l| l.strip_prefix("VmHWM:"))?;
+        line.trim().strip_suffix(" kB")?.parse().ok()
+    }
+
+    /// Nextest gives each test its own process, so nothing else is in the peak.
+    #[test]
+    fn parts_in_parts_are_not_copied_at_every_level() {
+        const DEPTH: usize = 55;
+        let mut part = json!({"subParts": vec![Value::Null; 50_000]});
+        for _ in 1..DEPTH {
+            let mut outer = Map::new();
+            outer.insert("subParts".to_owned(), Value::Array(vec![part]));
+            outer.insert("type".to_owned(), "multipart/mixed".into());
+            part = outer.into();
+        }
+        let mut email = Map::new();
+        email.insert("bodyStructure".to_owned(), part);
+        let before = peak();
+        assert_eq!(composed(email.into(), 1 << 20), Err("invalidProperties"));
+        if let (Some(before), Some(after)) = (before, peak()) {
+            // The list takes 1.6 MB, so a copy for each level would be 88 MB.
+            assert!(after - before < 20_000, "{before} to {after}");
+        }
+    }
 }

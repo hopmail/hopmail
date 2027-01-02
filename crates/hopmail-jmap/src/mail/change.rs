@@ -115,7 +115,7 @@ async fn create(call: &Call<'_>, email: &Value, host: &str) -> Result<NewMessage
         Value::Object(email) => read_blobs(call, email).await?,
         _ => Blobs::new(),
     };
-    let message = compose(record, &blobs, host)?;
+    let message = compose(record, &blobs, host, call.limits.upload_size)?;
     if message.len() as u64 > call.limits.upload_size {
         return Err(Failure::new("tooLarge"));
     }
