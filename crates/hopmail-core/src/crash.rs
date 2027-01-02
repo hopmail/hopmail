@@ -48,7 +48,7 @@ pub fn point(name: &str) {
 
 /// Does nothing: built without `crash-points`.
 #[cfg(not(feature = "crash-points"))]
-#[inline(always)]
+#[inline]
 pub fn point(_name: &str) {}
 
 #[cfg(feature = "crash-points")]
@@ -68,7 +68,7 @@ pub fn clock_step_ms() -> i64 {
 
 /// Always 0: built without `crash-points`.
 #[cfg(not(feature = "crash-points"))]
-#[inline(always)]
+#[inline]
 pub fn clock_step_ms() -> i64 {
     0
 }
