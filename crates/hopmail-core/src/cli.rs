@@ -129,4 +129,53 @@ mod tests {
         assert_eq!(mode(&dir.path().join("f")), 0o600);
         assert_eq!(mode(&dir.path().join("d")), 0o700);
     }
+
+    /// The second signal ends the process, so this test runs itself again as the one that gets it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_second_signal_exits_at_once_and_says_so_with_its_kind() {
+        const CHILD: &str = "HOPMAIL_TEST_SIGNALLED";
+        if std::env::var_os(CHILD).is_some() {
+            return signal_myself();
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("cli::tests::a_second_signal_exits_at_once_and_says_so_with_its_kind")
+            .env(CHILD, "1")
+            .env_remove("RUST_LOG")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(child.stderr).unwrap();
+        assert_eq!(child.status.code(), Some(130), "{stderr}");
+        let warning = stderr.lines().find(|l| l.contains("second signal"));
+        let warning: serde_json::Value = serde_json::from_str(warning.unwrap()).unwrap();
+        assert_eq!(warning["kind"], kind::SIGNAL);
+    }
+
+    /// Sends this process SIGTERM until [`signals`] has seen two. It misses those that come while
+    /// it isn't listening, so two may not be enough.
+    #[cfg(target_os = "linux")]
+    fn signal_myself() {
+        use tokio::signal::unix::{SignalKind, signal};
+        let _guard = crate::telemetry::init(
+            &crate::config::LogConfig::default(),
+            &crate::config::TelemetryConfig::default(),
+            0,
+            "test",
+        )
+        .unwrap();
+        runtime().unwrap().block_on(async {
+            // From here on, SIGTERM doesn't kill the process before `signals` listens.
+            let _handled = signal(SignalKind::terminate()).unwrap();
+            let _rx = signals();
+            for _ in 0..1000 {
+                rustix::process::kill_process(
+                    rustix::process::getpid(),
+                    rustix::process::Signal::TERM,
+                )
+                .unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+    }
 }
