@@ -482,6 +482,8 @@ pub(crate) fn utf8_headers(message: &[u8]) -> bool {
     let mut boundaries = HashSet::new();
     // Whether this line may be in a header section, and whether it has a field to continue.
     let (mut header, mut open) = (true, false);
+    // Whether the field is a Content-Type, and whether its media type is still to come.
+    let (mut content_type, mut untyped) = (false, false);
     // The part is a message, whose own header section follows the part's.
     let mut nested = false;
     for line in message.split_inclusive(|b| *b == b'\n') {
@@ -498,18 +500,44 @@ pub(crate) fn utf8_headers(message: &[u8]) -> bool {
         }
         if line == b"\r\n" {
             (header, open, nested) = (nested, false, false);
-        } else if !(open && matches!(line[0], b' ' | b'\t') || is_field(line)) {
-            header = false;
-        } else if !line.is_ascii() {
-            return true;
+            continue;
+        }
+        let value = if open && matches!(line[0], b' ' | b'\t') {
+            line
+        } else if let Some((name, value)) = field(line) {
+            content_type = name.eq_ignore_ascii_case(b"Content-Type");
+            untyped = content_type;
+            value
         } else {
-            open = true;
-            nested |= find(line, b"message/rfc822").is_some();
-            nested |= find(line, b"message/global").is_some();
-            boundaries.extend(boundary(line));
+            header = false;
+            continue;
+        };
+        if !line.is_ascii() {
+            return true;
+        }
+        open = true;
+        if content_type {
+            boundaries.extend(boundary(value));
+        }
+        if untyped && !value.trim_ascii().is_empty() {
+            untyped = false;
+            nested |= is_message(value);
         }
     }
     false
+}
+
+/// Whether a part with this Content-Type is itself a message. The other `message/` types, like a
+/// delivery status, aren't.
+fn is_message(content_type: &[u8]) -> bool {
+    let media_type = content_type
+        .trim_ascii_start()
+        .split(|b| matches!(b, b';' | b'(') || b.is_ascii_whitespace())
+        .next()
+        .unwrap_or_default();
+    [&b"message/rfc822"[..], b"message/global"]
+        .iter()
+        .any(|t| media_type.eq_ignore_ascii_case(t))
 }
 
 /// Where `what` begins in `line`, whatever its case.
@@ -531,12 +559,13 @@ fn boundary(line: &[u8]) -> Option<&[u8]> {
     (!value.is_empty()).then_some(value)
 }
 
-/// Whether a header field begins on this line (RFC 5322, 2.2), blanks before the colon included.
-fn is_field(line: &[u8]) -> bool {
-    line.iter().position(|b| *b == b':').is_some_and(|colon| {
-        let name = line[..colon].trim_ascii_end();
-        !name.is_empty() && name.iter().all(u8::is_ascii_graphic)
-    })
+/// The name and value of the header field that begins on this line, if one does (RFC 5322, 2.2), even
+/// with blanks before the colon.
+fn field(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    let colon = line.iter().position(|b| *b == b':')?;
+    let name = line[..colon].trim_ascii_end();
+    let valid = !name.is_empty() && name.iter().all(u8::is_ascii_graphic);
+    valid.then_some((name, &line[colon + 1..]))
 }
 
 /// Dot-stuffing for DATA, a piece at a time, so the message is never copied whole.
@@ -720,6 +749,32 @@ mod tests {
                 format!(
                     "{PART}Content-Type:\r\n message/global\r\n\r\nTo: a\r\n\r\nTo: \u{fc}\r\n"
                 ),
+                false,
+            ),
+            (
+                format!("{PART}Content-Type:\r\n message/global; x=y\r\n\r\nTo: \u{fc}\r\n"),
+                true,
+            ),
+            // What only looks like an attached message isn't one.
+            (
+                format!(
+                    "{PART}Content-Type: message/global-delivery-status\r\n\r\nX: \u{fc}\r\n"
+                ),
+                false,
+            ),
+            (
+                format!("{PART}Content-Type: message/global-headers\r\n\r\nTo: \u{fc}\r\n"),
+                false,
+            ),
+            (
+                format!(
+                    "{PART}Content-Type: text/plain;\r\n name=\"message/rfc822\"\r\n\r\nTo: \u{fc}\r\n"
+                ),
+                false,
+            ),
+            (
+                "Subject: message/rfc822; boundary=b\r\n\r\nTo: \u{fc}\r\n--b\r\nTo: \u{fc}\r\n"
+                    .to_owned(),
                 false,
             ),
         ] {
