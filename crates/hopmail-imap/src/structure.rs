@@ -382,6 +382,11 @@ impl Headers {
         self.bytes.len() as u64
     }
 
+    /// The section itself: the first bytes of the message.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     /// Each field's name as written, and the whole of it.
     pub fn fields(&self) -> impl Iterator<Item = (&[u8], ByteRange)> {
         self.fields.iter().map(|f| {
@@ -433,7 +438,7 @@ mod tests {
             })
         };
         assert_eq!(
-            date(760_600_345_000, -480),
+            date(760_686_745_000, -480),
             "Mon, 7 Feb 1994 21:52:25 -0800"
         );
         assert_eq!(date(0, 330), "Thu, 1 Jan 1970 05:30:00 +0530");
@@ -459,7 +464,7 @@ mod tests {
     #[test]
     fn header_fields_are_found_however_they_come() {
         let message = b"To: a\r\nSubject : b\r\n c\r\n\r\nbody: x\r\n";
-        let expected = (25, vec![("To".into(), 0, 7), ("Subject".into(), 7, 16)]);
+        let expected = (26, vec![("To".into(), 0, 7), ("Subject".into(), 7, 17)]);
         assert_eq!(headers(&[message]), expected);
         for at in 0..message.len() {
             let (a, b) = message.split_at(at);

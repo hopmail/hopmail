@@ -96,6 +96,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
         for key in keys {
             match key {
                 Key::In(set, uid) => ranges = both(&ranges, &self.resolve(&set, uid)?),
+                Key::Is(Filter::And(all)) if all.is_empty() => {}
                 key => others.push(key),
             }
         }

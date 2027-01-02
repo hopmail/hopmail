@@ -124,7 +124,7 @@ pub(crate) fn take(ranges: &mut Vec<Range<usize>>, n: usize) -> Vec<usize> {
     let mut taken = Vec::new();
     let mut done = 0;
     for range in ranges.iter_mut() {
-        let end = range.end.min(range.start + (n - taken.len()));
+        let end = range.end.min(range.start.saturating_add(n - taken.len()));
         taken.extend(range.start..end);
         range.start = end;
         if range.start < range.end {
@@ -455,9 +455,14 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
     }
 
     async fn put_changed(&mut self, mut ids: Vec<MessageId>) -> Done<()> {
+        let Some(mailbox) = self.view.as_ref().map(|v| v.mailbox) else {
+            return Ok(());
+        };
         while !ids.is_empty() {
-            let messages = self.messages(&ids).await?;
+            let mut messages = self.messages(&ids).await?;
             ids.drain(..messages.len().max(1));
+            // In the order the client has them in.
+            messages.sort_by_key(|m| m.as_ref()?.places.get(&mailbox).map(|p| p.uid));
             for message in messages.into_iter().flatten() {
                 self.put_if_changed(&message);
             }
@@ -681,7 +686,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
                     if entry.uid > next {
                         between.push((next, entry.uid - 1));
                     }
-                    next = entry.uid + 1;
+                    next = entry.uid.saturating_add(1);
                 }
                 // Past the last one, whatever the client thinks is there isn't.
                 between.push((next, u32::MAX));
@@ -768,7 +773,10 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
             // What it knows is about another mailbox, and it has been told so.
             return Ok(());
         }
-        let (places, gone) = self.changed_since(resync.since).await?;
+        // A commit that hasn't happened yet: the client knows what this store never said.
+        let ahead = resync.since > self.view()?.state.commit.0;
+        let since = if ahead { 0 } else { resync.since };
+        let (places, gone) = self.changed_since(since).await?;
         self.put_vanished(gone, resync.known.as_ref()).await?;
         let view = self.view()?;
         let ids: Vec<_> = places.iter().map(|at| (*at, view.entries[*at])).collect();

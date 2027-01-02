@@ -491,19 +491,34 @@ impl<'a, S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'a, S> {
         let (ranges, end) = cut(ranges, end, piece.range.unwrap_or(ByteRange::WHOLE));
         let size = ranges.iter().map(|r| r.len).sum::<u64>() + end.len() as u64;
         self.conn.put(format_args!("{{{size}}}\r\n"));
+        // Fields are short and near each other: what was read for one has the next ones too.
+        let least = if ranges.len() > 1 { FIRST } else { 0 };
+        let headers = known.headers.as_ref().map_or(&[][..], Headers::bytes);
+        let (mut at, mut read) = (0, Plaintext::default());
         for range in ranges {
             let (mut start, end) = (range.start, range.start + range.len);
             while start < end {
-                let len = CHUNK.min(end - start);
-                let objects = self.session.objects();
-                let bytes = objects.read(message.object, ByteRange { start, len }).await;
-                let bytes = self.or_gone(bytes.map_err(Into::into))?;
-                if bytes.is_empty() {
+                let wanted = |from: u64| ByteRange {
+                    start: start - from,
+                    len: end - start,
+                };
+                let mut here = &headers[wanted(0).within(headers.len())];
+                if here.is_empty() && start >= at {
+                    here = &read[wanted(at).within(read.len())];
+                }
+                if here.is_empty() {
+                    let len = (end - start).clamp(least, CHUNK);
+                    let objects = self.session.objects();
+                    let bytes = objects.read(message.object, ByteRange { start, len }).await;
+                    (at, read) = (start, self.or_gone(bytes.map_err(Into::into))?);
+                    here = &read[wanted(at).within(read.len())];
+                }
+                if here.is_empty() {
                     return self.or_gone(Err(Error::Damaged.into()));
                 }
-                self.conn.put_bytes(&bytes);
+                self.conn.put_bytes(here);
+                start += here.len() as u64;
                 self.conn.flush_some().await?;
-                start += bytes.len() as u64;
             }
         }
         self.conn.put_bytes(end);
