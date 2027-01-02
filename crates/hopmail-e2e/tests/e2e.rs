@@ -859,6 +859,83 @@ async fn mail_held_while_downstream_was_away_follows_its_return() {
     relay_stop.send(true).unwrap();
 }
 
+/// An outage between two `4xx` answers to a message brings it no nearer to `deferred_limit`, though
+/// it waited out its own backoff all the while and never asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_outage_after_the_first_deferral_doesnt_count() {
+    let mut w = World::new().await;
+    let _spool = w.start_relay(w.relay("")).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    w.sink = listener.local_addr().unwrap();
+    *w.sink_reply.lock().unwrap() = "450 4.0.0 try later";
+    let (tx, _delivered) = mpsc::unbounded_channel();
+    let sink = tokio::spawn(lmtp_sink(listener, Arc::clone(&w.sink_reply), tx.clone()));
+    let (custody, _) = w.start_drain(w.drain("drain-link.key"));
+    send(w.smtp, "shop@example.org", "Subject: early\r\n\r\nbody").await;
+    wait_until("it's in custody", || !custody.all().unwrap().is_empty()).await;
+    let id = custody.all().unwrap()[0].0.clone();
+    let early = || {
+        let rows = custody.all().unwrap();
+        rows.into_iter().find(|(i, _)| *i == id).unwrap().1
+    };
+    // The next attempt is 4.8 s off.
+    wait_until("it's deferred five times", || early().deferrals == 5).await;
+    let before = early().deferred_ms;
+    sink.abort();
+    let _ = sink.await;
+    // Finds downstream away, and asks for all from then on.
+    send(w.smtp, "shop@example.org", "Subject: asks\r\n\r\nbody").await;
+    wait_until("the outage is noticed", || {
+        custody.all().unwrap().iter().any(|(_, e)| e.unreached)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let listener = TcpListener::bind(w.sink).await.unwrap();
+    tokio::spawn(lmtp_sink(listener, Arc::clone(&w.sink_reply), tx));
+    wait_until("it's deferred again", || early().deferrals == 6).await;
+    let counted = early().deferred_ms - before;
+    assert!(counted < 3_000, "{counted} ms of a wait of 4800");
+    w.stop.send(true).unwrap();
+}
+
+/// A connection that's never greeted holds up no mail while others are answered, and isn't tried
+/// again at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_connection_without_a_greeting_holds_up_no_mail() {
+    let mut w = World::new().await;
+    let _spool = w.start_relay(w.relay("")).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    w.sink = listener.local_addr().unwrap();
+    let mut d = w.drain("drain-link.key");
+    d.retry_interval = hopmail_core::units::Span(Duration::from_secs(60));
+    d.deliver.timeout = hopmail_core::units::Span(Duration::from_secs(3));
+    let (custody, _) = w.start_drain(d);
+    send(w.smtp, "shop@example.org", "Subject: hangs\r\n\r\nbody").await;
+    let _hangs = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let (tx, mut delivered) = mpsc::unbounded_channel();
+    tokio::spawn(lmtp_sink(listener, Arc::clone(&w.sink_reply), tx));
+    send(w.smtp, "shop@example.org", "Subject: second\r\n\r\nbody").await;
+    let (_, second) = tokio::time::timeout(Duration::from_secs(10), delivered.recv())
+        .await
+        .expect("the server answers others")
+        .unwrap();
+    assert!(second.contains("Subject: second"), "{second}");
+    wait_until("the first gives up", || {
+        custody.all().unwrap().iter().any(|(_, e)| e.unreached)
+    })
+    .await;
+    send(w.smtp, "shop@example.org", "Subject: third\r\n\r\nbody").await;
+    let (_, third) = tokio::time::timeout(Duration::from_secs(10), delivered.recv())
+        .await
+        .expect("long before retry_interval")
+        .unwrap();
+    assert!(third.contains("Subject: third"), "not the first: {third}");
+    w.stop.send(true).unwrap();
+}
+
 /// Runs the test `name` again in a process of its own, where it can step the clock without the other
 /// tests seeing it. True in that process.
 fn in_its_own_process(name: &str) -> bool {

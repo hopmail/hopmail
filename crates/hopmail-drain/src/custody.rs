@@ -81,9 +81,11 @@ pub struct Entry {
     pub last_attempt: Millis,
     /// How often downstream answered a delivery of it with a `4xx`. No answer isn't counted.
     pub deferrals: u32,
-    /// For how long, by recipient key, while the same mailbox took other mail. An outage adds nothing.
+    /// For how long, by recipient key, while the same mailbox took other mail. An outage adds nothing,
+    /// as for `deferred_ms`.
     pub alone_ms: BTreeMap<String, Millis>,
-    /// For how long downstream has answered it with `4xx`, in all. An outage adds nothing.
+    /// For how long downstream has answered it with `4xx`, in all. An outage adds nothing, or at most
+    /// an hour if the drain started again in it: how long one has lasted isn't kept.
     pub deferred_ms: Millis,
     /// The last attempt didn't reach downstream at all, so it isn't counted, and the message is due
     /// as soon as another one does.
