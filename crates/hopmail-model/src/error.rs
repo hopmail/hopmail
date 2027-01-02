@@ -78,3 +78,60 @@ impl Error {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// INB.2: mail is tried again after one of these, and bounced after any other.
+    #[test]
+    fn only_what_may_pass_is_temporary() {
+        let temporary = [
+            Error::SlowDown { retry_after_ms: 1 },
+            Error::NotReady,
+            Error::Full,
+            Error::Damaged,
+            Error::Unavailable,
+        ];
+        let permanent = [
+            Error::Denied,
+            Error::SessionEnded(Ended::Revoked),
+            Error::SessionEnded(Ended::Suspended),
+            Error::SessionEnded(Ended::Closed),
+            Error::NotFound,
+            Error::AlreadyExists,
+            Error::UnknownRecipient,
+            Error::Stale,
+            Error::CannotCalculate,
+            Error::TooLarge { max: 1 },
+            Error::Invalid(String::new()),
+            Error::Unsupported,
+        ];
+        for error in &temporary {
+            assert!(error.is_temporary(), "{error:?}");
+        }
+        for error in &permanent {
+            assert!(!error.is_temporary(), "{error:?}");
+        }
+        // A new variant doesn't compile until it's here, and then belongs in a list above.
+        for error in temporary.iter().chain(&permanent) {
+            match error {
+                Error::Denied
+                | Error::SlowDown { .. }
+                | Error::SessionEnded(Ended::Revoked | Ended::Suspended | Ended::Closed)
+                | Error::NotFound
+                | Error::AlreadyExists
+                | Error::UnknownRecipient
+                | Error::Stale
+                | Error::CannotCalculate
+                | Error::TooLarge { .. }
+                | Error::Invalid(_)
+                | Error::NotReady
+                | Error::Full
+                | Error::Damaged
+                | Error::Unavailable
+                | Error::Unsupported => {}
+            }
+        }
+    }
+}

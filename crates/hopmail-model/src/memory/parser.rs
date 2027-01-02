@@ -291,6 +291,76 @@ mod tests {
         );
     }
 
+    /// INB.23, INB.32.
+    #[tokio::test]
+    async fn tells_the_facts_a_delivery_needs() {
+        let facts = async |message: &[u8]| FakeParser.parse(message.into()).await.facts;
+        let report = facts(
+            b"X-Hopmail-Id: 7\r\n\
+            Content-Type: multipart/report;\r\n\treport-type=delivery-status\r\n\r\nhi\r\n",
+        );
+        let report = report.await;
+        assert_eq!(report.hopmail_id.as_deref(), Some("7"));
+        assert!(report.delivery_report);
+        let letter = facts(b"Content-Type: text/plain\r\n\r\ndelivery-status\r\n").await;
+        assert_eq!(letter, Facts::default());
+        // Of several, the topmost counts: whatever is below came with the message (INB.22).
+        let twice = facts(
+            b"Authentication-Results: mx; dmarc=fail\r\nReceived: by mx id new; now\r\n\
+            Authentication-Results: eve; dmarc=pass\r\nReceived: by eve id old; now\r\n\r\n",
+        );
+        let twice = twice.await;
+        assert_eq!(twice.results.unwrap().server, "mx");
+        assert_eq!(twice.queue_id.as_deref(), Some("new"));
+    }
+
+    #[tokio::test]
+    async fn gives_a_body_as_it_is() {
+        let body = Plaintext::from(&b"calf=C3=A9\r\n"[..]);
+        let decoded = FakeParser.decode(&Part::default(), body.clone()).await;
+        assert_eq!(decoded.content, body);
+        assert!(!decoded.encoding_problem && !decoded.charset_problem);
+    }
+
+    #[tokio::test]
+    async fn reads_a_header_field_in_each_form() {
+        let read = |form, raw: &[u8]| {
+            let raw = Plaintext::from(raw);
+            async move { FakeParser.header(form, raw).await }
+        };
+        let strings = |all: [&str; 2]| Some(all.map(str::to_owned).to_vec());
+
+        let text = read(HeaderForm::Text, b" Green\r\n tea\r\n").await;
+        assert!(text == HeaderValue::Text("Green tea".into()));
+        let ids = read(HeaderForm::MessageIds, b" <1@x>\r\n\t<2@x>\r\n").await;
+        assert!(ids == HeaderValue::MessageIds(strings(["1@x", "2@x"])));
+        let urls = read(HeaderForm::Urls, b" <https://a.example> <mailto:b>\r\n").await;
+        assert!(urls == HeaderValue::Urls(strings(["https://a.example", "mailto:b"])));
+        let date = read(HeaderForm::Date, b" 1700000000000\r\n").await;
+        let sent = SentDate {
+            at: Time(1_700_000_000_000),
+            offset_minutes: 0,
+        };
+        assert!(date == HeaderValue::Date(Some(sent)));
+        let no_date = read(HeaderForm::Date, b" yesterday\r\n").await;
+        assert!(no_date == HeaderValue::Date(None));
+
+        let people = read(
+            HeaderForm::Addresses,
+            b" \"Ada\" <ada@example.org>, b@c\r\n",
+        )
+        .await;
+        let person = |name: Option<&str>, address: &str| EmailAddress {
+            name: name.map(str::to_owned),
+            address: address.to_owned(),
+        };
+        let group = AddressGroup {
+            name: None,
+            addresses: vec![person(Some("Ada"), "ada@example.org"), person(None, "b@c")],
+        };
+        assert!(people == HeaderValue::Addresses(vec![group]));
+    }
+
     #[tokio::test]
     async fn fails_when_told_to_and_on_what_has_no_header() {
         for bad in [
