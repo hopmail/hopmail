@@ -12,9 +12,6 @@ use hopmail_model::{
 
 use crate::config::{Config, PeerRole};
 
-/// The header that carries a check's token through an edge (INB.25).
-pub const CHECK_HEADER: &str = "Hopmail-Edge-Check";
-
 /// What can be asked of a running server.
 #[derive(Debug, Subcommand)]
 pub enum Command {
@@ -326,18 +323,8 @@ async fn edge(
     match command {
         EdgeCommand::Check { .. } => {
             let token = store.start_edge_check(&edge).await.map_err(store_says)?;
-            let (domain, name) = (&config.domains[0], &peer.name);
-            // The edge must take out results in its own name (INB.22), so that's what's planted.
-            let message = [
-                format!("Authentication-Results: {name}; spf=pass smtp.mailfrom={domain};"),
-                format!("\tdkim=pass header.d={domain}; dmarc=pass header.from={domain}"),
-                format!("{CHECK_HEADER}: {}", token.0),
-                format!("From: <check@{domain}>"),
-                "Subject: hopmail edge check".to_owned(),
-                String::new(),
-                "This tests that an edge takes out results it didn't make.".to_owned(),
-            ];
-            for line in &message {
+            let message = hopmail_lmtp::check_message(&peer.name, &config.domains[0], &token);
+            for line in message.lines() {
                 say(out, line)?;
             }
             Ok(())
@@ -500,9 +487,10 @@ mod tests {
         let planted = format!("Authentication-Results: {edge}; ");
         assert!(message.starts_with(&planted), "{message}");
         assert!(server.run(&status).await.unwrap().starts_with("waiting"));
-        let token = message
-            .lines()
-            .find_map(|l| l.strip_prefix("Hopmail-Edge-Check: "));
+        let token = message.lines().find_map(|l| {
+            l.strip_prefix(hopmail_lmtp::CHECK_HEADER)?
+                .strip_prefix(": ")
+        });
         let token = hopmail_model::CheckToken(token.unwrap().to_owned());
         let edge = EdgeName(edge);
         let completed = server.store.complete_edge_check(&edge, &token, true);

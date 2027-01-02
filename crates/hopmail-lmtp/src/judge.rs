@@ -21,6 +21,21 @@ const MAX_ID: usize = 255;
 
 const RESULTS: &str = "Authentication-Results";
 
+/// The message that checks `edge` with `token`, for somebody of `domain` to send through it
+/// (INB.25). An edge must take out results in its own name (INB.22), so that's what's planted.
+pub fn check_message(edge: &str, domain: &str, token: &CheckToken) -> String {
+    format!(
+        "{RESULTS}: {edge}; spf=pass smtp.mailfrom={domain};\n\
+         \tdkim=pass header.d={domain}; dmarc=pass header.from={domain}\n\
+         {CHECK_HEADER}: {}\n\
+         From: <check@{domain}>\n\
+         Subject: hopmail edge check\n\
+         \n\
+         This tests that an edge takes out results it didn't make.\n",
+        token.0
+    )
+}
+
 /// Reads `message` from `peer` and says how it's delivered, or why it isn't.
 pub(crate) async fn judge(lmtp: &Lmtp, peer: &Peer, message: Plaintext) -> Result<Inbound, Reply> {
     // One that has seen nothing, since the last message may have been another account's (ARC.12).
@@ -30,6 +45,7 @@ pub(crate) async fn judge(lmtp: &Lmtp, peer: &Peer, message: Plaintext) -> Resul
         // It's stored all the same (FLO.4).
         tracing::warn!(kind = kind::PARSE, peer = %peer.name, ?problem, "a message couldn't be read");
     }
+    // `tls` stays empty: a peer says how it got a message only in `Received`, for people to read.
     let mut mail = Inbound::new(EdgeName(peer.name.clone()), message);
     mail.edge_id = id(&parsed.facts);
     if peer.role == Role::Mta {
@@ -48,7 +64,7 @@ pub(crate) async fn judge(lmtp: &Lmtp, peer: &Peer, message: Plaintext) -> Resul
         parser: &*parser,
     };
     let believed = believed(lmtp, peer, &mail.edge, &message).await?;
-    let marked = peer.role == Role::Drain && message.is_marked_junk().await;
+    let marked = peer.role == Role::Drain && message.is_marked_junk().await?;
     let own = parsed
         .facts
         .results
@@ -84,10 +100,10 @@ async fn believed(
     if !matches!(check, EdgeCheck::Waiting { .. }) {
         return Ok(check.passed());
     }
-    let Some(token) = message.text_of(CHECK_HEADER).await else {
+    let Some(token) = message.text_of(CHECK_HEADER).await? else {
         return Ok(false);
     };
-    let clean = message.is_clean(&peer.name).await;
+    let clean = message.is_clean(&peer.name).await?;
     match lmtp
         .checks
         .complete_edge_check(edge, &CheckToken(token), clean)
@@ -116,27 +132,37 @@ impl Message<'_> {
         self.parsed.root.as_ref().map_or(&[], |root| &root.headers)
     }
 
-    async fn text(&self, header: &Header) -> String {
+    /// What a field says. A parser that died says nothing, so nothing from a field that isn't blank
+    /// is no answer: the message waits, and whatever depends on the field isn't decided without it.
+    async fn text(&self, header: &Header) -> Result<String, Reply> {
         let raw = self.bytes.slice(header.value);
-        match self.parser.header(HeaderForm::Text, raw).await {
+        let blank = raw.trim_ascii().is_empty();
+        let text = match self.parser.header(HeaderForm::Text, raw).await {
             HeaderValue::Text(text) => text.trim().to_owned(),
             _ => String::new(),
+        };
+        if text.is_empty() && !blank {
+            tracing::warn!(kind = kind::PARSE, "a header field couldn't be read");
+            return Err(Reply::TRY_LATER);
         }
+        Ok(text)
     }
 
     /// The topmost field of this name.
-    async fn text_of(&self, name: &str) -> Option<String> {
-        let header = self.headers().iter().find(|h| is(h, name))?;
-        Some(self.text(header).await)
+    async fn text_of(&self, name: &str) -> Result<Option<String>, Reply> {
+        match self.headers().iter().find(|h| is(h, name)) {
+            Some(header) => self.text(header).await.map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Whether the result planted in `edge`'s name is gone. The edge may have added one of its own
     /// on top. A second one counts as planted, whatever it says: nobody can tell who wrote it.
-    async fn is_clean(&self, edge: &str) -> bool {
+    async fn is_clean(&self, edge: &str) -> Result<bool, Reply> {
         let edge = edge.to_ascii_lowercase();
         let mut own = 0;
         for header in self.headers().iter().filter(|h| is(h, RESULTS)) {
-            let text = self.text(header).await.to_ascii_lowercase();
+            let text = self.text(header).await?.to_ascii_lowercase();
             if text
                 .split(';')
                 .next()
@@ -144,17 +170,20 @@ impl Message<'_> {
             {
                 own += 1;
                 if own > 1 || is_planted(&text) {
-                    return false;
+                    return Ok(false);
                 }
             }
         }
         // Without all of the fields there could be more.
-        self.parsed.outcome == Outcome::Whole
+        Ok(self.parsed.outcome == Outcome::Whole)
     }
 
     /// Whether the drain marked it, in the block of fields it puts on top: where it came from, the
     /// results, its own `X-Hopmail-` fields, and then the mark. Anywhere else it's the sender's.
-    async fn is_marked_junk(&self) -> bool {
+    ///
+    /// A sender's own mark at the very top of its message follows that block too, and the bytes are
+    /// then the same as the drain's. It counts: all it does is send that message to Junk (INB.31).
+    async fn is_marked_junk(&self) -> Result<bool, Reply> {
         let trace = |h: &&Header| is(h, "Received") || is(h, RESULTS);
         let own = |h: &&Header| {
             let prefix = h.name.as_bytes().get(..10);
@@ -162,11 +191,11 @@ impl Message<'_> {
         };
         let mut below = self.headers().iter().skip_while(trace);
         if !below.next().is_some_and(|h| own(&h)) {
-            return false;
+            return Ok(false);
         }
         match below.find(|h| !own(h)) {
-            Some(h) if is(h, JUNK_HEADER) => self.text(h).await.eq_ignore_ascii_case("yes"),
-            _ => false,
+            Some(h) if is(h, JUNK_HEADER) => Ok(self.text(h).await?.eq_ignore_ascii_case("yes")),
+            _ => Ok(false),
         }
     }
 }

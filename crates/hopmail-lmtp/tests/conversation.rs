@@ -11,12 +11,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hopmail_lmtp::{Lmtp, Peer, Role, Settings};
+use hopmail_lmtp::{CHECK_HEADER, Lmtp, Peer, Role, Settings, check_message};
 use hopmail_model::contract::{Desk, address, person};
 use hopmail_model::memory::{FakeParser, MemoryStore};
 use hopmail_model::{
-    Address, CheckToken, Delivered, Delivery, DeliveryFacts, EdgeCheck, EdgeChecks, EdgeName,
-    Error, Filter, Inbound, MessageId, Parsers, Query, Result, Role as MailboxRole,
+    Address, CheckToken, Decoded, Delivered, Delivery, DeliveryFacts, EdgeCheck, EdgeChecks,
+    EdgeName, Error, Filter, HeaderForm, HeaderValue, Inbound, MessageId, Outcome, Parsed, Parser,
+    Parsers, Part, Plaintext, Problem, Query, Result, Role as MailboxRole,
 };
 use hopmail_parse::MessageReader;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
@@ -106,6 +107,50 @@ impl EdgeChecks for Store {
     async fn edge_check(&self, edge: &EdgeName) -> Result<EdgeCheck> {
         self.fault()?;
         self.inner.edge_check(edge).await
+    }
+}
+
+/// A parser whose process dies, and what its client then answers.
+#[derive(Clone, Default)]
+struct Dying {
+    /// What a parse comes to, instead of the truth.
+    outcome: Option<Outcome>,
+    /// The start of the header value it dies of.
+    header: Arc<Mutex<Option<&'static str>>>,
+}
+
+impl Parsers for Dying {
+    fn parser(&self) -> Arc<dyn Parser> {
+        Arc::new(self.clone())
+    }
+}
+
+#[async_trait]
+impl Parser for Dying {
+    async fn parse(&self, message: Plaintext) -> Parsed {
+        match self.outcome {
+            Some(outcome) => Parsed {
+                outcome,
+                ..Parsed::default()
+            },
+            None => FakeParser.parse(message).await,
+        }
+    }
+
+    async fn decode(&self, part: &Part, body: Plaintext) -> Decoded {
+        FakeParser.decode(part, body).await
+    }
+
+    async fn header(&self, form: HeaderForm, raw: Plaintext) -> HeaderValue {
+        let fatal = *self.header.lock().unwrap();
+        if fatal.is_some_and(|start| raw.trim_ascii().starts_with(start.as_bytes())) {
+            return HeaderValue::Text(String::new());
+        }
+        FakeParser.header(form, raw).await
+    }
+
+    async fn words(&self, text: &str) -> Vec<String> {
+        FakeParser.words(text).await
     }
 }
 
@@ -662,18 +707,11 @@ async fn results_count_for_nothing_before_the_check() {
     client.expect("451 4.3.0").await;
 }
 
-/// The message `hopmail-server edge check` prints.
+/// The message `hopmail-server edge check` prints: the planted result, and the rest.
 fn test_message(edge: &str, token: &CheckToken) -> (String, String) {
-    let planted = format!(
-        "Authentication-Results: {edge}; spf=pass smtp.mailfrom=example.org;\r\n\
-         \tdkim=pass header.d=example.org; dmarc=pass header.from=example.org\r\n"
-    );
-    let rest = format!(
-        "Hopmail-Edge-Check: {}\r\nFrom: <check@example.org>\r\n\
-         Subject: hopmail edge check\r\n\r\nThis tests an edge.\r\n",
-        token.0
-    );
-    (planted, rest)
+    let message = check_message(edge, "example.org", token).replace('\n', "\r\n");
+    let (planted, rest) = message.split_at(message.find(CHECK_HEADER).unwrap());
+    (planted.to_owned(), rest.to_owned())
 }
 
 /// INB.25, with both parsers.
@@ -736,6 +774,30 @@ async fn a_test_message_waits_until_its_check_can_be_completed() {
     assert!(answer.starts_with("451 4.3.0"), "{answer}");
     office.store.forgetful.store(false, Ordering::Relaxed);
     office.deliver(MX, &rest).await;
+    assert!(office.store.edge_check(&edge).await.unwrap().passed());
+}
+
+/// INB.25: a field that can't be read isn't one that says nothing.
+#[tokio::test]
+async fn a_test_message_waits_if_the_parser_dies_of_a_field() {
+    let parser = Dying::default();
+    let office = Office::new(settings(), Arc::new(parser.clone())).await;
+    let edge = EdgeName(MX.to_owned());
+    let token = office.store.start_edge_check(&edge).await.unwrap();
+    let (planted, rest) = test_message(MX, &token);
+    // The planted result, and then the token, whose message has nothing planted.
+    let token: &'static str = token.0.clone().leak();
+    for (fatal, message) in [(MX, format!("{planted}{rest}")), (token, rest.clone())] {
+        *parser.header.lock().unwrap() = Some(fatal);
+        let answer = office.send(MX, &message).await;
+        assert!(answer.starts_with("451 4.3.0"), "{fatal}: {answer}");
+        let check = office.store.edge_check(&edge).await.unwrap();
+        assert!(matches!(check, EdgeCheck::Waiting { .. }), "{check:?}");
+    }
+    *parser.header.lock().unwrap() = None;
+    // One that is blank does say nothing.
+    let blank = format!("Authentication-Results: \r\n{rest}");
+    office.deliver(MX, &blank).await;
     assert!(office.store.edge_check(&edge).await.unwrap().passed());
 }
 
@@ -818,7 +880,23 @@ async fn only_the_drain_marks_junk() {
         ] {
             assert!(!office.is_junk(DRAIN, &message).await, "{message}");
         }
+        // Except at the very top of its message, where nothing tells the two apart.
+        let top = format!("{unmarked}X-Spam-Flag: YES\r\nReceived: by eve id y; now\r\n{HELLO}");
+        assert!(office.is_junk(DRAIN, &top).await);
     }
+}
+
+/// INB.31: the mark isn't lost with the parser.
+#[tokio::test]
+async fn a_marked_message_waits_if_the_parser_dies_of_the_mark() {
+    let parser = Dying::default();
+    let office = Office::new(settings(), Arc::new(parser.clone())).await;
+    let marked = format!("{MARKED}{HELLO}");
+    *parser.header.lock().unwrap() = Some("YES");
+    let answer = office.send(DRAIN, &marked).await;
+    assert!(answer.starts_with("451 4.3.0"), "{answer}");
+    *parser.header.lock().unwrap() = None;
+    assert!(office.is_junk(DRAIN, &marked).await);
 }
 
 /// INB.32.
@@ -842,6 +920,26 @@ async fn the_mta_delivers_reports_and_nothing_else() {
     let planted = format!("{}{MARKED}{report}", results(MTA, "fail"));
     let (role, facts) = office.deliver(MTA, &planted).await;
     assert_eq!((role, facts.results), (MailboxRole::Inbox, None));
+}
+
+/// INB.32, INB.2: what couldn't be read may be a report.
+#[tokio::test]
+async fn a_message_from_the_mta_waits_if_the_parser_died() {
+    for (outcome, answer) in [
+        (Outcome::Failed(Problem::Crashed), "451 4.3.0"),
+        (Outcome::Partly(Problem::Crashed), "451 4.3.0"),
+        (Outcome::Failed(Problem::Malformed), "550 5.7.1"),
+        (Outcome::Partly(Problem::Limit), "550 5.7.1"),
+    ] {
+        let parser = Dying {
+            outcome: Some(outcome),
+            ..Dying::default()
+        };
+        let office = Office::new(settings(), Arc::new(parser)).await;
+        let said = office.send(MTA, HELLO).await;
+        assert!(said.starts_with(answer), "{outcome:?}: {said}");
+        assert_eq!(office.all().await, []);
+    }
 }
 
 /// FLO.4.
@@ -1009,10 +1107,30 @@ async fn what_was_not_offered_is_refused() {
     ] {
         client.ask(line, answer).await;
     }
-    // The chunk would be taken for commands.
-    client.say("BDAT 6 LAST\r\nQUIT\r\n").await;
-    client.expect("502 5.5.1").await;
-    client.expect_closed().await;
+    // The chunk would be taken for commands, also if its size can't be read.
+    for chunk in ["BDAT 6 LAST", "BDAT 6x LAST", "BDAT"] {
+        let mut client = office.peer(MX).await;
+        client.say(format!("{chunk}\r\nQUIT\r\n")).await;
+        client.expect("502 5.5.1").await;
+        client.expect_closed().await;
+    }
+}
+
+/// What's quoted in an address neither ends it nor is a parameter.
+#[tokio::test]
+async fn a_quoted_address_is_read_to_its_end() {
+    let office = office().await;
+    let mut client = office.peer(MX).await;
+    for from in [r#"<"a>b c"@example.com>"#, r#"<"a\">b c"@example.com>"#] {
+        client.ask(&format!("MAIL FROM:{from}"), "250 2.1.0").await;
+        for to in [r#"<"a>b c"@example.org>"#, r#"<"a\">b c"@example.org>"#] {
+            // Nobody's, but understood.
+            client.ask(&format!("RCPT TO:{to}"), "550 5.1.1").await;
+            let more = format!("RCPT TO:{to} NOTIFY=NEVER");
+            client.ask(&more, "555 5.5.4").await;
+        }
+        client.ask("RSET", "250 2.0.0").await;
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -89,7 +89,7 @@ What a client on the LMTP port may do depends on its certificate's name:
 | | Name | May |
 | --- | --- | --- |
 | **INB.30** | Inbound edge | Deliver mail, and have its results believed once INB.25 has passed |
-| **INB.31** | The drain | The same, and mark mail for a [disabled alias](../operate/relay-aliases.md) as junk, by its usual `junk_header` among the fields it puts on top. That mark from anyone else, or further down, is ignored. Its certificate has the relay's `hostname`, since the results are in that name |
+| **INB.31** | The drain | The same, and mark mail for a [disabled alias](../operate/relay-aliases.md) as junk, by its usual `junk_header` among the fields it puts on top. That mark from anyone else, or further down, is ignored. A sender's own at the very top of its message reads the same as the drain's, and sends that message to Junk. Its certificate has the relay's `hostname`, since the results are in that name |
 | **INB.32** | Outbound MTA | Deliver [delivery reports](outbound.md), nothing else |
 
 Everything else a message says about itself, spam scores included, is the sender talking.

@@ -22,7 +22,7 @@ use hopmail_model::{Delivery, EdgeChecks, Parsers};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Semaphore, watch};
 
-pub use judge::{CHECK_HEADER, JUNK_HEADER};
+pub use judge::{CHECK_HEADER, JUNK_HEADER, check_message};
 
 /// Who may deliver, by the name in its certificate (INB.20).
 #[derive(Clone, Debug, PartialEq, Eq)]
