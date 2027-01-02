@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use hopmail_core::telemetry::kind;
+use hopmail_core::tls::{LOOK, REMIND};
 use hopmail_model::{Delivery, EdgeChecks, Parsers, SignIn};
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpListener;
@@ -19,11 +20,6 @@ use crate::metrics;
 use crate::role::{FrontSettings, Role};
 use crate::tls::{Accepted, PeerCertificate, Tls, is_post_quantum};
 use crate::wire::Stream;
-
-/// How often files are looked at (NET.5).
-const LOOK: Duration = Duration::from_secs(60);
-/// How often a certificate that expires soon is mentioned (NET.6).
-const REMIND: Duration = Duration::from_hours(24);
 
 /// A connection inside TLS, as a protocol gets it.
 pub struct Connection {

@@ -7,17 +7,15 @@
 use hopmail_core::secret::SecretVec;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hopmail_core::config::{Deliver, StartTls};
 use hopmail_core::telemetry::kind;
-use hopmail_core::tls::ReloadingCert;
-use rustls::pki_types::CertificateDer;
+use hopmail_core::tls::{LOOK, REMIND, ReloadingCert, Validity};
 use smtp_proto::Response;
 use smtp_proto::response::parser::ResponseReceiver;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
-use x509_parser::prelude::FromDer as _;
 
 use crate::metrics::DrainMetrics;
 
@@ -354,11 +352,6 @@ fn client_config(
     })
 }
 
-/// How often the client certificate's files are looked at (NET.5).
-const LOOK: Duration = Duration::from_secs(60);
-/// How often a certificate that expires soon is mentioned (NET.6).
-const REMIND: Duration = Duration::from_hours(24);
-
 /// Takes over a renewed client certificate, within a minute or at a SIGHUP, and says when the one
 /// in use expires soon. Runs until `stop` turns true.
 ///
@@ -379,7 +372,8 @@ pub fn watch(
                 Some(()) = hangup.recv() => {}
                 _ = stop.wait_for(|stop| *stop) => return,
             }
-            watched.look(time::OffsetDateTime::now_utc().unix_timestamp());
+            let now = time::OffsetDateTime::now_utc().unix_timestamp();
+            watched.look(now, Instant::now());
         }
     })
 }
@@ -387,8 +381,9 @@ pub fn watch(
 struct Watched {
     cert: Arc<ReloadingCert>,
     metrics: DrainMetrics,
-    /// When the certificate in use was last said to expire, in seconds since 1970.
-    reminded: Option<i64>,
+    /// When the certificate in use was last said to expire. Not by the wall clock, which can be set
+    /// back.
+    reminded: Option<Instant>,
 }
 
 impl Watched {
@@ -400,7 +395,8 @@ impl Watched {
         }
     }
 
-    fn look(&mut self, now: i64) {
+    /// `now` is in seconds since 1970, and `at` the same moment.
+    fn look(&mut self, now: i64, at: Instant) {
         match self.cert.try_reload() {
             Ok(true) => self.reminded = None,
             Ok(false) => {}
@@ -409,16 +405,19 @@ impl Watched {
                 tracing::error!(kind = kind::TLS, error = %e, "couldn't load the new client certificate; keeping the old one");
             }
         }
-        let Some(until) = ends_soon(&self.cert.chain(), now) else {
+        let chain = self.cert.chain();
+        let soon = chain.iter().filter_map(Validity::of);
+        let soon = soon.filter(|v| v.ends_soon(now)).map(|v| v.until);
+        let Some(until) = soon.min() else {
             return;
         };
         if self
             .reminded
-            .is_some_and(|at| now - at < REMIND.as_secs().cast_signed())
+            .is_some_and(|last| at.duration_since(last) < REMIND)
         {
             return;
         }
-        self.reminded = Some(now);
+        self.reminded = Some(at);
         self.metrics.error(kind::CERTIFICATE);
         tracing::error!(
             kind = kind::CERTIFICATE,
@@ -431,19 +430,6 @@ impl Watched {
 }
 
 const DAY: i64 = 86_400;
-
-/// When the first certificate of `chain` to do so expires, if that's within 14 days or a third of
-/// its life, whichever is shorter (NET.6).
-fn ends_soon(chain: &[CertificateDer<'_>], now: i64) -> Option<i64> {
-    let ends = chain.iter().filter_map(|der| {
-        let (_, cert) = x509_parser::certificate::X509Certificate::from_der(der).ok()?;
-        let from = cert.validity().not_before.timestamp();
-        let until = cert.validity().not_after.timestamp();
-        let notice = (14 * DAY).min((until - from) / 3);
-        (now >= until - notice).then_some(until)
-    });
-    ends.min()
-}
 
 trait NotDelivered {
     fn classify_not_delivered(self) -> Outcome;
@@ -619,28 +605,6 @@ mod tests {
     }
 
     #[test]
-    fn says_so_14_days_ahead_or_a_third_of_a_short_life() {
-        let now = time::OffsetDateTime::now_utc().unix_timestamp();
-        let soon = |lives: &[(i64, i64)]| {
-            let chain: Vec<_> = lives
-                .iter()
-                .map(|days| certificate(*days).0.der().clone())
-                .collect();
-            ends_soon(&chain, now).map(|until| (until - now + DAY / 2).div_euclid(DAY))
-        };
-        assert_eq!(soon(&[(-76, 15)]), None);
-        assert_eq!(soon(&[(-76, 13)]), Some(13));
-        assert_eq!(
-            soon(&[(-4, 3)]),
-            None,
-            "seven days, a third is two and a bit"
-        );
-        assert_eq!(soon(&[(-5, 2)]), Some(2));
-        assert_eq!(soon(&[(-90, -1)]), Some(-1), "over");
-        assert_eq!(soon(&[(-5, 85), (-90, 9)]), Some(9), "an intermediate too");
-    }
-
-    #[test]
     fn a_renewed_certificate_is_taken_over_and_a_bad_one_is_not() {
         let dir = tempfile::tempdir().unwrap();
         let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
@@ -652,8 +616,9 @@ mod tests {
             file.set_modified(std::time::SystemTime::now() + Duration::from_secs(changes))
                 .unwrap();
         };
-        let (old, old_key) = certificate((-80, 10));
-        put(&cert, &old.pem());
+        // The one that signed it expires first, and counts too.
+        let ((old, old_key), (signer, _)) = (certificate((-5, 85)), certificate((-80, 10)));
+        put(&cert, &(old.pem() + &signer.pem()));
         put(&key, &old_key.serialize_pem());
 
         let metrics = DrainMetrics::new(&mut prometheus_client::registry::Registry::default());
@@ -663,22 +628,31 @@ mod tests {
         };
         let mut watched = Watched::new(ReloadingCert::new(&cert, &key).unwrap(), metrics.clone());
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
-        watched.look(now);
-        watched.look(now + 60);
+        let start = Instant::now();
+        // This many seconds from now, by both clocks.
+        let after = |s: i64| (now + s, start + Duration::from_secs(s.cast_unsigned()));
+        let mut look = |(now, at)| {
+            watched.look(now, at);
+            watched.cert.chain()
+        };
+        look(after(0));
+        look(after(60));
         assert_eq!(errors(kind::CERTIFICATE), 1, "once a day");
-        watched.look(now + DAY);
+        look(after(DAY));
         assert_eq!(errors(kind::CERTIFICATE), 2);
+        let (set_back, at) = (now - DAY, after(2 * DAY).1);
+        look((set_back, at));
+        assert_eq!(errors(kind::CERTIFICATE), 3, "a day on, whatever the clock");
 
         // Only half of it is there yet.
         let (new, new_key) = certificate((-1, 89));
         put(&cert, &new.pem());
-        watched.look(now + DAY + 60);
-        assert_eq!(watched.cert.chain(), [old.der().clone()]);
+        let kept = [old.der().clone(), signer.der().clone()];
+        assert_eq!(look(after(2 * DAY + 60)), kept);
         assert_eq!(errors(kind::TLS), 1);
         put(&key, &new_key.serialize_pem());
-        watched.look(now + DAY + 120);
-        assert_eq!(watched.cert.chain(), [new.der().clone()]);
-        watched.look(now + 3 * DAY);
-        assert_eq!((errors(kind::TLS), errors(kind::CERTIFICATE)), (1, 2));
+        assert_eq!(look(after(2 * DAY + 120)), [new.der().clone()]);
+        look(after(4 * DAY));
+        assert_eq!((errors(kind::TLS), errors(kind::CERTIFICATE)), (1, 3));
     }
 }

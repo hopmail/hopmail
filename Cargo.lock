@@ -1522,6 +1522,7 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "ulid",
+ "x509-parser",
  "zeroize",
 ]
 
@@ -1576,7 +1577,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
- "x509-parser",
 ]
 
 [[package]]

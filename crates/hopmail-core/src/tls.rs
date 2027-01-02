@@ -15,6 +15,12 @@ use rustls::pki_types::pem::{self, PemObject as _};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
+use x509_parser::prelude::FromDer as _;
+
+/// How often certificate files are looked at (NET.5).
+pub const LOOK: Duration = Duration::from_secs(60);
+/// How often a certificate that expires soon is mentioned (NET.6).
+pub const REMIND: Duration = Duration::from_hours(24);
 
 /// The process-wide crypto provider. Installs it on first use.
 pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
@@ -178,6 +184,33 @@ impl ResolvesClientCert for ReloadingCert {
     }
 }
 
+/// When a certificate is valid, in seconds since 1970.
+#[derive(Clone, Copy, Debug)]
+pub struct Validity {
+    /// The first second it is.
+    pub from: i64,
+    /// The last second it is.
+    pub until: i64,
+}
+
+impl Validity {
+    /// That of `cert`, if it can be read.
+    pub fn of(cert: &CertificateDer<'_>) -> Option<Self> {
+        let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert).ok()?;
+        Some(Self {
+            from: cert.validity().not_before.timestamp(),
+            until: cert.validity().not_after.timestamp(),
+        })
+    }
+
+    /// NET.6: within 14 days of the end, or a third of its life if that's shorter.
+    pub fn ends_soon(self, now: i64) -> bool {
+        const DAY: i64 = 86_400;
+        let notice = (14 * DAY).min((self.until - self.from) / 3);
+        now >= self.until - notice
+    }
+}
+
 /// A server config for STARTTLS on port 25: any client, the reloading certificate.
 pub fn smtp_server_config(cert: Arc<ReloadingCert>) -> Result<Arc<rustls::ServerConfig>, TlsError> {
     let cfg = rustls::ServerConfig::builder_with_provider(provider())
@@ -209,4 +242,22 @@ pub enum TlsError {
     /// rustls refused the material.
     #[error(transparent)]
     Rustls(#[from] rustls::Error),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ends_soon_14_days_ahead_or_a_third_of_a_short_life() {
+        let soon = |from: i64, until: i64| {
+            let (from, until) = (from * 86_400, until * 86_400);
+            Validity { from, until }.ends_soon(0)
+        };
+        assert!(!soon(-76, 15));
+        assert!(soon(-76, 14));
+        assert!(!soon(-4, 3), "seven days, a third is two and a bit");
+        assert!(soon(-5, 2));
+        assert!(soon(-90, -1), "over");
+    }
 }
