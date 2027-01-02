@@ -49,7 +49,7 @@ Give the drain its own listener, reachable by nothing else: LMTP for hopmail-ser
 | `deferred_limit` | `5d` | [With a fallback](#fallback). Versions before 0.1.0-alpha.7 don't know this setting and won't start with it: remove it before going back to one |
 | `deferred_room` | `256MiB` | [With a fallback](#fallback) |
 | `refused_max` | unset | [With a fallback](#fallback) |
-| `junk_header` | `X-Spam-Flag: YES` | Added for `disabled` aliases |
+| `junk_header` | `X-Spam-Flag: YES` | Added for `disabled` aliases, and to mail the relay [marked as junk](relay.md#checks-at-the-earliest-stage-that-can-make-them) for failing DMARC. Empty adds none. Versions before 0.1.0-alpha.7 add it for aliases only: upgrade the drain before the relay |
 
 > [!CAUTION]
 > Never delete `custody.redb` or replace it with an older copy: the drain deletes files in `custody/` it doesn't know. If it's missing while `custody/` holds mail, the drain doesn't start, and says to move those files to `return/`. With nothing in `custody/`, as on a first start, it makes a new one.
