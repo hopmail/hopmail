@@ -35,6 +35,8 @@ struct Store {
     answers: Mutex<Vec<(Address, Error)>>,
     /// Said of every question about recipients and checks.
     broken: Mutex<Option<Error>>,
+    /// Whether it can't complete a check.
+    forgetful: AtomicBool,
     /// Whether a delivery waits for `go`, and says so through `waits`.
     slow: AtomicBool,
     waits: Notify,
@@ -95,6 +97,9 @@ impl EdgeChecks for Store {
         token: &CheckToken,
         clean: bool,
     ) -> Result<EdgeCheck> {
+        if self.forgetful.load(Ordering::Relaxed) {
+            return Err(Error::Unavailable);
+        }
         self.inner.complete_edge_check(edge, token, clean).await
     }
 
@@ -139,6 +144,7 @@ impl Office {
             inner: desk.store.clone(),
             answers: Mutex::default(),
             broken: Mutex::default(),
+            forgetful: AtomicBool::default(),
             slow: AtomicBool::default(),
             waits: Notify::new(),
             go: Notify::new(),
@@ -348,6 +354,20 @@ async fn stores_the_bytes_it_was_given() {
     let id = office.all().await.into_iter().find(|i| *i != id).unwrap();
     let facts = office.desk.mail().delivery(id).await.unwrap().unwrap();
     assert!(!facts.internationalized && facts.sender.is_none());
+
+    // An edge that forgot to mark it.
+    client.ask("MAIL FROM:<>", "250 2.1.0").await;
+    client
+        .ask("RCPT TO:<ad\u{e9}@example.org>", "250 2.1.5")
+        .await;
+    client.ask("DATA", "354 ").await;
+    let before = office.all().await;
+    client.message(HELLO).await;
+    client.expect("250 2.0.0").await;
+    let mut new = office.all().await;
+    new.retain(|id| !before.contains(id));
+    let facts = office.desk.mail().delivery(new[0]).await.unwrap();
+    assert!(facts.unwrap().internationalized);
 }
 
 /// INB.20.
@@ -702,6 +722,36 @@ async fn an_edge_passes_if_the_planted_result_is_gone() {
             assert!(!matches!(check, EdgeCheck::Waiting { .. }), "{what}");
         }
     }
+}
+
+/// INB.25: the edge sends it again, so the check isn't lost.
+#[tokio::test]
+async fn a_test_message_waits_until_its_check_can_be_completed() {
+    let office = office().await;
+    let edge = EdgeName(MX.to_owned());
+    let token = office.store.start_edge_check(&edge).await.unwrap();
+    let (_, rest) = test_message(MX, &token);
+    office.store.forgetful.store(true, Ordering::Relaxed);
+    let answer = office.send(MX, &rest).await;
+    assert!(answer.starts_with("451 4.3.0"), "{answer}");
+    office.store.forgetful.store(false, Ordering::Relaxed);
+    office.deliver(MX, &rest).await;
+    assert!(office.store.edge_check(&edge).await.unwrap().passed());
+}
+
+/// INB.25: what wasn't read may hold the planted result.
+#[tokio::test]
+async fn a_test_message_read_in_part_passes_no_edge() {
+    let office = Office::new(settings(), Arc::new(MessageReader::new())).await;
+    let edge = EdgeName(MX.to_owned());
+    let token = office.store.start_edge_check(&edge).await.unwrap();
+    let (planted, rest) = test_message(MX, &token);
+    let many = "X: y\r\n".repeat(hopmail_parse::limits::MAX_FIELDS);
+    let (token, rest) = rest.split_once('\n').unwrap();
+    let message = format!("{token}\n{many}{planted}{rest}");
+    office.deliver(MX, &message).await;
+    let check = office.store.edge_check(&edge).await.unwrap();
+    assert!(matches!(check, EdgeCheck::Failed { .. }), "{check:?}");
 }
 
 /// INB.25.
