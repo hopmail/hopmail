@@ -24,7 +24,7 @@
 | `seal.recipients` | required | `age1pq1…` keys, or files of them |
 | `seal.none` | `false` | Store plaintext instead |
 | `auth.resolver` | `system` | DNS for SPF, DKIM, DMARC, ARC, reverse DNS and the sender domain's MX. While it fails, mail from a sender domain gets `451`: `system`, `cloudflare`, `google`, `quad9` |
-| `auth.enforce_dmarc_reject` | `true` | `550` for DMARC `fail` under `p=reject` |
+| `auth.enforce_dmarc_reject` | `true` | `550` for DMARC `fail` under `p=reject`, or for one of `domains`, when [nothing in the message authenticates](relay.md#checks-at-the-earliest-stage-that-can-make-them). Off, such mail is accepted and marked as junk, as other failures under `reject` or `quarantine` always are |
 | `auth.enforce_single_from_domain` | `true` | `550` for more or fewer than one From, one without exactly one valid author domain, or that mail programs could read differently ([the check](relay.md#the-from-check)). Off, someone can pass DMARC as one domain and show another. Versions before 0.1.0-alpha.7 don't know this setting: remove it before going back to one |
 
 ## `[relay.limits]`

@@ -594,7 +594,9 @@ pub struct AuthConfig {
     /// DNS resolver for SPF, DKIM, DMARC and ARC: `system` (resolv.conf), `cloudflare`, `google`
     /// or `quad9`.
     pub resolver: String,
-    /// Refuse (550) mail whose DMARC result is `fail` under a `p=reject` policy.
+    /// Refuse (550) mail that fails DMARC under `p=reject`, or for one of `relay.domains`, when
+    /// nothing in it authenticates: no SPF or DKIM pass for any domain. Off, it is accepted and
+    /// delivered as junk, like other failures under `reject` or `quarantine`.
     pub enforce_dmarc_reject: bool,
     /// Refuse (550) mail whose From doesn't name exactly one valid author domain, or that mail
     /// programs could read differently. Off, such mail is taken, and DMARC judges what it can.
@@ -924,7 +926,8 @@ pub struct DrainConfig {
     /// too large for it is rejected, and memory is sized from it.
     #[serde(default = "default_max_message_size")]
     pub max_message_size: ByteSize,
-    /// Header added to messages for `disabled` aliases, so the mail server files them as junk.
+    /// Header added to messages for `disabled` aliases, and to those the relay marked as junk for
+    /// failing DMARC, so the mail server files them as junk.
     #[serde(default = "default_junk_header")]
     pub junk_header: String,
 }

@@ -11,6 +11,8 @@ use std::time::Duration;
 
 use mail_auth::crypto::Algorithm;
 use mail_auth::dkim::Signature;
+use mail_auth::dmarc::Policy;
+use mail_auth::hickory_resolver::proto::rr::Name;
 use mail_auth::spf::verify::SpfParameters;
 use mail_auth::stream::MessageStream;
 use mail_auth::{
@@ -61,8 +63,12 @@ pub struct Verdict {
     pub dkim_unsure: Vec<String>,
     /// The checks took too long, so nothing here says anything about the message.
     pub out_of_time: bool,
+    /// The author domain DMARC failed for, whatever its policy; in ASCII, lowercase.
+    pub dmarc_failed: Option<String>,
     /// DMARC failed under `p=reject`.
     pub dmarc_reject: bool,
+    /// DMARC failed under `p=quarantine`.
+    pub dmarc_quarantine: bool,
     /// From doesn't name exactly one valid author domain, as RFC 9989 needs. A bounce whose From is
     /// only a name is let through: refused, it would be lost for good.
     pub from_unusable: bool,
@@ -108,6 +114,14 @@ pub fn domain_within(d: &str, parent: &str) -> bool {
         parent.trim_end_matches('.').to_ascii_lowercase(),
     );
     d == p || d.ends_with(&format!(".{p}"))
+}
+
+/// Whether two names are one domain, written in Unicode or in ASCII (`xn--`), in any case.
+pub(crate) fn same_domain(a: &str, b: &str) -> bool {
+    match (Name::from_utf8(a), Name::from_utf8(b)) {
+        (Ok(a), Ok(b)) => a.eq_ignore_root(&b),
+        _ => false,
+    }
 }
 
 /// Accumulates a message for verification as it streams.
@@ -755,8 +769,8 @@ impl Dns {
         results.push(("dmarc", dmarc_name(&dmarc.result())));
         results.push(("arc", arc_name(arc.result())));
         results.push(("iprev", iprev_name(&iprev.result)));
-        let dmarc_reject = matches!(dmarc.result(), DmarcResult::Fail(_))
-            && dmarc.policy() == mail_auth::dmarc::Policy::Reject;
+        let failed = matches!(dmarc.result(), DmarcResult::Fail(_));
+        let failed_under = |policy| failed && dmarc.policy() == policy;
         let judged: Vec<&[u8]> = msg
             .headers()
             .iter()
@@ -776,7 +790,9 @@ impl Dns {
             dkim_pass,
             dkim_unsure,
             out_of_time: false,
-            dmarc_reject,
+            dmarc_failed: failed.then(|| dmarc.domain().to_owned()),
+            dmarc_reject: failed_under(Policy::Reject),
+            dmarc_quarantine: failed_under(Policy::Quarantine),
             from_unusable,
             from_lines_differ,
             header,
@@ -824,8 +840,12 @@ pub struct Offline {
     pub out_of_time: bool,
     /// What to say about whether a sender domain takes mail.
     pub takes_no_mail: Option<Result<bool, String>>,
+    /// The author domain to report a DMARC failure for.
+    pub dmarc_failed: Option<String>,
     /// Report a DMARC reject.
     pub dmarc_reject: bool,
+    /// Report a DMARC quarantine.
+    pub dmarc_quarantine: bool,
     /// Report a From without exactly one usable domain.
     pub from_unusable: bool,
     /// The header section has more or fewer From lines than were judged.
@@ -869,7 +889,9 @@ impl Verify for Offline {
             dkim_pass: self.dkim_pass.clone(),
             dkim_unsure: self.dkim_unsure.clone(),
             out_of_time: self.out_of_time,
+            dmarc_failed: self.dmarc_failed.clone(),
             dmarc_reject: self.dmarc_reject,
+            dmarc_quarantine: self.dmarc_quarantine,
             from_unusable: self.from_unusable,
             from_lines_differ: self.from_lines_differ,
             header: format!("offline; {}", spf.clause),
@@ -1060,6 +1082,14 @@ mod tests {
         assert!(!domain_within("duck.com.evil", "duck.com"));
     }
 
+    #[test]
+    fn a_domain_is_the_same_however_it_is_written() {
+        assert!(same_domain("Duck.com.", "duck.com"));
+        assert!(same_domain("B\u{fc}cher.example", "xn--bcher-kva.example"));
+        assert!(!same_domain("mail.duck.com", "duck.com"));
+        assert!(!same_domain("duck.com", "duck.example"));
+    }
+
     /// RFC 8463's ed25519 example, signed by `brisbane._domainkey.football.example.com`.
     #[cfg(feature = "fuzzing")]
     const RFC8463: &str = "DKIM-Signature: v=1; a=ed25519-sha256; c=relaxed/relaxed;\r
@@ -1144,6 +1174,52 @@ Joe.\r
         let v = fixed_verdict(&forged).await;
         assert_eq!(v.dkim_pass, Vec::<String>::new());
         assert!(v.dmarc_reject, "{}", v.header);
+    }
+
+    /// A failure says whose it is and under which policy, a subdomain's and test mode's included.
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn a_dmarc_failure_names_the_author_domain_and_its_policy() {
+        const AUTHOR: &str = "football.example.com";
+        for (name, record, from, failed, reject, quarantine) in [
+            (
+                AUTHOR,
+                "p=reject",
+                "Football.example.COM",
+                true,
+                true,
+                false,
+            ),
+            (AUTHOR, "p=quarantine", AUTHOR, true, false, true),
+            (AUTHOR, "p=none", AUTHOR, true, false, false),
+            (AUTHOR, "p=reject; t=y", AUTHOR, true, false, true),
+            (
+                "example.com",
+                "p=none; sp=reject",
+                AUTHOR,
+                true,
+                true,
+                false,
+            ),
+            ("example.net", "p=reject", AUTHOR, false, false, false),
+        ] {
+            let record = format!("v=DMARC1; {record}");
+            let dns = Dns::fixed("mx.example.org", &[(&format!("_dmarc.{name}"), &record)]);
+            let message = headers(&format!("From: <joe@{from}>\r\n"));
+            let v = verdict_by(&dns, "x@other.example", &message).await;
+            assert_eq!(
+                v.dmarc_failed.as_deref(),
+                failed.then_some(AUTHOR),
+                "{record}"
+            );
+            assert_eq!(
+                (v.dmarc_reject, v.dmarc_quarantine),
+                (reject, quarantine),
+                "{record}"
+            );
+        }
+        let v = fixed_verdict(RFC8463).await;
+        assert_eq!(v.dmarc_failed, None, "it passed");
     }
 
     /// `football.example.com` publishes `p=reject`; nothing here is signed or passes SPF.
