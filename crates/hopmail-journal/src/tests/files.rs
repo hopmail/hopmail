@@ -119,6 +119,49 @@ fn what_makes_no_sense_is_refused_and_writes_nothing() {
 }
 
 #[test]
+fn a_record_that_could_not_be_read_back_is_refused() {
+    let with = |value| Record::set(1, b"", Document::new(Value::Map(vec![(0.into(), value)])));
+    let nested = |depth| with((0..depth).fold(Value::Null, |v, _| Value::Array(vec![v])));
+    let (disk, keys) = (disk(), keys());
+    let mut journal = create(&disk, &keys).unwrap();
+    // As deep as it goes, and deeper: first where the value alone would still be read.
+    let deepest = (0..300)
+        .take_while(|&depth| journal.commit(0, None, &[nested(depth)]).is_ok())
+        .last()
+        .unwrap();
+    let alone = nested(deepest + 1).value.clone().unwrap();
+    cbor::decode(&cbor::encode(alone).unwrap()).unwrap();
+    // A number in the form of those too large for one.
+    let number = Value::Tag(2, Box::new(Value::Bytes(vec![1])));
+    let bad = [nested(deepest + 1), nested(deepest + 50), with(number)];
+
+    let (position, steps) = (journal.position(), disk.steps());
+    for bad in &bad {
+        let refused = journal.commit(0, None, std::slice::from_ref(bad));
+        assert!(matches!(refused, Err(Error::Invalid(_))));
+    }
+    assert_eq!((journal.position(), disk.steps()), (position, steps));
+    for bad in bad {
+        let refused = journal.checkpoint(0, 1, &[bad]);
+        assert!(matches!(refused, Err(Error::Invalid(_))));
+    }
+    let extension = |path: &PathBuf| path.extension().unwrap().to_owned();
+    assert!(disk.files().keys().all(|path| extension(path) == "seg"));
+
+    // What was taken is read back, from commits and from a checkpoint.
+    drop(journal);
+    let reopen = || {
+        let on = Box::new(disk.clone());
+        Journal::open_on(on, &place(), &keys, TERM, SMALL, |_| {}).unwrap()
+    };
+    let (mut journal, opened) = reopen();
+    assert_eq!((opened.position, opened.findings.len()), (position, 0));
+    journal.checkpoint(0, 1, &[nested(deepest)]).unwrap();
+    drop(journal);
+    assert_eq!(reopen().1.position, position);
+}
+
+#[test]
 fn a_segment_is_laid_out_as_the_page_says() {
     let (disk, keys) = (disk(), keys());
     let mut journal = create(&disk, &keys).unwrap();

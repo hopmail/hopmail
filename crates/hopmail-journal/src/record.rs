@@ -39,16 +39,27 @@ impl Record {
         }
     }
 
+    /// Its CBOR. Fails if it couldn't be read back from a commit or a checkpoint: once written, it
+    /// would keep the journal from ever opening again.
     pub(crate) fn encode(&self) -> Result<SecretVec> {
+        /// What's around it in both: `{3: [record]}`.
+        const AROUND: [u8; 3] = [0xa1, 0x03, 0x81];
         let value = self.value.as_ref().map(Document::value);
         if !value.is_none_or(is_value) {
             return Err(Error::Invalid("a record whose value isn't a map of fields"));
         }
-        Ok(cbor::encode(Document::new(Value::Array(vec![
+        let record = cbor::encode(Document::new(Value::Array(vec![
             self.kind.into(),
             Value::Bytes(self.key.clone()),
             value.cloned().unwrap_or(Value::Null),
-        ])))?)
+        ])))?;
+        // Its depth counts from the outside. Some values, such as a small number written as a large
+        // one, aren't read back at any depth.
+        let mut inside = SecretVec::with_capacity(AROUND.len() + record.len());
+        inside.extend_from_slice(&AROUND);
+        inside.extend_from_slice(&record);
+        cbor::decode(&inside).map_err(|_| Error::Invalid("a record that couldn't be read back"))?;
+        Ok(record)
     }
 
     pub(crate) fn decode(value: &Value) -> Result<Self> {
