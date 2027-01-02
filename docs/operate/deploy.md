@@ -47,6 +47,32 @@ The image has no shell, so step 2 is a one-off interactive run of the server's o
 5. Fill in the config, check it, and start.
 6. Sign in, send yourself a message, then [restore a backup](../storage/backup.md#restoring) elsewhere before moving anyone in.
 
+### Try it
+
+> [!WARNING]
+> This is an alpha: [the format](../storage/schema.md) may still change, with no way to take mail along. Nobody's only copy belongs in it.
+
+From a clone of this repository, with [Rust](https://rustup.rs) and OpenSSL 3. The last command asks for the recovery key it shows.
+
+```sh
+cargo build --release -p hopmail-server && export PATH="$PWD/target/release:$PATH"
+mkdir ~/hopmail-try && sed "s|/var/lib/hopmail|$HOME/hopmail-try/volume|; s|/etc/hopmail|$HOME/hopmail-try|g; s|/run/hopmail|$HOME/hopmail-try/run|; s|\[::\]:\(...\?\)\"|127.0.0.1:10\1\"|; s|\[::\]|127.0.0.1|" examples/server.toml > ~/hopmail-try/server.toml
+cd ~/hopmail-try && mkdir tls && export HOPMAIL_CONFIG="$PWD/server.toml"
+openssl req -x509 -newkey ed25519 -nodes -subj /CN=try -keyout ca.key -out tls/service-ca.crt
+sign() { openssl req -x509 -CA tls/service-ca.crt -CAkey ca.key -newkey ed25519 -nodes -subj "/CN=$1" -addext "subjectAltName=DNS:$1" -addext basicConstraints=critical,CA:FALSE -keyout "$2.key" -out "$2.crt"; }
+sign mail.example.org tls/tls && sign mx.example.org mx
+hopmail-server config check && hopmail-server init
+```
+
+Then run it, make an account and an app password, deliver a message as `mx.example.org`, and read it:
+
+```sh
+hopmail-server run 2> server.log & sleep 2
+hopmail-server account add ada ada@example.org && password=$(hopmail-server password add ada laptop)
+printf '%s\r\n' 'LHLO mx.example.org' 'MAIL FROM:<bob@shop.example>' 'RCPT TO:<ada@example.org>' DATA 'Subject: It works' '' 'Hello, Ada.' . QUIT | openssl s_client -quiet -connect 127.0.0.1:1024 -cert mx.crt -key mx.key -CAfile tls/service-ca.crt
+curl --cacert tls/service-ca.crt --connect-to ::127.0.0.1: --user "ada@example.org:$password" 'imaps://mail.example.org:10993/INBOX;MAILINDEX=1'
+```
+
 ## Relay and drain
 
 | What | Where |
