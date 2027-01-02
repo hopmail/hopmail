@@ -508,6 +508,27 @@ fn a_swapped_object_is_caught_and_kept_apart() {
 }
 
 #[test]
+fn what_is_misplaced_still_comes_out() {
+    let mut tree = volume().0;
+    // An object on another's shelf, and a message in a mailbox that no record has.
+    let object = tree.remove(&object_path(&ALICE, &id(1))).unwrap();
+    let shelf = format!("{}/objects/ff/{}", writer::dir(&ALICE), hex::encode(id(1)));
+    tree.insert(shelf, object);
+    let (out, report) = read(&tree);
+    says(&report, "isn't in the directory its id starts with");
+    assert!(bodies(out) == expected());
+
+    let file = File::object(1, 1, PLAIN).seal();
+    let stray = writer::message(1, &file, PLAIN.len(), &[(INBOX, 1)], &[]);
+    let one = Head::alice(1, [0; 32], 1).start().commit(&[vec![stray]]);
+    let mut tree = journal(&[("1.seg", &one.bytes)]);
+    tree.insert(object_path(&ALICE, &id(1)), file);
+    let (out, report) = read(&tree);
+    says(&report, "is in a mailbox that isn't there");
+    assert!(out.values().any(|body| body == PLAIN));
+}
+
+#[test]
 fn the_newer_keyring_wins() {
     let mut tree = volume().0;
     let older = tree["keyring"].clone();

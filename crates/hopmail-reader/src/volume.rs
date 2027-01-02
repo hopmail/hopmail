@@ -136,10 +136,14 @@ impl Files {
             for name in self.list(&shelf, report) {
                 let path = format!("{shelf}/{name}");
                 match id_of(&name) {
-                    Some(id) if name.starts_with(&first) && first.len() == 2 => {
+                    Some(id) if first.len() == 2 && name.starts_with(&first) => {
                         out.insert(id, path);
                     }
-                    Some(_) => report.damage(path, "isn't in the directory its id starts with"),
+                    // Still worth reading, unless it's also where it belongs.
+                    Some(id) => {
+                        report.damage(&path, "isn't in the directory its id starts with");
+                        out.entry(id).or_insert(path);
+                    }
                     None if name.starts_with(".tmp-") => {
                         report.note(path, "was left by a write that a crash cut");
                     }
@@ -320,14 +324,23 @@ impl Account {
                 "is of an account that the server's journal doesn't name",
             );
         }
+        let mailboxes = journal.state.mailboxes(place, report);
         let mut messages: BTreeMap<Id, Vec<Message>> = BTreeMap::new();
         for message in journal.state.messages(place, report) {
+            let mut places = message.places.iter();
+            if places.any(|(mailbox, ..)| !mailboxes.contains_key(mailbox)) {
+                let id = hex::encode(message.id);
+                report.damage(
+                    place,
+                    format!("message {id} is in a mailbox that isn't there"),
+                );
+            }
             messages.entry(message.object).or_default().push(message);
         }
         Self {
             id,
             info,
-            mailboxes: journal.state.mailboxes(place, report),
+            mailboxes,
             messages,
             spares: journal.state.spares(place, report),
         }
