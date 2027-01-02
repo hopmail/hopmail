@@ -409,6 +409,14 @@ fn too_weak(o: &DkimOutput<'_>) -> Option<&'static str> {
     }
 }
 
+/// The size of a counted signature's RSA key when it is under 2048 bits. An RSA signature is as long
+/// as its key, rounded up to whole bytes.
+fn small_key(o: &DkimOutput<'_>) -> Option<usize> {
+    let s = o.signature()?;
+    let bits = s.b.len() * 8;
+    (*o.result() == DkimResult::Pass && s.a == Algorithm::RsaSha256 && bits < 2048).then_some(bits)
+}
+
 /// The results of the message's first [`MAX_SIGNATURES`] signature fields, from the top. mail-auth
 /// lists the fields it can't use first, then the signatures, each in the order of the header section,
 /// and says nothing of a field that lacks a tag or has one it can't decode. Such a field takes its
@@ -628,16 +636,22 @@ impl Verify for Dns {
 }
 
 impl Dns {
-    /// The clause for a signature that verified but doesn't count: RFC 8601's `policy`, and why.
-    fn policy_clause(&self, o: &DkimOutput<'_>, from: &str) -> String {
+    /// The clause for a signature. One that verified but doesn't count reads RFC 8601's `policy`, and
+    /// why; one that counts with a small key, `pass` and the key's size.
+    fn dkim_clause(&self, o: &DkimOutput<'_>, from: &str) -> String {
         let clause = AuthenticationResults::new(&self.hostname)
             .with_dkim_result(o, from)
             .to_string();
-        let why = too_weak(o).unwrap_or_default();
-        clause
+        let clause = clause
             .strip_prefix(self.hostname.as_str())
-            .unwrap_or_default()
-            .replacen("=pass", &format!("=policy ({why})"), 1)
+            .unwrap_or_default();
+        if let Some(why) = too_weak(o) {
+            clause.replacen("=pass", &format!("=policy ({why})"), 1)
+        } else if let Some(bits) = small_key(o) {
+            clause.replacen("=pass", &format!("=pass (RSA key of {bits} bits)"), 1)
+        } else {
+            clause.to_owned()
+        }
     }
 
     /// DKIM, ARC and DMARC over the streamed message, for as long as it takes.
@@ -687,8 +701,13 @@ impl Dns {
                 &spf_out,
             )))
             .await;
+        let clauses = |signatures: &[DkimOutput<'_>]| -> String {
+            signatures
+                .iter()
+                .map(|o| self.dkim_clause(o, msg.first_from_address()))
+                .collect()
+        };
         let header = AuthenticationResults::new(&self.hostname)
-            .with_dkim_results(&dkim, msg.first_from_address())
             .with_arc_result(&arc, env.ip)
             .with_dmarc_result(&dmarc)
             .with_iprev_result(&iprev, env.ip)
@@ -696,15 +715,14 @@ impl Dns {
         // The note goes after the authserv-id, where it reads as a comment on the whole
         // header: at the end it would read as iprev's reason, which is about the PTR instead.
         let header = format!(
-            "{} ({helo_note}){}",
+            "{} ({helo_note}){}{}{}",
             self.hostname,
+            clauses(&dkim),
             header
                 .strip_prefix(self.hostname.as_str())
-                .unwrap_or(&header)
+                .unwrap_or(&header),
+            clauses(&weak)
         );
-        let header = weak.iter().fold(header, |header, o| {
-            header + &self.policy_clause(o, msg.first_from_address())
-        });
         let header = if spf.clause.is_empty() {
             header
         } else {
@@ -2054,6 +2072,20 @@ Joe.\r
             assert_eq!(v.dkim_pass, ["football.example.com"], "{s}: {v:?}");
             assert!(v.header.contains("dkim=pass"), "{v:?}");
             assert!(v.results.contains(&("dmarc", "pass")), "{v:?}");
+        }
+    }
+
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn authentication_a_key_under_2048_bits_counts_and_is_recorded() {
+        for (s, clause) in [
+            (RSA_1024, "dkim=pass (RSA key of 1024 bits) header.d="),
+            (RSA_2048, "dkim=pass header.d="),
+            (ED25519, "dkim=pass header.d="),
+        ] {
+            let v = verdict_by(&signers(), "x@other.example", signed(&[s])).await;
+            assert_eq!(v.dkim_pass, ["football.example.com"], "{s}: {v:?}");
+            assert!(v.header.contains(clause), "{clause}: {v:?}");
         }
     }
 
