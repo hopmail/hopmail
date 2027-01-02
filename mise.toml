@@ -174,8 +174,9 @@ run = [
 description = "Run relay, drain, Dex and Mailpit locally"
 run = ["scripts/dev.sh", "podman compose -f compose.dev.yaml up --build"]
 
+# The same checks as the `light` job in .github/workflows/ci.yml, which runs them with vibe-check.
 [tasks."ci:light"]
-description = "What every pull request runs"
+description = "What every pull request is checked for"
 run = [
   "mise run lint",
   "mise run deny",
@@ -189,7 +190,7 @@ run = [
 ]
 
 [tasks."ci:full"]
-description = "Everything CI runs on release pull requests and on quiet master nights"
+description = "What release pull requests and quiet master nights are checked for"
 run = [
   "mise run ci:light",
   "mise run clippy",
