@@ -1,12 +1,10 @@
-# Non-required, side-by-side trial of vibe-check v0.2.0-rc.3 next to ci.yml. It gates nothing;
+# Non-required, side-by-side trial of vibe-check v0.3.0 next to ci.yml. It gates nothing;
 # whether it can replace ci.yml is tracked by the "Replace existing CI with vibe-check" issue.
 
 name: vibe-check-trial
 
 on:
   pull_request:
-  push:
-    branches: [master]
 
 permissions:
   contents: read
@@ -19,11 +17,4 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      # Install rust-toolchain.toml's toolchain up front, so parallel checks do not race
-      # rustup's first-time component install.
-      - run: rustup toolchain install
-      # Provisioning the repository's tools makes mise add `unsupported_platforms` lines to
-      # mise.lock, which every repo.freshness check then reports as a stale generated file.
-      # Hide that one file from `git diff` for this trial only.
-      - run: git update-index --skip-worktree mise.lock
-      - uses: getkono/vibe-check@40403e38b4d810c90c491ac21a7865d6d673ecba # v0.2.0-rc.3
+      - uses: getkono/vibe-check@a83081ac680d53e407ebea9f0b6d20432becc075 # v0.3.0
