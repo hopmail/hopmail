@@ -112,9 +112,10 @@ impl Fault {
             self,
             Self::Version(_) | Self::Suite(_) | Self::Header(_) | Self::Key(_)
         );
-        match trailer(file) {
-            false if unknown => format!("{self}; it's damaged, as it doesn't match its trailer"),
-            _ => self.to_string(),
+        if unknown && !trailer(file) {
+            format!("{self}; it's damaged, as it doesn't match its trailer")
+        } else {
+            self.to_string()
         }
     }
 }

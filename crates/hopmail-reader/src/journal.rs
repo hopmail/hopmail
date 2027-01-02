@@ -396,10 +396,8 @@ impl Segment {
         let seal = header.seal(&key.key)?;
         let mut bytes = with[..HEADER].to_vec();
         let frame = |i: u32, at: usize| {
-            let copies = copies.iter().flatten();
-            copies
-                .filter_map(|copy| Frame::open(&seal, i, copy.get(at..)?))
-                .next()
+            let mut copies = copies.iter().flatten();
+            copies.find_map(|copy| Frame::open(&seal, i, copy.get(at..)?))
         };
 
         let first = frame(0, HEADER).ok_or(Fault::Segment(0))?;
@@ -766,7 +764,7 @@ pub fn looks_closed(file: &[u8]) -> bool {
     let mut rest = file.get(HEADER..).unwrap_or_default();
     while let Some((length, after)) = rest.split_first_chunk::<4>() {
         let n = usize::try_from(u32::from_be_bytes(*length)).unwrap_or(usize::MAX);
-        if n < BLOCK + TAG || n > MAX_FRAME || n > after.len() {
+        if !(BLOCK + TAG..=MAX_FRAME).contains(&n) || n > after.len() {
             break;
         }
         rest = &after[n..];
