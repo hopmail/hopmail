@@ -390,8 +390,17 @@ impl Found {
             [_] => self.head_end,
             [] => truth.len(),
         };
-        let second = self.copies[1].as_deref().unwrap_or_default();
-        let mut lost = false;
+        let [first, second] = self.copies.each_ref();
+        let first = first.as_deref().unwrap_or_default();
+        let second = second.as_deref().unwrap_or_default();
+        // The second copy is only written once the first is durable, so what's there and doesn't
+        // verify in either did once. If it ends where the chain does, the rest of the first was never
+        // acknowledged. If it ends before, it can't tell. Only the lengths count: a copy that's
+        // damaged earlier too has lost no less.
+        // A live writer can have got further with the first since the second was read.
+        let behind = live && !second.is_empty() && truth.starts_with(second);
+        let unsure = first.len() > truth.len() && second.len() < truth.len() && !behind;
+        let lost = !self.closed && !followed && (second.len() > truth.len() || unsure);
         let copies = [0, 1].map(|i| {
             let bytes = match &self.copies[i] {
                 Ok(bytes) => &bytes[..],
@@ -409,14 +418,7 @@ impl Found {
                 if self.closed {
                     return Some(What::Damaged("there's something after its end"));
                 }
-                // The second copy is only written once the first is durable, so what's there and
-                // doesn't verify in either did once. If it ends where the chain does, the rest of the first
-                // was never acknowledged. If it ends before, it can't tell.
-                // A live writer can have got further with the first since the second was read.
-                let unsure = second.len() != truth.len()
-                    && !(live && !second.is_empty() && truth.starts_with(second));
-                if !followed && (i == 1 || unsure) {
-                    lost = true;
+                if lost {
                     return Some(What::Damaged("a commit doesn't verify"));
                 }
                 return Some(What::Interrupted);
