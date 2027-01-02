@@ -67,7 +67,7 @@ HPKE base mode, MLKEM1024-P384 · HKDF-SHA384 · AES-256-GCM, `info = header[0..
 
 | | | Because |
 | --- | --- | --- |
-| **STO.1** | A file is written once: temporary name, starting `.tmp-`, fsync, rename, fsync the directory and the parent of any directory just made. Never modified; only an open journal segment grows | Nothing to tear. What a crash leaves has a temporary name |
+| **STO.1** | A file is written once: temporary name, starting `.tmp-`, fsync, rename, fsync the directory and the parent of any directory just made, or found by a process that uses it for the first time. Never modified; only an open journal segment grows | Nothing to tear. What a crash leaves has a temporary name |
 | **STO.2** | Every file has its own key, from 256 fresh random bits of salt | Counter nonces can't repeat |
 | **STO.3** | No byte is released before its segment's tag verifies, and none counts as whole before the final one | Truncation is an error, not a short message |
 | **STO.4** | Names are random. Nothing outside the seal says whose, what or when | A listing tells little |

@@ -1,8 +1,12 @@
 //! Writing a file so that it's there whole, or not at all (STO.1).
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{DirBuilder, File, OpenOptions};
-use std::io;
+use std::io::{
+    self,
+    ErrorKind::{PermissionDenied, ReadOnlyFilesystem},
+};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -113,23 +117,42 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Makes `dir` and every directory missing above it, each durable before the next.
 ///
-/// One at a time: whoever finds a directory here finds one whose maker has synced it.
+/// One at a time: whoever finds a directory in the set finds one that has been synced.
 fn make_dirs(dir: &Path) -> io::Result<()> {
-    static MAKING: Mutex<()> = Mutex::new(());
-    fn make(dir: &Path) -> io::Result<()> {
-        if dir.is_dir() {
+    static DURABLE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+    let mut durable = DURABLE.lock().unwrap_or_else(PoisonError::into_inner);
+    make(&std::path::absolute(dir)?, &mut durable, &mut sync_dir)
+}
+
+/// [`make_dirs`], given the directories known to be `durable`, and how to `sync` one.
+fn make(
+    dir: &Path,
+    durable: &mut BTreeSet<PathBuf>,
+    sync: &mut impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let above = parent(dir);
+    if dir.is_dir() {
+        if durable.contains(dir) {
             return Ok(());
         }
-        let above = parent(dir);
-        make(above)?;
+        // A process killed between making it and syncing its parent leaves it like this. What's
+        // above it was durable before it was made.
+        match sync(above) {
+            // Nor could this server have made it there: it's where an administrator put the volume.
+            Err(e) if matches!(e.kind(), PermissionDenied | ReadOnlyFilesystem) => {}
+            done => done?,
+        }
+    } else {
+        durable.remove(dir);
+        make(above, durable, sync)?;
         DirBuilder::new().mode(0o700).create(dir)?;
-        sync_dir(above).inspect_err(|_| {
-            // Or the next to look would take it for durable.
+        sync(above).inspect_err(|_| {
+            // A sync that's tried again can succeed without having written what the first couldn't.
             let _ = std::fs::remove_dir(dir);
-        })
+        })?;
     }
-    let _one = MAKING.lock().unwrap_or_else(PoisonError::into_inner);
-    make(dir)
+    durable.insert(dir.to_owned());
+    Ok(())
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {
@@ -175,6 +198,59 @@ mod tests {
         assert_eq!(mode(&path), 0o600);
         assert_eq!(mode(&dir.path().join("a")), 0o700);
         assert_eq!(mode(&dir.path().join("a/b")), 0o700);
+    }
+
+    /// Makes `dir`, and gives what was synced for it.
+    fn synced(dir: &Path, durable: &mut BTreeSet<PathBuf>) -> Vec<PathBuf> {
+        let mut synced = Vec::new();
+        make(dir, durable, &mut |d| {
+            synced.push(d.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        synced
+    }
+
+    #[test]
+    fn a_directory_a_crash_left_is_made_durable_once() {
+        const NONE: [PathBuf; 0] = [];
+        let dir = tempfile::tempdir().unwrap();
+        let (top, a) = (dir.path(), dir.path().join("a"));
+        let (b, c) = (a.join("b"), a.join("c"));
+        // Made, and its parent never synced.
+        std::fs::create_dir(&a).unwrap();
+        let mut durable = BTreeSet::new();
+        assert_eq!(synced(&b, &mut durable), [top, &a]);
+        assert_eq!(synced(&b, &mut durable), NONE);
+        assert_eq!(synced(&a, &mut durable), NONE);
+        assert_eq!(synced(&c, &mut durable), [&*a]);
+        // One that went away is made again.
+        std::fs::remove_dir(&b).unwrap();
+        assert_eq!(synced(&b, &mut durable), [&*a]);
+        // The next process knows nothing.
+        assert_eq!(synced(&b, &mut BTreeSet::new()), [&*a]);
+    }
+
+    #[test]
+    fn a_directory_that_could_not_be_synced_is_not_durable() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        std::fs::create_dir(&old).unwrap();
+        let mut durable = BTreeSet::new();
+        for path in [&old, &new] {
+            let failed = make(path, &mut durable, &mut |_| Err(Errno::IO.into()));
+            assert!(failed.is_err());
+            assert!(durable.is_empty());
+        }
+        assert!(old.exists() && !new.exists());
+
+        // The volume's own directory, in one that the server may not open.
+        let mut denied = |_: &Path| Err(Errno::ACCESS.into());
+        make(&old, &mut durable, &mut denied).unwrap();
+        assert!(durable.contains(&old));
+        // But one made here has to be synced.
+        assert!(make(&new, &mut durable, &mut denied).is_err());
+        assert!(!new.exists());
     }
 
     #[test]
