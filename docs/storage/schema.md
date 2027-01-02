@@ -4,7 +4,7 @@
 
 ![open](../badges/open.svg) Frozen with [container](container.md) version 1. Until then fields may move; afterwards they're only added, and a number is never reused.
 
-[CDDL](../../references/crypto/rfc8610.txt), encoded as deterministic [CBOR](../../references/crypto/rfc8949.txt). An `id` is 16 random bytes, in lower-case hex wherever it names a file. A `time` is milliseconds since 1970 in UTC. The server's own account id is 16 zero bytes.
+[CDDL](../../references/crypto/rfc8610.txt), encoded as deterministic [CBOR](../../references/crypto/rfc8949.txt). An `id` is 16 random bytes, in lower-case hex wherever it names a file. A `time` is milliseconds since 1970 in UTC. The server's own account id is 16 zero bytes, also in the files that belong to no one account. A file whose name isn't an id still has a random one inside.
 
 ```cddl
 id = bstr .size 16   hash = bstr .size 32   key = bstr .size 32   time = int   commit = 1..9223372036854775807
@@ -36,6 +36,8 @@ metadata = {
 type = 1 / 2 / 3 / 4 / 16 / 17 / 18
 ```
 
+Types 1 to 4 are in files with purpose object, and 16, 17 and 18 in those with their own. 9 is required in 16 and 17, 10 in 18, and each is an error elsewhere.
+
 | Type | Body |
 | --- | --- |
 | 1 | A message, the exact bytes received or sent |
@@ -52,6 +54,8 @@ keyring  = { 0: id, 1: [* [id, id, uint, key, 0 / 1, time]] }
 recovery = { 0: [+ [id, key]] }
          ; root key id, root key
 ```
+
+In a keyring every key id is there once, every epoch once per account, counted from 1, and only an account's highest epoch may be current. `recovery` holds two root keys while one replaces the other.
 
 | Purpose | Opened by |
 | --- | --- |

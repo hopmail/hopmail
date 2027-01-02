@@ -25,8 +25,23 @@ All are 256 random bits and symmetric.
 | **KEY.8** | A new key seals nothing until both keyrings that hold it are durable | Otherwise a crash leaves mail nobody can open |
 | **KEY.9** | An account's key epoch never goes down along its journal | A stolen old key can't write new history |
 | **KEY.5** | The server won't start for the first time until the recovery key has been typed back | An untested recovery key is a hope |
-| **KEY.6** | Keys are erased from memory when dropped, never swapped, logged or dumped | |
+| **KEY.6** | Keys are erased from memory when dropped, never swapped, logged or dumped. So the keyring and the sealed root key are [stored as they are](container.md#inside) | The compressor keeps copies it doesn't erase |
 | **KEY.7** | A file's purpose is part of its key derivation | One kind can't be passed off as another |
+
+## Two copies
+
+The keyring and the sealed root key are both kept this way. The first copy is durable before the second is begun.
+
+| On opening, a copy | |
+| --- | --- |
+| Is missing, doesn't verify, or has the lower generation | It's rewritten from the other, with the other's generation. One that didn't verify alerts |
+| Can't be read because the drive reports an I/O error | It's rewritten too, as damage. The other may be older, but what only the newer held has sealed nothing yet (KEY.8) |
+| Can't be opened for any other reason: permissions, a key that isn't there, a version, suite, type or field this build doesn't know | Nothing is written, and the server doesn't start: the copy may be sound, and the newer one |
+| Has the other's generation and different contents | The same: that can't come from a crash |
+
+If writing either copy fails, nothing more is written until both have been opened again.
+
+Damage to the few plain bytes that name the version, suite, purpose or key can't be told from a version or key that isn't known. Someone who knows it's damage moves that copy away, and the next start restores it.
 
 ## What erasing means
 
