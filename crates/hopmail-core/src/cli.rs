@@ -3,6 +3,8 @@
 use std::io::Write as _;
 use std::path::Path;
 
+use crate::telemetry::kind;
+
 /// Prints one line of command output to stdout.
 pub fn out(s: &str) {
     let _ = writeln!(std::io::stdout(), "{s}");
@@ -37,15 +39,15 @@ pub fn signals() -> tokio::sync::watch::Receiver<bool> {
         loop {
             #[cfg(unix)]
             {
-                let mut term =
-                    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                    {
-                        Ok(s) => s,
-                        Err(e) => {
-                            tracing::error!(error = %e, "can't install the SIGTERM handler");
-                            return;
-                        }
-                    };
+                let mut term = match tokio::signal::unix::signal(
+                    tokio::signal::unix::SignalKind::terminate(),
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::error!(kind = kind::SIGNAL, error = %e, "can't install the SIGTERM handler");
+                        return;
+                    }
+                };
                 tokio::select! {
                     _ = term.recv() => {}
                     _ = tokio::signal::ctrl_c() => {}
@@ -55,7 +57,7 @@ pub fn signals() -> tokio::sync::watch::Receiver<bool> {
             let _ = tokio::signal::ctrl_c().await;
             n += 1;
             if n > 1 {
-                tracing::warn!("second signal: exiting now");
+                tracing::warn!(kind = kind::SIGNAL, "second signal: exiting now");
                 std::process::exit(130);
             }
             tracing::info!("shutting down; finishing work in hand (signal again to exit now)");
