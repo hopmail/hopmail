@@ -65,6 +65,8 @@ In a keyring every key id is there once, every epoch once per account, counted f
 
 Root and recovery keys have as id the first 16 bytes of `SHA-256("hopmail key" ‖ key)`. Written down, they are `HOPROOT1-` or `HOPRECOVERY1-`, then the key and the first 4 bytes of its SHA-256 in [Base32](../../references/message/rfc4648.txt) without padding, in groups of four split by `-`.
 
+[App passwords](../identity/app-passwords.md) are hashed with `HKDF-SHA256(a key of the server's own account, no salt, "hopmail app passwords")`. What's hashed is `hop_<id>_<secret>`.
+
 ## Journal
 
 ```cddl
@@ -85,24 +87,34 @@ Every frame of a commit repeats its 0, 1 and 2, and the changes are those of all
 record = [kind, bstr, { * uint => any }] / [kind, bstr, null]   ; kind, key, whole new value / tombstone
 ```
 
+Fields are numbered in the value's map. One with a `?` may be missing; any other number is an error.
+
 | | Kind | Key | Value holds |
 | ---: | --- | --- | --- |
-| 1 | Mailbox | id | Name, parent, role, subscribed, sort order, rights, `UIDVALIDITY`, next UID |
-| 2 | Message | id | Object id and commitment, thread, received, UID and `\Deleted` mark per mailbox, keywords |
+| 1 | Mailbox | id | 0 name, ?1 parent, ?2 role, 3 subscribed, 4 sort order, 5 `UIDVALIDITY`, 6 next UID, 7 commit that last changed it, 8 commit that made it, 9 last commit that may have changed its counts |
+| 2 | Message | id | 0 object, 1 size, 2 thread, 3 received, 4 places: `[mailbox, UID, \Deleted mark]` each, 5 keywords, 6 whether it was parsed, 7 commit that last changed it, 9 object's commitment, 10 commit that made it, 11 thread keys, ?12 `[edge's name, internationalized]` |
 | 3 · 4 | Calendar · address book | id | Name, colour, order, rights, defaults |
 | 5 | Resource in one | collection id ‖ name | Object id and commitment, tag, schedule tag |
 | 6 | Own view of a shared one | collection id | Colour, visibility, alarms |
 | 7 | Scheduling | hash of UID and party | Last sequence and time, sent and received |
 | 8 · 9 · 10 | Identity · outbox entry · Sieve script | id | |
-| 11 | Seen | edge or write id | When, and the answer given |
-| 12 | Volume | empty | Incarnation |
+| 11 | Seen | write id, or hash of a delivery | 0 when, ?1 `[commit, answers]` to a write |
+| 12 | Volume | empty | 0 incarnation, 1 term of the latest holder |
 | 13 | [Hidden birthday](../calendar/generated.md#hiding-one) | card's UID | That this person hides it |
-| 32 · 33 · 34 | Account · group · app password | id | |
+| 14 | Object no message needs | id | 0 commitment, 1 size, 2 protocol, ?3 `[when, write id]` of its upload, ?4 since when nothing can use it |
+| 15 | Removal | commit, 8 bytes big-endian | 0 when, 1 messages: `[id, commit that made it, thread]` each, 2 mailboxes: `[id, commit that made it, UIDVALIDITY]` each, 3 places: `[mailbox, UID]` each |
+| 32 | Account | id | 0 name, 1 addresses, 2 suspended, 3 made |
+| 33 | Group | id | |
+| 34 | App password | its id, as text | 0 account, 1 HMAC, 2 id of the key it's made from, 3 name, 4 protocols, 5 made, ?6 last use, ?7 its network |
 | 35 · 36 | Provider grant · push subscription | id | |
-| 37 | Account position | account id | Commit, chain hash |
-| 38 | [Edge](../mail/inbound.md) | name | Its deployment check: how it stands, since when, its token |
+| 37 | Account position | account id | 0 commit, 1 chain hash |
+| 38 | [Edge](../mail/inbound.md) | name | Its deployment check: 0 how it stands (1 waiting, 2 passed, 3 failed), 1 since when, ?2 its token while it waits |
 
-![open](../badges/open.svg) Each value's field numbers are added here by the change that first writes them.
+Roles count from 1: inbox, archive, drafts, junk, sent, trash. So do protocols: mail, sending, calendars, contacts. A thread key is the first 8 bytes of `SHA-256(subject without its prefixes ‖ 0 ‖ message id)`, one for each id the message has or names, at most 200; messages that share one share a thread. The hash of a delivery is over the edge, the edge id, the recipient and the SHA-256 of the message, the first three each after its length in 8 bytes.
+
+A write is answered change by change: null for what was removed, `[id, fields 0 to 7]` for a message, the same and `[messages, marked deleted, unseen, bytes, emails, unread emails, threads, unread threads]` for a mailbox, or why it was refused, from 1: not found, no such mailbox, no such object, changed, exists, has children, not empty, no mailbox, loop, inbox, over limit, abandoned.
+
+![open](../badges/open.svg) Each other value's field numbers are added here by the change that first writes them.
 
 ---
 <small>Related: [Container](container.md) · [Journal](journal.md) · [Keys](keys.md) · [Backup](backup.md)</small>

@@ -67,12 +67,12 @@ If the index were rebuilt without any of these, clients would notice. [Schema](s
 
 | | |
 | --- | --- |
-| **Mailboxes** | Id · name · parent · role · subscription · sort order · rights · `UIDVALIDITY` · next UID |
-| **Messages** | Object · thread · when it was received · mailboxes, with a UID and a `\Deleted` mark in each · keywords · the commit that last changed it |
+| **Mailboxes** | Id · name · parent · role · subscription · sort order · rights · `UIDVALIDITY` · next UID · the commits that last changed it and its counts |
+| **Messages** | Object · thread · when it was received · mailboxes, with a UID and a `\Deleted` mark in each · keywords · the commit that last changed it · who delivered it |
 | **Calendars, address books** | Id · name · colour · rights · each resource's name, tag and schedule tag · each person's own colour, alarms and visibility on shared ones |
 | **Birthdays** | The contacts this person [hides](../calendar/generated.md#hiding-one), by UID |
 | **Scheduling, sending, rules** | Invitations already sent or processed · identities · outbox · Sieve scripts |
-| **Memory** | Tombstones · edge ids delivered and write ids seen in the last days · incarnation |
+| **Memory** | Tombstones, and which commit took what from where · deliveries of the last 30 days, writes of the last day · uploads, for a day at least · objects nothing uses, until their files are gone · incarnation |
 | **Server** | Accounts · groups · app passwords · provider grants, sealed again · push subscriptions · edges' deployment checks · every account's position |
 
 ## Tokens clients hold
