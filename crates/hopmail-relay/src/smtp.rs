@@ -1566,6 +1566,7 @@ impl Session {
             authentication_results: verdict.header.clone(),
             handoff,
             smtputf8,
+            junk: false,
         };
         let size = body.size;
         hopmail_core::crash::point("relay.data");
