@@ -20,7 +20,7 @@ use crate::wire::Speaks;
 pub use client::{Link, StoreClient};
 pub use server::serve;
 
-/// Raise the version with any change to [`Request`] or to a type in it or in an answer.
+/// Raise the version with any change to `Request` or to a type in it or in an answer.
 pub const SPEAKS: Speaks = Speaks {
     service: b'S',
     version: 1,

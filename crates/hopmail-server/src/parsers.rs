@@ -20,7 +20,7 @@ use tokio::time::Instant;
 use crate::store::max_frame;
 use crate::wire::{self, CallError, Service, Speaks, Stream, WireError, encode};
 
-/// Raise the version with any change to [`Request`] or to a type in it or in an answer.
+/// Raise the version with any change to `Request` or to a type in it or in an answer.
 pub const SPEAKS: Speaks = Speaks {
     service: b'P',
     version: 1,

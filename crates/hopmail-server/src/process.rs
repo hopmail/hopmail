@@ -78,8 +78,8 @@ pub fn main(role: Role) -> Result<(), String> {
             SignalKind::interrupt(),
             SignalKind::hangup(),
         ] {
-            // Taken for good, even once dropped. A service manager may signal every process at once, but the
-            // supervisor says when each one stops.
+            // Taken for good, even once dropped. A service manager may signal every process at once,
+            // but the supervisor says when each one stops.
             let taken = tokio::signal::unix::signal(signal);
             drop(taken.map_err(|e| e.to_string())?);
         }
