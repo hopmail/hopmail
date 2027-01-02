@@ -31,7 +31,7 @@ async fn a_swapped_object_is_caught() {
     }
 }
 
-/// An earlier object put back under a name that's in use, by someone who can't seal one.
+/// The others are found, and the answer says that it isn't all.
 #[tokio::test]
 async fn a_damaged_message_is_left_out_of_a_search() {
     let bench = Bench::new().await;
@@ -134,6 +134,27 @@ async fn an_account_that_went_back_in_time_is_not_served() {
     };
     assert_eq!(refused.err(), Some(Error::Damaged));
     bob.sign_in(&store, Protocol::Mail).await;
+}
+
+/// It was cut short after the account's journal was made, and before the server's journal had it.
+#[tokio::test]
+async fn an_account_that_was_half_made_can_be_made() {
+    let bench = Bench::new().await;
+    let place = bench.place.copy();
+    let bob = person(&*bench.store, "bob").await;
+    for path in bench.place.files() {
+        let name = path.to_str().unwrap();
+        if name.contains(&bob.account.to_string()) || name.contains("keyring") {
+            fs::create_dir_all(place.at(&path).parent().unwrap()).unwrap();
+            fs::copy(bench.place.at(&path), place.at(&path)).unwrap();
+        }
+    }
+    let store = place.open().await.unwrap();
+    assert_eq!(store.accounts().await.unwrap().len(), 1);
+    let again = person(&store, "bob").await;
+    assert_ne!(again.account, bob.account);
+    again.sign_in(&store, Protocol::Mail).await;
+    assert_eq!(place.files_in(&bob.account.to_string()).len(), 2);
 }
 
 #[tokio::test]

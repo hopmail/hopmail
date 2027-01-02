@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use hopmail_model::contract::{inbound, message};
+use hopmail_model::contract::{address, inbound, message, person};
 use hopmail_model::{
     Accounts as _, ByteRange, Contents, Delivery as _, EdgeChecks as _, EdgeName, Filter,
     MailChange, MailWrite, MailboxUpdate, MessageUpdate, NewAppPassword, NewMailbox, NewMessage,
@@ -147,6 +147,14 @@ async fn every_kind_of_change_survives() {
     let revoked = store.revoke_app_password(desk.ada.account, &id).await;
     revoked.unwrap();
     same(&bench, &mut since, "one revoked").await;
+    let bob = person(&**store, "bob").await;
+    same(&bench, &mut since, "another account").await;
+    let addresses = [address("b@example.org"), address("bob@example.com")];
+    let set = store.set_addresses(bob.account, &addresses).await;
+    set.unwrap();
+    same(&bench, &mut since, "other addresses").await;
+    store.set_suspended(bob.account, true).await.unwrap();
+    same(&bench, &mut since, "a suspension").await;
     let edge = EdgeName("mx".into());
     let token = store.start_edge_check(&edge).await.unwrap();
     same(&bench, &mut since, "a check started").await;
