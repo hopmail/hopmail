@@ -525,7 +525,8 @@ fn what_is_misplaced_still_comes_out() {
     tree.insert(object_path(&ALICE, &id(1)), file);
     let (out, report) = read(&tree);
     says(&report, "is in a mailbox that isn't there");
-    assert!(out.values().any(|body| body == PLAIN));
+    let kept = out.values().filter(|body| *body == PLAIN).count();
+    assert_eq!(kept, 1);
 }
 
 #[test]
