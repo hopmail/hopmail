@@ -44,6 +44,16 @@ struct Spent {
     refused: bool,
 }
 
+impl Spent {
+    /// Counts the last address query as empty if it has no answer by now, and says whether another
+    /// one may be made.
+    fn settle(&mut self) -> bool {
+        self.voids += usize::from(std::mem::take(&mut self.open));
+        self.refused |= self.voids > MAX_VOIDS;
+        !self.refused
+    }
+}
+
 impl Purse {
     /// For one SPF check of `client`.
     pub fn spf(client: IpAddr) -> Self {
@@ -67,36 +77,33 @@ impl Purse {
         self.spent.lock().expect("the count is never poisoned")
     }
 
-    /// Whether one more TXT record may be looked up.
+    /// Whether one more TXT record may be looked up. Once an address was turned down, none may: the
+    /// result is settled.
     fn text(&self) -> bool {
         let mut s = self.spent();
         s.keys += 1;
-        self.keys.is_none_or(|max| s.keys <= max)
+        !s.refused && self.keys.is_none_or(|max| s.keys <= max)
     }
 
     /// Whether one more address, MX or PTR record may be looked up.
     fn address(&self) -> bool {
         let mut s = self.spent();
-        if std::mem::take(&mut s.open) {
-            s.voids += 1;
-        }
         s.exists = std::mem::take(&mut s.exists_next);
-        if s.voids > MAX_VOIDS {
-            s.refused = true;
-            return false;
-        }
-        s.open = true;
-        true
+        s.open = s.settle();
+        s.open
     }
 
-    /// `exists` asks for both kinds of address, `IPv4` first; nothing else asks for the kind the
-    /// client doesn't have.
-    fn other_kind(&self) {
+    /// Whether the kind of address the client doesn't have may be looked up. Only `exists` asks for
+    /// it, beside the client's own kind and `IPv4` first. Both get the same answer: mail-auth asks DNS
+    /// for the two of them unless it has both.
+    fn other_kind(&self) -> bool {
         let mut s = self.spent();
         if self.v6 {
             s.exists_next = true;
+            s.settle()
         } else {
             s.exists = true;
+            !s.refused
         }
     }
 
@@ -164,10 +171,7 @@ impl<K, V: Answer, C: ResolverCache<K, V>> ResolverCache<K, V> for Counted<'_, C
         let may = match self.kind {
             Kind::Text => self.purse.text(),
             Kind::Address => self.purse.address(),
-            Kind::OtherAddress => {
-                self.purse.other_kind();
-                true
-            }
+            Kind::OtherAddress => self.purse.other_kind(),
         };
         if !may {
             return Some(V::nothing());
@@ -319,18 +323,17 @@ mod tests {
             let p = Purse { v6, ..v4() };
             let exists = || {
                 if v6 {
-                    p.other_kind();
-                    assert!(p.address());
+                    [p.other_kind(), p.address()]
                 } else {
-                    assert!(p.address());
-                    p.other_kind();
+                    [p.address(), p.other_kind()]
                 }
             };
-            exists();
-            exists();
-            exists();
+            for _ in 0..3 {
+                assert_eq!(exists(), [true; 2], "{p:?}");
+            }
             assert!(!p.too_many_voids(Pass), "{p:?}");
-            assert!(!p.address(), "three came before this one: {p:?}");
+            assert_eq!(exists(), [false; 2], "three came before this one: {p:?}");
+            assert!(!p.text(), "nor is anything else looked up");
             assert!(p.too_many_voids(Fail));
         }
     }

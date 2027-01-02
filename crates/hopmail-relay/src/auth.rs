@@ -1756,6 +1756,54 @@ Joe.\r
     /// A name server on loopback that answers SERVFAIL, or nothing at all.
     #[cfg(feature = "fuzzing")]
     async fn failing_dns(answers: bool) -> Dns {
+        dns_by(move |query| {
+            answers.then(|| {
+                let mut answer = query.to_vec();
+                answer[2] |= 0x80; // a response
+                answer[3] = 0x82; // recursion available, SERVFAIL
+                answer
+            })
+        })
+        .await
+    }
+
+    /// DNS with no fixed records, so nothing is known before it is asked: a name server on loopback
+    /// where `other.example` has `record` and no other name exists. Also gives the names asked for.
+    #[cfg(feature = "fuzzing")]
+    async fn asked_dns(record: &str) -> (Dns, Arc<std::sync::Mutex<Vec<String>>>) {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (names, record) = (asked.clone(), record.to_owned());
+        let dns = dns_by(move |query| {
+            let (mut name, mut at) = (String::new(), 12);
+            while query[at] != 0 {
+                let end = at + 1 + usize::from(query[at]);
+                name += &String::from_utf8_lossy(&query[at + 1..end]);
+                name.push('.');
+                at = end;
+            }
+            let question = &query[12..at + 5];
+            let found = name == "other.example." && question.ends_with(&[0, 16, 0, 1]);
+            // Recursion available; no error, or NXDOMAIN. One question, and one answer or none.
+            let code = if found { 0x80 } else { 0x83 };
+            let mut answer = vec![query[0], query[1], query[2] | 0x80, code];
+            answer.extend([0, 1, 0, u8::from(found), 0, 0, 0, 0]);
+            answer.extend(question);
+            if found {
+                let len = u8::try_from(record.len()).unwrap();
+                // The question's name, TXT, IN, a minute to live.
+                answer.extend([0xc0, 12, 0, 16, 0, 1, 0, 0, 0, 60, 0, len + 1, len]);
+                answer.extend(record.as_bytes());
+            }
+            names.lock().unwrap().push(name);
+            Some(answer)
+        })
+        .await;
+        (dns, asked)
+    }
+
+    /// A name server on loopback that sends what `answer` makes of a query, if anything.
+    #[cfg(feature = "fuzzing")]
+    async fn dns_by(answer: impl Fn(&[u8]) -> Option<Vec<u8>> + Send + 'static) -> Dns {
         use mail_auth::hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut server = NameServerConfig::udp("127.0.0.1".parse().unwrap());
@@ -1763,10 +1811,8 @@ Joe.\r
         tokio::spawn(async move {
             let mut query = [0u8; 1500];
             while let Ok((n, peer)) = socket.recv_from(&mut query).await {
-                if answers {
-                    query[2] |= 0x80; // a response
-                    query[3] = 0x82; // recursion available, SERVFAIL
-                    let _ = socket.send_to(&query[..n], peer).await;
+                if let Some(answer) = answer(&query[..n]) {
+                    let _ = socket.send_to(&answer, peer).await;
                 }
             }
         });
@@ -2071,6 +2117,49 @@ Joe.\r
                 "{}",
                 spf.clause
             );
+        }
+    }
+
+    /// With nothing known beforehand, no name behind the third empty answer is asked for, whichever
+    /// mechanism has it and whichever kind of address the client has.
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn inb_11_nothing_is_looked_up_after_the_third_empty_answer() {
+        for ip in ["192.0.2.1", "2001:db8::1"] {
+            for (mechanisms, result, last) in [
+                ("exists:n1.example exists:n2.example", "pass", 2),
+                (
+                    "a:n1.example mx:n2.example a:n3.example exists:n4.example exists:n5.example",
+                    "permerror",
+                    3,
+                ),
+                (
+                    "exists:n1.example exists:n2.example exists:n3.example exists:n4.example a:n5.example",
+                    "permerror",
+                    3,
+                ),
+                (
+                    "a:n1.example a:n2.example a:n3.example exists:n4.example include:n5.example",
+                    "permerror",
+                    3,
+                ),
+            ] {
+                let record = format!("v=spf1 {mechanisms} ip4:192.0.2.1 ip6:2001:db8::1 -all");
+                let (dns, asked) = asked_dns(&record).await;
+                let env = Envelope {
+                    ip: ip.parse().unwrap(),
+                    helo: "mail.other.example",
+                    mail_from: "x@other.example",
+                };
+                let spf = dns.spf(env).await;
+                assert_eq!(spf.result, result, "{ip}, {mechanisms}: {}", spf.clause);
+                let mut asked = asked.lock().unwrap().clone();
+                asked.sort();
+                asked.dedup();
+                let mut names: Vec<String> = (1..=last).map(|n| format!("n{n}.example.")).collect();
+                names.push("other.example.".to_owned());
+                assert_eq!(asked, names, "{ip}, {mechanisms}");
+            }
         }
     }
 
