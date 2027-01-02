@@ -29,6 +29,11 @@ local compiled = new Mapping<String, Step> {
         glob = List("**/*.rs", "**/Cargo.toml", "Cargo.lock", "clippy.toml")
         check = "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings"
     }
+    // What's deployed has no `crash-points`, and --all-features never lints that code.
+    ["cargo_clippy_core"] {
+        glob = List("**/*.rs", "**/Cargo.toml", "Cargo.lock", "clippy.toml")
+        check = "cargo clippy -p hopmail-core --all-targets --locked -- -D warnings"
+    }
 }
 
 hooks {

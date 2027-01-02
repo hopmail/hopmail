@@ -79,6 +79,13 @@ name = "layers-self-test"
 description = "The layer check itself still catches each kind of bad edge"
 command = ["scripts/layers.sh", "--self-test"]
 
+# rust.clippy turns every feature on, so it never lints the code that's deployed without `crash-points`.
+[[repo.command]]
+name = "clippy-core"
+description = "hopmail-core lints clean without the crash-points feature"
+command = ["cargo", "clippy", "-p", "hopmail-core", "--all-targets", "--locked", "--", "-D", "warnings"]
+group = "cargo"
+
 [[repo.command]]
 name = "vet"
 description = "Every crate in the graph is audited or comes from a trusted publisher"
