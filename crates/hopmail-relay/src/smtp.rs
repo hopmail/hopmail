@@ -6,7 +6,7 @@
 //! into the spool; nothing readable is written and memory per session stays bounded. Only its header
 //! section is held until it ends, so that results naming our host can be left out (INB.12).
 
-use hopmail_core::secret::Zeroizing;
+use hopmail_core::secret::{Zeroize as _, Zeroizing};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,6 +35,10 @@ const MAX_HEADER_BYTES: usize = 1 << 20;
 const MAX_LINE: usize = 998;
 /// The reply when DNS fails where its answer decides (INB.2).
 const DNS_FAILED: &str = "Can't look up the sender's domain, try again later";
+/// The reply to AUTH.
+const NO_AUTH: &str = "AUTH not available: this server only receives";
+/// What a client may add to MAIL: the parameters of the extensions offered to it. RCPT has none (INB.5).
+const MAIL_PARAMETERS: [&str; 3] = ["SIZE", "BODY", "SMTPUTF8"];
 /// Protocol errors tolerated before the session is closed.
 const MAX_ERRORS: u32 = 10;
 
@@ -547,6 +551,9 @@ impl Session {
             .extend_from_slice(format!("220 {host} ESMTP hopmail\r\n").as_bytes());
         let mut rx = RequestReceiver::default();
         let mut phase = Phase::Command;
+        // The command line so far, as it came, and the last byte of it.
+        let mut line = Zeroizing::new(Vec::with_capacity(512));
+        let mut last = b'\n';
         let mut buf = Zeroizing::new(vec![0u8; 16 * 1024]);
         let idle = limits.idle_timeout.get();
         let data_timeout = limits.data_timeout.get();
@@ -610,7 +617,7 @@ impl Session {
                 // RFC 3207: forget everything learned before TLS, and anything pipelined after
                 // STARTTLS (that's the command-injection attack); `rx` is rebuilt for the same reason.
                 self.helo = None;
-                self.tx = None;
+                self.reset().await;
                 rx = RequestReceiver::default();
                 phase = Phase::Command;
                 continue;
@@ -653,24 +660,50 @@ impl Session {
             let mut it = buf[..n].iter();
             loop {
                 match &mut phase {
-                    Phase::Command => match rx.ingest(&mut it) {
-                        Ok(req) => {
-                            let req = req.into_owned();
-                            if let Some(next) = self.command(req).await {
-                                phase = next;
+                    Phase::Command => {
+                        let before = it.as_slice();
+                        let parsed = rx.ingest(&mut it).map(Request::into_owned);
+                        let taken = &before[..before.len() - it.len()];
+                        let broken = taken
+                            .iter()
+                            .any(|&b| bare(std::mem::replace(&mut last, b), b));
+                        if broken {
+                            self.close(
+                                500,
+                                "5.5.2",
+                                "Bare CR or LF; end lines with CRLF",
+                                "bare_eol",
+                            );
+                            break;
+                        }
+                        line.extend_from_slice(taken);
+                        match parsed {
+                            Ok(Request::StartTls) if self.offers_tls() && it.len() > 0 => {
+                                self.close(554, "5.5.1", "Data after STARTTLS", "starttls_data");
                             }
-                            if self.starttls || self.quit || self.disconnect {
-                                break; // anything after these is discarded
+                            Ok(req) => {
+                                if let Some(next) = self.command(req, &line).await {
+                                    phase = next;
+                                }
+                            }
+                            Err(ProtoError::NeedsMoreData { .. }) => break,
+                            Err(e) => {
+                                // The parser can stop before the end of a line it refuses.
+                                if line.last() != Some(&b'\n')
+                                    && let Some(end) =
+                                        it.as_slice().iter().position(|b| *b == b'\n')
+                                {
+                                    it = it.as_slice()[end + 1..].iter();
+                                    last = b'\n';
+                                }
+                                self.protocol_error(&e);
                             }
                         }
-                        Err(ProtoError::NeedsMoreData { .. }) => break,
-                        Err(e) => {
-                            self.protocol_error(&e);
-                            if self.disconnect {
-                                break;
-                            }
+                        line.zeroize();
+                        if self.starttls || self.quit || self.disconnect {
+                            break; // anything after these is discarded
                         }
-                    },
+                    }
                     Phase::Data(dr) => {
                         // Unescaping only shrinks, so this never reallocates.
                         let mut chunk = Zeroizing::new(Vec::with_capacity(it.len()));
@@ -736,6 +769,18 @@ impl Session {
         Ok(())
     }
 
+    /// Refuses what the client sent and ends the session: what follows can't be trusted to mean what
+    /// it says.
+    fn close(&mut self, code: u16, enhanced: &str, text: &str, reason: &'static str) {
+        self.refuse("command", code, enhanced, text, reason);
+        self.disconnect = true;
+    }
+
+    /// Whether STARTTLS is on offer now.
+    fn offers_tls(&self) -> bool {
+        self.ctx.tls.is_some() && self.tls_version.is_none()
+    }
+
     fn protocol_error(&mut self, e: &ProtoError) {
         self.errors += 1;
         let (code, enh, text, reason) = match e {
@@ -757,6 +802,9 @@ impl Session {
                 "Bad recipient address syntax".to_owned(),
                 "bad_recipient",
             ),
+            ProtoError::SyntaxError { syntax } if syntax.starts_with("AUTH") => {
+                (502, "5.5.1", NO_AUTH.to_owned(), "auth")
+            }
             ProtoError::SyntaxError { syntax } => {
                 (501, "5.5.2", format!("Syntax: {syntax}"), "syntax")
             }
@@ -767,7 +815,7 @@ impl Session {
                 "bad_param",
             ),
             ProtoError::UnsupportedParameter { .. } => (
-                504,
+                555,
                 "5.5.4",
                 "Unsupported parameter".to_owned(),
                 "unsupported_param",
@@ -791,12 +839,13 @@ impl Session {
         }
     }
 
-    async fn command(&mut self, req: Request<String>) -> Option<Phase> {
+    /// Runs a command, which came as `line`.
+    async fn command(&mut self, req: Request<String>, line: &[u8]) -> Option<Phase> {
         let host = self.ctx.cfg.hostname.clone();
         match req {
             Request::Ehlo { host: client } => {
                 self.helo = Some(client);
-                self.tx = None;
+                self.reset().await;
                 let l = &self.ctx.cfg.limits;
                 let mut caps = vec![
                     host.clone(),
@@ -806,8 +855,10 @@ impl Session {
                     "SMTPUTF8".into(),
                     "ENHANCEDSTATUSCODES".into(),
                     "CHUNKING".into(),
+                    // RFC 9422 allows six digits.
+                    format!("LIMITS RCPTMAX={}", l.max_recipients.clamp(1, 999_999)),
                 ];
-                if self.ctx.tls.is_some() && self.tls_version.is_none() {
+                if self.offers_tls() {
                     caps.push("STARTTLS".into());
                 }
                 let last = caps.len() - 1;
@@ -819,14 +870,17 @@ impl Session {
             }
             Request::Helo { host: client } => {
                 self.helo = Some(client);
-                self.tx = None;
+                self.reset().await;
                 reply(&mut self.out, 250, "2.0.0", &host);
             }
             Request::Lhlo { .. } => {
                 self.refuse("ehlo", 500, "5.5.1", "This is SMTP, not LMTP", "lhlo");
             }
             Request::StartTls => {
-                if self.ctx.tls.is_none() || self.tls_version.is_some() {
+                if self.offers_tls() {
+                    reply(&mut self.out, 220, "2.0.0", "Ready to start TLS");
+                    self.starttls = true;
+                } else {
                     self.refuse(
                         "starttls",
                         454,
@@ -834,13 +888,44 @@ impl Session {
                         "TLS not available",
                         "tls_unavailable",
                     );
-                } else {
-                    reply(&mut self.out, 220, "2.0.0", "Ready to start TLS");
-                    self.starttls = true;
                 }
             }
-            Request::Mail { from } => self.mail(from).await,
-            Request::Rcpt { to } => self.rcpt(&to.address).await,
+            Request::Mail { from } => {
+                let (_, parameters) = path_and_parameters(line);
+                let offered = parameters.iter().all(|p| {
+                    MAIL_PARAMETERS
+                        .iter()
+                        .any(|m| p.eq_ignore_ascii_case(m.as_bytes()))
+                });
+                if !offered || from.flags & smtp_proto::MAIL_BODY_BINARYMIME != 0 {
+                    self.refuse(
+                        "mail",
+                        555,
+                        "5.5.4",
+                        "Unsupported parameter",
+                        "unsupported_param",
+                    );
+                } else {
+                    self.mail(from).await;
+                }
+            }
+            Request::Rcpt { to } => {
+                let (path, parameters) = path_and_parameters(line);
+                if !parameters.is_empty() {
+                    self.refuse(
+                        "rcpt",
+                        555,
+                        "5.5.4",
+                        "Unsupported parameter",
+                        "unsupported_param",
+                    );
+                } else if to.address.is_empty() && path.eq_ignore_ascii_case(b"postmaster") {
+                    // RFC 5321, 4.5.1: the one recipient that needs no domain.
+                    self.rcpt(&format!("postmaster@{host}")).await;
+                } else {
+                    self.rcpt(&to.address).await;
+                }
+            }
             Request::Data => return self.data(false, 0, false),
             Request::Bdat {
                 chunk_size,
@@ -869,13 +954,7 @@ impl Session {
                     "not_implemented",
                 );
             }
-            Request::Auth { .. } => self.refuse(
-                "command",
-                503,
-                "5.5.1",
-                "AUTH not available: this server only receives",
-                "auth",
-            ),
+            Request::Auth { .. } => self.refuse("command", 502, "5.5.1", NO_AUTH, "auth"),
         }
         None
     }
@@ -950,19 +1029,42 @@ impl Session {
             Admission::RecipientShare => {}
         }
         let helo = self.helo.clone().unwrap_or_default();
-        let spf = self
-            .ctx
-            .verify
-            .spf(Envelope {
-                ip: self.ip,
-                helo: &helo,
-                mail_from: &from.address,
-            })
-            .await;
+        let verify = &self.ctx.verify;
+        let spf = verify.spf(Envelope {
+            ip: self.ip,
+            helo: &helo,
+            mail_from: &from.address,
+        });
+        // A bounce has no sender domain.
+        let domain = from.address.rsplit_once('@').map(|(_, d)| d);
+        let no_mail = async {
+            match domain {
+                Some(d) => verify.takes_no_mail(d).await,
+                None => Ok(false),
+            }
+        };
+        let (spf, no_mail) = tokio::join!(spf, no_mail);
+        match no_mail {
+            Ok(false) => {}
+            Ok(true) => {
+                return self.refuse(
+                    "mail",
+                    550,
+                    "5.7.27",
+                    "Sender domain takes no mail (null MX)",
+                    "null_mx",
+                );
+            }
+            Err(e) => {
+                debug!(error = %e, "looking up the sender domain's MX failed");
+                return self.refuse("mail", 451, "4.4.3", DNS_FAILED, "sender_dns");
+            }
+        }
         inc(
             &self.ctx.metrics.auth,
             &[("method", "spf"), ("result", spf.result)],
         );
+        let smtputf8 = from.flags & smtp_proto::MAIL_SMTPUTF8 != 0 || !from.address.is_ascii();
         self.tx = Some(Tx {
             from: from.address,
             sender_domain_hash,
@@ -970,7 +1072,7 @@ impl Session {
             rcpts: Vec::new(),
             class: None,
             needs_dkim: None,
-            smtputf8: from.flags & smtp_proto::MAIL_SMTPUTF8 != 0,
+            smtputf8,
         });
         if !self.counted {
             self.counted = true;
@@ -1187,6 +1289,10 @@ impl Session {
             self.refuse("data", 503, "5.5.1", "No valid recipients", "no_rcpt");
             return None;
         }
+        if !bdat && self.body.is_some() {
+            self.close(503, "5.5.1", "DATA after BDAT", "bdat_then_data");
+            return None;
+        }
         if self.body.is_none() {
             let sealer = match self.ctx.seal.sealer() {
                 Ok(s) => s,
@@ -1316,9 +1422,13 @@ impl Session {
             helo: &helo,
             mail_from: &tx.from,
         };
-        let odd = body.odd(tx.smtputf8);
+        let smtputf8 = tx.smtputf8 || tx.rcpts.iter().any(|r| !r.original.is_ascii());
+        let odd = body.odd(smtputf8);
         let mut verdict = self.ctx.verify.verify(env, &tx.spf, body.auth).await;
         verdict.record(&odd);
+        if smtputf8 {
+            verdict.record(&["SMTPUTF8".to_owned()]);
+        }
         let dmarc = verdict
             .results
             .iter()
@@ -1598,6 +1708,36 @@ fn plain_sender(address: &str) -> bool {
     only(local, "!#$%&'*+-/=?^_`{|}~.") && only(domain, "-._:[]")
 }
 
+/// The path of a MAIL or RCPT command, without its brackets, and the names of the parameters after it.
+/// The parser takes the parameters of every extension there is, and doesn't say which were there.
+fn path_and_parameters(line: &[u8]) -> (&[u8], Vec<&[u8]>) {
+    let start = line
+        .iter()
+        .position(|b| *b == b'<')
+        .map_or(line.len(), |i| i + 1);
+    let rest = &line[start..];
+    let (mut quoted, mut escaped) = (false, false);
+    let end = rest.iter().position(|&b| {
+        if escaped {
+            escaped = false;
+        } else {
+            match b {
+                b'\\' if quoted => escaped = true,
+                b'"' => quoted = !quoted,
+                _ => return b == b'>' && !quoted,
+            }
+        }
+        false
+    });
+    let end = end.unwrap_or(rest.len());
+    let names = rest[end..]
+        .split(|b| *b == b'>' || b.is_ascii_whitespace())
+        .filter(|p| !p.is_empty())
+        .map(|p| p.split(|b| *b == b'=').next().unwrap_or(p))
+        .collect();
+    (&rest[..end], names)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, reason = "tests")]
@@ -1621,6 +1761,30 @@ mod tests {
         tracing::subscriber::with_default(subscriber, f);
         let out = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
         out.lines().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn paths_and_parameters_are_read_off_the_line() {
+        for (line, path, parameters) in [
+            ("MAIL FROM:<a@b.test>\r\n", "a@b.test", vec![]),
+            (
+                "mail from: <a@b.test>  SIZE=1 body=8BITMIME\tX\r\n",
+                "a@b.test",
+                vec!["SIZE", "body", "X"],
+            ),
+            ("RCPT TO:<Postmaster> \r\n", "Postmaster", vec![]),
+            (
+                "RCPT TO:<\"a> b\\\"=\"@b.test> NOTIFY=NEVER\r\n",
+                "\"a> b\\\"=\"@b.test",
+                vec!["NOTIFY"],
+            ),
+            ("NOOP\r\n", "", vec![]),
+        ] {
+            let (p, names) = path_and_parameters(line.as_bytes());
+            assert_eq!(p, path.as_bytes(), "{line:?}");
+            let parameters: Vec<&[u8]> = parameters.iter().map(|p| p.as_bytes()).collect();
+            assert_eq!(names, parameters, "{line:?}");
+        }
     }
 
     struct BufWriter(Arc<Mutex<Vec<u8>>>);
