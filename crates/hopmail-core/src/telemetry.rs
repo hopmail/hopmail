@@ -13,9 +13,10 @@ use tracing::field::{Field, Visit};
 use tracing::level_filters::LevelFilter;
 use tracing::subscriber::Interest;
 use tracing::{Event, Level, Metadata, Subscriber};
-use tracing_subscriber::layer::{Context, Filter, SubscriberExt as _};
+use tracing_subscriber::filter::Filtered;
+use tracing_subscriber::layer::{Context, Filter, Layered, SubscriberExt as _};
 use tracing_subscriber::util::SubscriberInitExt as _;
-use tracing_subscriber::{EnvFilter, Layer};
+use tracing_subscriber::{EnvFilter, Layer, Registry};
 
 use crate::config::{LogConfig, LogFormat, RefusalLevel, TelemetryConfig};
 
@@ -150,6 +151,9 @@ impl<S: Subscriber> Layer<S> for CountErrors {
     }
 }
 
+/// The registry with [`CountErrors`] on it.
+type Counted = Layered<Filtered<CountErrors, CountErrors, Registry>, Registry>;
+
 /// Where in [`ERRORS`] an event belongs.
 struct KindOf(usize);
 
@@ -205,16 +209,13 @@ pub fn filter(log: &LogConfig, verbosity: i8) -> Result<EnvFilter, String> {
     EnvFilter::try_new(&base).map_err(|e| format!("log.level `{base}`: {e}"))
 }
 
-/// Installs the global subscriber and panic hook. Call once, first thing.
-pub fn init(
-    log: &LogConfig,
-    telemetry: &TelemetryConfig,
-    verbosity: i8,
-    service: &str,
-) -> Result<Guard, String> {
-    let filter = filter(log, verbosity)?;
-    REFUSALS_AT_DEBUG.store(log.refusals == RefusalLevel::Debug, Ordering::Relaxed);
-    let fmt = match log.format {
+/// What [`init`] installs. The filter decides what's shown and given to `traces`, not what's
+/// counted.
+fn subscriber<T>(format: LogFormat, filter: EnvFilter, traces: Option<T>) -> impl Subscriber
+where
+    T: Layer<Counted> + Send + Sync + 'static,
+{
+    let fmt = match format {
         LogFormat::Json => tracing_subscriber::fmt::layer()
             .json()
             .flatten_event(true)
@@ -228,8 +229,20 @@ pub fn init(
             .with_writer(std::io::stderr)
             .boxed(),
     };
-    // The filter decides what's shown and traced, not what's counted.
-    let registry = tracing_subscriber::registry().with(CountErrors.with_filter(CountErrors));
+    tracing_subscriber::registry()
+        .with(CountErrors.with_filter(CountErrors))
+        .with(fmt.and_then(traces).with_filter(filter))
+}
+
+/// Installs the global subscriber and panic hook. Call once, first thing.
+pub fn init(
+    log: &LogConfig,
+    telemetry: &TelemetryConfig,
+    verbosity: i8,
+    service: &str,
+) -> Result<Guard, String> {
+    let filter = filter(log, verbosity)?;
+    REFUSALS_AT_DEBUG.store(log.refusals == RefusalLevel::Debug, Ordering::Relaxed);
 
     #[cfg(feature = "otlp")]
     let guard = {
@@ -240,8 +253,7 @@ pub fn init(
             }
             None => (None, None),
         };
-        registry
-            .with(fmt.and_then(layer).with_filter(filter))
+        subscriber(log.format, filter, layer)
             .try_init()
             .map_err(|e| e.to_string())?;
         Guard { provider }
@@ -249,10 +261,13 @@ pub fn init(
     #[cfg(not(feature = "otlp"))]
     let guard = {
         let _ = service;
-        registry
-            .with(fmt.with_filter(filter))
-            .try_init()
-            .map_err(|e| e.to_string())?;
+        subscriber(
+            log.format,
+            filter,
+            None::<tracing_subscriber::layer::Identity>,
+        )
+        .try_init()
+        .map_err(|e| e.to_string())?;
         if telemetry.otlp_endpoint.is_some() {
             tracing::warn!(
                 kind = kind::CONFIG,
@@ -328,6 +343,10 @@ fn install_panic_hook() {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use tracing::span::{Attributes, Id};
+
     use super::*;
 
     fn log(level: &str) -> Guard {
@@ -381,6 +400,38 @@ mod tests {
         tracing::error!("no kind");
         tracing::warn!(kind = "ada@example.org", "not a kind");
         assert_eq!(take_errors(), [(kind::TLS, 1), ("other", 2)].into());
+    }
+
+    /// Stands in for the OTLP layer: keeps the name of each span and the level of each event.
+    #[derive(Clone, Default)]
+    struct Traces(Arc<Mutex<Vec<String>>>);
+
+    impl<S: Subscriber> Layer<S> for Traces {
+        fn on_new_span(&self, span: &Attributes<'_>, _: &Id, _: Context<'_, S>) {
+            let name = span.metadata().name().to_owned();
+            self.0.lock().unwrap().push(name);
+        }
+
+        fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+            let level = event.metadata().level().to_string();
+            self.0.lock().unwrap().push(level);
+        }
+    }
+
+    #[test]
+    fn what_the_filter_hides_is_not_traced() {
+        let traces = Traces::default();
+        let filter = EnvFilter::new("error");
+        let subscriber = subscriber(LogFormat::Json, filter, Some(traces.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            let _hidden = tracing::info_span!("hidden").entered();
+            tracing::info!("hidden");
+            tracing::warn!(kind = kind::TLS, "hidden, but counted");
+            let _shown = tracing::error_span!("shown").entered();
+            tracing::error!(kind = kind::TLS, "shown");
+        });
+        assert_eq!(*traces.0.lock().unwrap(), ["shown", "ERROR"]);
+        assert_eq!(take_errors(), [(kind::TLS, 2)].into());
     }
 
     #[test]
