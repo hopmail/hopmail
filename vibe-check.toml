@@ -46,4 +46,5 @@ command = ["scripts/web.sh", "build"]
 
 [[repo.freshness]]
 name = "diagrams"
-command = ["scripts/diagrams.sh"]
+# vibe-check installs no tools for a freshness command, and no other check needs d2.
+command = ["mise", "exec", "d2", "--", "scripts/diagrams.sh"]
