@@ -47,4 +47,5 @@ command = ["scripts/web.sh", "build"]
 [[repo.freshness]]
 name = "diagrams"
 # vibe-check installs no tools for a freshness command, and no other check needs d2.
-command = ["mise", "exec", "d2", "--", "scripts/diagrams.sh"]
+# --locked: installing it must not rewrite mise.lock, which would fail this check.
+command = ["mise", "exec", "--locked", "d2", "--", "scripts/diagrams.sh"]
