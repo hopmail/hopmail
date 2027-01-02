@@ -1,10 +1,27 @@
-# vibe-check configuration, mirroring .github/workflows/ci.yml (light and full tiers).
-# Every key is documented by `vibe-check schema`.
+# Every check CI runs, except `cog check`: a command's pass is cached on file contents, so reworded
+# commits would never be read, and it's a step in .github/workflows/ci.yml instead. That file picks
+# the light checks for pull requests and runs them all nightly and on release pull requests. Every
+# key is documented by `vibe-check schema`.
 version = 1
 
 # web/gen only generates web/src/api.gen.ts (covered by the `web` freshness check below);
 # fuzz/ is its own workspace that the existing CI never builds.
 ignore-paths = ["web/gen", "fuzz"]
+
+# An advisory blocks even when the merge base has it too. On master the merge base is the commit
+# itself, so a baseline there would let every advisory through.
+[baseline]
+"rust.advisories" = false
+"repo.dependable" = false
+
+# ci.yml turns incremental builds off, which keeps the saved target/ small.
+[env]
+pass = ["CARGO_INCREMENTAL"]
+
+# Nightly runs on master, and every pull request restores what it saved. An entry a pull request
+# saved would serve only itself, and could push master's out of GitHub's 10 GB.
+[cache]
+save-dependencies = "default-branch"
 
 [rust]
 fmt = true
@@ -50,6 +67,8 @@ name = "diagrams"
 # --locked: installing it must not rewrite mise.lock, which would fail this check.
 command = ["mise", "exec", "--locked", "d2", "--", "scripts/diagrams.sh"]
 
+# The repository's own gates. vibe-check installs no tools for a command, so each one names the
+# mise tools it needs, at the versions in mise.lock. Those that run cargo take turns with its checks.
 [[repo.command]]
 name = "layers"
 description = "Every crate depends only on crates in lower layers"
@@ -59,3 +78,37 @@ command = ["scripts/layers.sh"]
 name = "layers-self-test"
 description = "The layer check itself still catches each kind of bad edge"
 command = ["scripts/layers.sh", "--self-test"]
+
+[[repo.command]]
+name = "vet"
+description = "Every crate in the graph is audited or comes from a trusted publisher"
+command = ["mise", "exec", "--locked", "github:mozilla/cargo-vet", "--", "cargo", "vet", "--locked"]
+group = "cargo"
+order = "first"
+
+[[repo.command]]
+name = "deps"
+description = "Every direct dependency (Cargo and pnpm) has a row in DEPENDENCIES.md"
+command = ["scripts/deps-ledger.sh"]
+
+[[repo.command]]
+name = "docs"
+description = "Links, ids, page length, diagrams and cited specs in docs/ are consistent"
+command = ["scripts/docs.sh"]
+
+[[repo.command]]
+name = "references"
+description = "Every vendored spec is pinned and matches its sha256"
+command = ["mise", "exec", "--locked", "pkl", "--", "scripts/references.sh", "--check"]
+
+[[repo.command]]
+name = "chart"
+description = "Both Helm charts lint, and what they render fits the Kubernetes schemas"
+command = ["mise", "exec", "--locked", "helm", "kubeconform", "--", "scripts/chart.sh", "check"]
+
+# rust.semver compares with the merge base; this compares with what users have.
+[[repo.command]]
+name = "semver"
+description = "No semver violation against the last release on crates.io"
+command = ["mise", "exec", "--locked", "github:obi1kenobi/cargo-semver-checks", "--", "scripts/semver.sh"]
+group = "cargo"
