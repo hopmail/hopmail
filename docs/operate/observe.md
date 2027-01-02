@@ -13,7 +13,7 @@
 | **OBS.5** | Metrics and health need no sign-in, and listen only on a private address | |
 | **OBS.6** | No metric label holds an address, account or anything a stranger can choose | Unbounded, and personal |
 
-**Kinds:** `spool_io` `state_db` `seal` `open` `pinning` `delivery` `fallback` `handoff` `tls` `dns` `oidc` `queue_age` `queue_full` `panic` `sandbox` `lost` `memory`
+**Kinds:** `spool_io` `state_db` `seal` `open` `pinning` `delivery` `fallback` `handoff` `tls` `dns` `oidc` `queue_age` `queue_full` `panic` `sandbox` `lost` `memory` `damage` `rollback` `certificate` `parse`
 
 Each SMTP refusal is a `refused` line with `stage`, `code` and `reason`; `suppressed` counts those left out while a source was over its budget. A panic logs its location only; the process exits and the orchestrator restarts it. Traces (OTLP) cover each SMTP session and delivery.
 
@@ -52,13 +52,13 @@ Each SMTP refusal is a `refused` line with `stage`, `code` and `reason`; `suppre
 | | Alert when |
 | --- | --- |
 | **Disk** | Free space would run out within two weeks, and again at 10% |
-| **Damage** | The scrub finds one bad file, or hasn't finished within its month |
+| **Damage** | The scrub finds one bad file (`kind="damage"`), or hasn't finished within its month |
 | **Backup** | The newest verified restore is older than you decided |
 | **Writer** | The term goes backwards, or no store holds the lock |
-| **Rollback** | A client holds a token from a commit that hasn't happened |
+| **Rollback** | A client holds a token from a commit that hasn't happened (`kind="rollback"`) |
 | **Index** | A rebuild runs long, or a sample disagrees |
 | **Provider** | A check fails; and how long until app passwords stop |
-| **Certificates** | [NET.6](../security/network.md) |
+| **Certificates** | [NET.6](../security/network.md) (`kind="certificate"`) |
 | **Outbox** | The oldest submission waits over 15 minutes |
 | **Old cryptography** | Counts of TLS 1.2 and of classical key exchange, by protocol; not an alert |
 
