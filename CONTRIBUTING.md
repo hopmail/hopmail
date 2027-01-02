@@ -12,12 +12,12 @@ mise run dev        # relay, drain, Dex and Mailpit on loopback
 
 ## Checks
 
-Hooks run on every commit, over the staged files only: rustfmt, clippy, taplo, typos, shellcheck, actionlint, zizmor, biome, and the commit message convention. Everything else is a task, and CI runs the same tasks.
+Hooks run on every commit, over the staged files only: rustfmt, taplo, typos, shellcheck, actionlint, zizmor, biome, and the commit message convention. Clippy compiles the workspace, so it runs once per branch instead: `mise run lint` has it beside the hook linters, and `mise run clippy` alone. Everything else is a task, and CI runs the same tasks.
 
 | Task | |
 | --- | --- |
 | `check`, `clippy`, `test`, `doc` | Build, lint (warnings denied), nextest and doctests, docs |
-| `fmt`, `lint`, `fix` | Format everything; run every hook linter over the tree, checking or fixing |
+| `fmt`, `lint`, `fix` | Format everything; run every hook linter and clippy over the tree, checking or fixing |
 | `deny`, `vet`, `deps:check` | Licences and advisories; audits; DEPENDENCIES.md complete |
 | `docs:check`, `references:check` | Pages are consistent; vendored specs match their hashes |
 | `openapi`, `web:build`, `diagrams` | Regenerate what's committed from source; each has a `:check` that CI runs |
@@ -41,7 +41,7 @@ Generated and committed: `openapi/*.json` (from the code), `web/src/api.gen.ts` 
 
 `ci-success` is the only required check; it passes when every job that ran passed.
 
-- **Pull requests**: the light tier: hook linters over the tree, cargo-deny, cargo-vet, the dependency ledger, diagram drift, the docs and vendored specs, commit messages, and the pull request title.
+- **Pull requests**: the light tier: hook linters and clippy over the tree, cargo-deny, cargo-vet, the dependency ledger, diagram drift, the docs and vendored specs, commit messages, and the pull request title.
 - **Release pull requests** (`release-plz-*`) and **nightly**: the full tier on top: clippy, tests, docs, OpenAPI drift, the web UI, the chart, MSRV and semver. Nightly runs on master only when master changed since the last passing nightly and nothing has landed for two hours.
 
 ## Releases

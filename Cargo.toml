@@ -101,6 +101,13 @@ print_stderr = "warn"
 dbg_macro = "deny"
 unwrap_used = "warn"
 
+# Line numbers in our backtraces, nothing for dependencies: faster links and a smaller target/.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
