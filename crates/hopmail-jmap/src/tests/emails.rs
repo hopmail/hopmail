@@ -468,11 +468,14 @@ async fn whatever_is_shown_of_an_email_is_counted() {
         }
     }
     // What fits is counted once: twice would be too much.
-    let args = json!({"ids": emails[..1], "properties": ["to"]});
+    let most = 2_000_000;
+    let setup = Setup::with(|limits| limits.answer_size = most).await;
+    let email = setup.put(parts).await;
+    let args = json!({"ids": [email], "properties": ["to"]});
     let one = setup.call("Email/get", args).await;
     let Value::Object(one) = one else { panic!() };
     let size = crate::json::weight_of(&one);
-    assert!((MOST / 2..MOST).contains(&size), "{size}");
+    assert!((most / 2..most).contains(&size), "{size}");
 }
 
 /// RFC 8621 section 4.9.

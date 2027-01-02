@@ -253,8 +253,10 @@ async fn run(who: &SignedIn, here: &Here, raw: Raw) -> Result<Reply, Reply> {
     let turn = who.share.requests.take(1).await;
     let _turn = turn.ok_or_else(|| Reply::busy("maxConcurrentRequests"))?;
     let (bytes, _held) = files::collect(who, raw, limits.request_size, "maxSizeRequest").await?;
-    let request = json::read(&bytes)
-        .map_err(|_| Reply::refused("notJSON", "this isn't the JSON that JMAP takes"))?;
+    let request = json::read(&bytes, limits.request_weight()).map_err(|why| match why {
+        json::Unread::Json => Reply::refused("notJSON", "this isn't the JSON that JMAP takes"),
+        json::Unread::TooHeavy => Reply::over("maxSizeRequest"),
+    })?;
     drop(bytes);
     let request = Request::read(request, &front.table, limits).map_err(|bad| match bad {
         BadRequest::Shape(why) => Reply::refused("notRequest", why),

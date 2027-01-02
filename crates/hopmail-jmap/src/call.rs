@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use hopmail_model::{AccountId, Mail, Parser, Session, State};
 use serde_json::{Map, Value, json};
 
-use crate::json::{OVERHEAD, weight, weight_of};
+use crate::json::{weight, weight_of, weight_of_member};
 use crate::table::{DataTypes, Table};
 use crate::{Args, Failure, Limits};
 
@@ -188,7 +188,7 @@ impl<'a> Call<'a> {
         value: Value,
     ) -> Result<(), Failure> {
         let name = name.into();
-        self.spend(name.len() + OVERHEAD)?;
+        self.spend(weight_of_member(&name, shown.len()))?;
         shown.insert(name, value);
         Ok(())
     }
@@ -243,12 +243,15 @@ impl<'a> Call<'a> {
                 calls.extend(next.map(|(name, args)| (name, args, true)));
             }
         }
-        let responses = done.into_iter().map(|r| json!([r.name, r.answer, r.id]));
-        let mut all = json!({ "methodResponses": responses.collect::<Vec<_>>() });
+        // Moved, where `json!` would copy every answer.
+        let responses = done.into_iter();
+        let responses = responses.map(|r| Value::Array(vec![r.name.into(), r.answer, r.id.into()]));
+        let mut all = Map::new();
+        all.insert("methodResponses".to_owned(), responses.collect());
         if told {
-            all["createdIds"] = json!(self.created);
+            all.insert("createdIds".to_owned(), json!(self.created));
         }
-        all
+        all.into()
     }
 
     /// Puts what earlier calls answered in place of references to it (RFC 8620 section 3.7).
@@ -298,7 +301,7 @@ impl Found<'_> {
     fn weight(&self) -> usize {
         match self {
             Self::One(value) => weight(value),
-            Self::Many(all) => all.iter().map(|v| weight(v)).sum(),
+            Self::Many(all) => weight(&Value::Null) + all.iter().map(|v| weight(v)).sum::<usize>(),
         }
     }
 

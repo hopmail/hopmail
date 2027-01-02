@@ -170,6 +170,37 @@ async fn references_cannot_multiply_without_end() {
     assert!(errors.any(|kind| kind == "requestTooLarge"));
 }
 
+/// The smallest object takes as much memory as hundreds of letters, and is counted so.
+#[tokio::test]
+async fn small_objects_are_not_small() {
+    let objects = vec![json!({"a": 1}); 100];
+    let of = json!({"resultOf": "0", "name": "Core/echo", "path": "/list/*"});
+    let calls = json!([
+        ["Core/echo", {"list": objects}, "0"],
+        ["Core/echo", {"#a": of, "#b": of}, "1"],
+    ]);
+    let setup = Setup::with(|limits| limits.answer_size = 150_000).await;
+    let all = setup.calls(calls.clone()).await;
+    assert!(all.to_string().len() < 2000);
+    assert_eq!(response(&all, 0).0, "Core/echo");
+    assert_eq!(response(&all, 1).1["type"], "requestTooLarge");
+    let setup = Setup::with(|limits| limits.answer_size = 500_000).await;
+    let all = setup.calls(calls).await;
+    assert_eq!(response(&all, 1).1["b"], json!(objects));
+
+    let small = Setup::with(|limits| limits.request_size = 10_000).await;
+    let request = |n| {
+        let objects = vec![json!({"a": 1}); n];
+        json!({"using": [CORE], "methodCalls": [["Core/echo", {"l": objects}, "0"]]})
+    };
+    assert_eq!(small.post(&request(150)).await.0, 200);
+    let heavy = request(500);
+    assert!(heavy.to_string().len() < 10_000);
+    let (status, answer) = small.post(&heavy).await;
+    assert_eq!((status, &answer["limit"]), (400, &json!("maxSizeRequest")));
+    assert_eq!(answer["type"], problem("limit"));
+}
+
 #[tokio::test]
 async fn ids_made_are_told_if_asked_for() {
     let setup = Setup::new().await;

@@ -31,7 +31,8 @@ pub struct Limits {
     pub results: usize,
     /// Ids a page of changes has.
     pub changes: usize,
-    /// Bytes the answers to one request have, about. A call that would go past them fails.
+    /// Bytes the answers to one request take in memory, about. A call that would go past them
+    /// fails.
     pub answer_size: usize,
     /// Event sources at once.
     pub event_sources: usize,
@@ -76,6 +77,13 @@ impl Limits {
         const LINE: u64 = 78;
         let rest = (self.upload_size / 16).min(1 << 20);
         (self.upload_size - rest) / LINE * BYTES
+    }
+
+    /// Bytes a request may take in memory once it's read. Text takes as much as before, but one
+    /// that's all tiny objects would take eighty times that.
+    pub(crate) fn request_weight(&self) -> usize {
+        let size = usize::try_from(self.request_size).unwrap_or(usize::MAX);
+        size.saturating_mul(8).saturating_add(64 << 10)
     }
 
     /// What the session says of `urn:ietf:params:jmap:core`.
