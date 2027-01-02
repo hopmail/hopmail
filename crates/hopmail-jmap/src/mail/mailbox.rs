@@ -172,10 +172,11 @@ fn depth(spots: &Spots, id: MailboxId) -> Option<usize> {
     Some(depth)
 }
 
-/// Whether `id` is somewhere in `outer`.
+/// Whether `id` is somewhere in `outer`, at most 100 above it: this is asked for each pair of
+/// updates. The store refuses any loop, however deep.
 fn is_inside(spots: &Spots, id: MailboxId, outer: MailboxId) -> bool {
     let above = |id: &MailboxId| spots.get(id).and_then(|spot| spot.parent);
-    let mut all = std::iter::successors(above(&id), above).take(spots.len());
+    let mut all = std::iter::successors(above(&id), above).take(100);
     all.any(|id| id == outer)
 }
 
@@ -573,4 +574,17 @@ pub(crate) async fn set(call: &mut Call<'_>, mut args: Args) -> Answer {
         }
         return outcome.answer(call, &states);
     }
+}
+
+#[test]
+fn a_loop_is_looked_for_only_so_far_up() {
+    let ids: Vec<_> = (0..200).map(|_| MailboxId::random()).collect();
+    let spot = |n: usize| Spot {
+        parent: n.checked_sub(1).map(|n| ids[n]),
+        name: String::new(),
+        role: None,
+    };
+    let spots = (0..200).map(|n| (ids[n], spot(n))).collect();
+    assert!(is_inside(&spots, ids[199], ids[99]));
+    assert!(!is_inside(&spots, ids[199], ids[98]));
 }
