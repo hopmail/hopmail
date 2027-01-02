@@ -42,7 +42,8 @@ const BLOCK: usize = 16 << 10;
 const BLOCKS_AT_LEAST: usize = 256;
 /// Calls that only wait, such as IDLE's, that one peer may have open.
 const WAITS: usize = 1 << 16;
-/// How long the other side may take to say what it speaks.
+/// How long a client may take to say what it speaks. It waits longer for an answer itself: a store
+/// that's still opening its volume says nothing yet.
 const HELLO: Duration = Duration::from_secs(10);
 
 const CALL: u8 = 0;
@@ -138,16 +139,10 @@ impl Frame {
 }
 
 async fn greet<S: Stream>(stream: &mut S, speaks: Speaks) -> Result<(), WireError> {
-    let exchange = async {
-        stream.write_all(&speaks.hello()).await?;
-        stream.flush().await?;
-        let mut theirs = [0; 8];
-        stream.read_exact(&mut theirs).await?;
-        Ok::<_, io::Error>(theirs)
-    };
-    let theirs = tokio::time::timeout(HELLO, exchange)
-        .await
-        .map_err(|_| WireError::Broken("no greeting"))??;
+    stream.write_all(&speaks.hello()).await?;
+    stream.flush().await?;
+    let mut theirs = [0; 8];
+    stream.read_exact(&mut theirs).await?;
     if theirs[..5] != MARK || theirs[5] != speaks.service {
         return Err(WireError::Stranger);
     }
@@ -378,7 +373,9 @@ pub async fn serve<T: Service, S: Stream>(
     max: usize,
     service: Arc<T>,
 ) -> Result<(), WireError> {
-    greet(&mut stream, speaks).await?;
+    tokio::time::timeout(HELLO, greet(&mut stream, speaks))
+        .await
+        .map_err(|_| WireError::Broken("no greeting"))??;
     let (mut from, to) = tokio::io::split(stream);
     let (frames, queue) = mpsc::unbounded_channel();
     let blocks = blocks(max);
