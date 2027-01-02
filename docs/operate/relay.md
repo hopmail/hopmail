@@ -45,7 +45,7 @@ On disk outside the seal: a random id, the size, the arrival time to the minute,
 
 The rules are those of [Inbound mail](../mail/inbound.md), whose ids and tables name the tests. EHLO offers `SIZE`, `PIPELINING`, `8BITMIME`, `SMTPUTF8`, `ENHANCEDSTATUSCODES`, `CHUNKING`, `LIMITS` (`RCPTMAX`, from `max_recipients`) and, with `tls` set, `STARTTLS`. `VRFY` gets `252` and confirms nothing.
 
-**What counts.** DKIM as INB.10 says; a signature that verifies but doesn't count reads `dkim=policy`, with the reason. SPF may take 10 lookups, 2 of them empty, and 20 seconds; the first 10 signatures are checked, and all checks of a message may take a minute (INB.11). When time runs out, or DNS fails for the sender domain's MX or the domain a handoff class needs, the reply is `451`.
+**What counts.** DKIM as INB.10 says; a signature that verifies but doesn't count reads `dkim=policy`, with the reason. SPF may take 10 lookups, 2 of them empty, and 20 seconds; the first 10 signature fields from the top are checked, usable or not, and all checks of a message may take a minute (INB.11). When time runs out, or DNS fails for the sender domain's MX or the domain a handoff class needs, the reply is `451`.
 
 **What is refused on results.** Every DMARC failure under `p=reject` (`auth.enforce_dmarc_reject`), which is stricter than [the policy it will follow](../mail/inbound.md#why-preject-often-means-junk), and what fails [the check of From](#the-from-check) (`auth.enforce_single_from_domain`). Replies never say why an address was refused, so its state can't be probed. No content scoring, Sieve or blocklists here: that belongs to the server that can read the mail.
 

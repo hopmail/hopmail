@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mail_auth::crypto::Algorithm;
+use mail_auth::dkim::Signature;
 use mail_auth::spf::verify::SpfParameters;
 use mail_auth::stream::MessageStream;
 use mail_auth::{
@@ -408,6 +409,35 @@ fn too_weak(o: &DkimOutput<'_>) -> Option<&'static str> {
     }
 }
 
+/// The results of the message's first [`MAX_SIGNATURES`] signature fields, from the top. mail-auth
+/// lists the fields it can't use first, then the signatures, each in the order of the header section,
+/// and says nothing of a field that lacks a tag or has one it can't decode. Such a field takes its
+/// place among the ten all the same.
+fn first_signatures<'x>(
+    headers: &[(&[u8], &[u8])],
+    results: Vec<DkimOutput<'x>>,
+) -> Vec<DkimOutput<'x>> {
+    let (read, unusable): (Vec<_>, Vec<_>) =
+        results.into_iter().partition(|o| o.signature().is_some());
+    let (mut read, mut unusable) = (read.into_iter(), unusable.into_iter());
+    headers
+        .iter()
+        .filter(|(name, _)| {
+            // As mail-auth reads names, so the fields and its results stay in step.
+            std::str::from_utf8(name).is_ok_and(|n| {
+                n.trim_matches([' ', '\t', '\r', '\n'])
+                    .eq_ignore_ascii_case("dkim-signature")
+            })
+        })
+        .take(MAX_SIGNATURES)
+        .filter_map(|(_, value)| match Signature::parse(value) {
+            Ok(s) if s.l == 0 => read.next(),
+            Ok(_) | Err(mail_auth::Error::Dkim(_)) => unusable.next(),
+            Err(_) => None,
+        })
+        .collect()
+}
+
 fn spf_name(r: SpfResult) -> &'static str {
     match r {
         SpfResult::Pass => "pass",
@@ -632,11 +662,11 @@ impl Dns {
         // The first ten signatures, and no more than ten keys for an ARC chain.
         let (dkim_purse, arc_purse) = (Purse::signatures(), Purse::signatures());
         let cache = Bounded::new(self.records.as_deref(), &dkim_purse);
-        let mut dkim = self
+        let dkim = self
             .auth
             .verify_dkim(mail_auth::Parameters::new(&msg).with_cache(&cache))
             .await;
-        dkim.truncate(MAX_SIGNATURES);
+        let dkim = first_signatures(msg.headers(), dkim);
         let (weak, dkim): (Vec<_>, Vec<_>) = dkim.into_iter().partition(|o| too_weak(o).is_some());
         let cache = Bounded::new(self.records.as_deref(), &arc_purse);
         let arc = self
@@ -2060,6 +2090,35 @@ Joe.\r
         let v = verdict_by(&signers(), "x@other.example", signed(&signatures)).await;
         assert_eq!(v.dkim_pass, Vec::<String>::new(), "the eleventh: {v:?}");
         assert_eq!(v.header.matches("dkim=").count(), MAX_SIGNATURES);
+    }
+
+    /// Fields that can't be used take a place like any other, whatever is wrong with them.
+    #[cfg(feature = "fuzzing")]
+    #[tokio::test]
+    async fn inb_11_the_first_ten_are_counted_from_the_top() {
+        let version = ED25519.replace("v=1", "v=7");
+        for (unusable, listed) in [(LENGTH, true), (&version, true), ("v=1", false)] {
+            for (above, pass) in [
+                (0, true),
+                (MAX_SIGNATURES - 1, true),
+                (MAX_SIGNATURES, false),
+            ] {
+                let mut signatures = vec![unusable; MAX_SIGNATURES + 2];
+                signatures.insert(above, ED25519);
+                let message = signed(&signatures);
+                let v = verdict_by(&signers(), "x@other.example", &message).await;
+                assert_eq!(!v.dkim_pass.is_empty(), pass, "{above} {unusable}: {v:?}");
+                let blanks = message.replace("DKIM-Signature:", "dkim-signature \t:");
+                let same = verdict_by(&signers(), "x@other.example", &blanks).await;
+                assert_eq!(same, v, "however the name is written");
+                let count = if listed {
+                    MAX_SIGNATURES
+                } else {
+                    usize::from(pass)
+                };
+                assert_eq!(v.header.matches("dkim=").count(), count, "{v:?}");
+            }
+        }
     }
 
     /// SPF's result for `other.example`, whose record is `record`, among others.
