@@ -8,6 +8,8 @@ use self::changes::Kind;
 use crate::{Capability, Changed, DataTypes, Limits};
 
 mod changes;
+mod email;
+mod header;
 mod mailbox;
 mod query;
 mod set;
@@ -44,6 +46,8 @@ pub(crate) fn capability(limits: &Limits) -> Capability {
         .method("Thread/changes", |c, args| {
             Box::pin(changes::changes(c, args, Kind::Thread))
         })
+        .method("Email/get", |c, args| Box::pin(email::get(c, args)))
+        .method("Email/parse", |c, args| Box::pin(email::parse(c, args)))
         .method("Email/changes", |c, args| {
             Box::pin(changes::changes(c, args, Kind::Email))
         })

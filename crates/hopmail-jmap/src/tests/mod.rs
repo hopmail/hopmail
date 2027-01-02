@@ -3,6 +3,7 @@
 
 mod blobs;
 mod changes;
+mod emails;
 mod http;
 mod mailboxes;
 mod pipes;

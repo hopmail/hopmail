@@ -92,7 +92,7 @@ impl BlobId {
 
 /// A part's own bytes, as the file they were before they were put in a message. Text keeps its
 /// character set, unlike in `bodyValues`.
-async fn contents(part: &Part, message: &Plaintext, parser: &dyn Parser) -> Plaintext {
+pub(crate) async fn contents(part: &Part, message: &Plaintext, parser: &dyn Parser) -> Plaintext {
     let body = message.slice(part.body);
     if matches!(
         part.encoding,

@@ -216,7 +216,14 @@ async fn talk(setup: &Setup) -> ([MessageId; 2], String) {
 async fn a_thread_has_its_emails_from_the_oldest() {
     let setup = Setup::new().await;
     let (emails, thread) = talk(&setup).await;
-    let emails = emails.map(|id| id.to_string());
+    let received = setup.desk.mail().messages(&emails).await.unwrap();
+    let mut emails: Vec<_> = received
+        .iter()
+        .flatten()
+        .map(|m| (m.received, m.id))
+        .collect();
+    emails.sort_unstable();
+    let emails: Vec<_> = emails.iter().map(|(_, id)| id.to_string()).collect();
     let other = setup.mail("other").await;
     let other = setup.desk.message(other).await.thread.to_string();
     let got = setup
