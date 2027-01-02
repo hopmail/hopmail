@@ -274,16 +274,13 @@ async fn check_others(
     message: &Message,
     others: &Map<String, Value>,
 ) -> Result<(), Failure> {
+    // All in one view, so that the message is read once.
+    let known = |name: &&String| View::of(vec![(*name).clone()]).is_ok();
+    let view = View::of(others.keys().filter(known).cloned().collect())?;
+    let shown = show(call, &view, std::slice::from_ref(message)).await?;
     let mut wrong = Vec::new();
     for (name, value) in others {
-        let same = match View::of(vec![name.clone()]) {
-            Ok(view) => {
-                let shown = show(call, &view, std::slice::from_ref(message)).await?;
-                shown.first().and_then(|email| email.get(name)) == Some(value)
-            }
-            Err(_) => false,
-        };
-        if !same {
+        if shown.first().and_then(|email| email.get(name)) != Some(value) {
             wrong.push(name.as_str());
         }
     }

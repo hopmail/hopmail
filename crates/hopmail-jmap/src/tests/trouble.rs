@@ -31,6 +31,8 @@ struct Trouble {
     /// What comes before the last of those. Otherwise a mailbox is made.
     last: Mutex<Option<MailChange>>,
     writes: Mutex<Vec<WriteId>>,
+    /// How often an object was read.
+    reads: AtomicUsize,
     /// Refuses changes that the store itself would make.
     judge: Mutex<Option<Judge>>,
     /// What every upload is answered.
@@ -125,6 +127,7 @@ impl Objects for Troubled {
         self.session.objects().info(object).await
     }
     async fn read(&self, object: ObjectId, range: ByteRange) -> Result<Plaintext> {
+        self.trouble.reads.fetch_add(1, SeqCst);
         self.session.objects().read(object, range).await
     }
 }
@@ -273,6 +276,18 @@ async fn a_write_that_comes_second_is_planned_anew() {
     let state = setup.state().await;
     let args = json!({"ifInState": state, "create": {"a": {"name": "A"}}});
     assert_eq!(setup.fails("Mailbox/set", args).await, "stateMismatch");
+}
+
+/// However many properties an update names, its message is read and parsed once.
+#[tokio::test]
+async fn an_update_reads_its_message_once() {
+    let (setup, trouble) = troubled().await;
+    let id = setup.mail("one").await.to_string();
+    let names = (0..40).map(|n| (format!("header:X-{n}"), json!(null)));
+    let patch: serde_json::Value = names.collect();
+    let set = setup.call("Email/set", json!({"update": {&id: patch}}));
+    assert_eq!(set.await["updated"], json!({&id: null}));
+    assert_eq!(trouble.reads.load(SeqCst), 1);
 }
 
 #[tokio::test]
