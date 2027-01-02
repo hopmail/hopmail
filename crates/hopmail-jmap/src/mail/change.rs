@@ -87,20 +87,31 @@ fn refused(change: &MailChange, why: Refusal) -> Failure {
 
 /// Reads the blobs an email to create is made from, if they aren't too large together. One that's
 /// in it twice counts twice.
-async fn read_blobs(call: &Call<'_>, email: &Map<String, Value>) -> Result<Blobs, Failure> {
+async fn read_blobs(call: &mut Call<'_>, email: &Map<String, Value>) -> Result<Blobs, Failure> {
     let objects = call.session.objects();
     let mut blobs = Blobs::new();
     let mut room = call.limits.attachments_size();
+    let mut open = None;
     for (name, times) in blobs_of(email) {
         let mut bytes = None;
+        // Creation ids can be any number of names for one part, and each time it's decoded.
+        open = open.filter(|_| !name.starts_with('#'));
         if let Some(id) = call.id::<BlobId>(&name)
-            && let Some(size) = id.size(objects, call.parser).await?
+            && let part = id.read_part(call, &mut open).await?
+            && let Some(size) = match &part {
+                Some(part) => Some(part.len() as u64),
+                None if id.as_object().is_none() => None,
+                None => id.size(objects, call.parser).await?,
+            }
         {
             room = size
                 .checked_mul(times)
                 .and_then(|size| room.checked_sub(size))
                 .ok_or_else(|| Failure::new("tooLarge"))?;
-            bytes = id.read(objects, call.parser).await?;
+            bytes = match part {
+                None => id.read(objects, call.parser).await?,
+                part => part,
+            };
         }
         blobs.insert(name, bytes);
     }
@@ -108,7 +119,7 @@ async fn read_blobs(call: &Call<'_>, email: &Map<String, Value>) -> Result<Blobs
 }
 
 /// Writes the message for an email to create, and keeps it.
-async fn create(call: &Call<'_>, email: &Value, host: &str) -> Result<NewMessage, Failure> {
+async fn create(call: &mut Call<'_>, email: &Value, host: &str) -> Result<NewMessage, Failure> {
     let mut record = Record::new(email.clone())?;
     let mut new = new_message(call, &mut record);
     let blobs = match email {

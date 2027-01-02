@@ -290,6 +290,28 @@ async fn an_update_reads_its_message_once() {
     assert_eq!(trouble.reads.load(SeqCst), 1);
 }
 
+/// So is one that an email to create has many parts of. Only so many may be read in a request.
+#[tokio::test]
+async fn an_email_reads_the_message_its_parts_are_of_once() {
+    let (setup, trouble) = troubled().await;
+    let object = setup.desk.upload(b"\r\nx".to_vec()).await;
+    let parts = (1..=40).map(|n| json!({"blobId": format!("{object}-{n}")}));
+    let inbox = setup.desk.role(Role::Inbox).await.to_string();
+    let email = json!({"mailboxIds": {inbox: true}, "attachments": parts.collect::<Vec<_>>()});
+    let create = json!({"create": {"a": email}});
+    let set = setup.call("Email/set", create).await;
+    let missing = set["notCreated"]["a"]["notFound"].as_array();
+    assert_eq!(missing.map(Vec::len), Some(39), "{set}");
+    assert_eq!(trouble.reads.load(SeqCst), 1);
+
+    let setup = Setup::with(|limits| limits.answer_size = 24).await;
+    let object = setup.desk.upload(b"\r\nx".to_vec()).await;
+    let email = json!({"attachments": [{"blobId": format!("{object}-1")}]});
+    let create: serde_json::Value = (0..9).map(|n| (n.to_string(), email.clone())).collect();
+    let set = setup.call("Email/set", json!({"create": create})).await;
+    assert_eq!(set["notCreated"]["8"]["type"], "requestTooLarge", "{set}");
+}
+
 #[tokio::test]
 async fn what_does_not_fit_one_answer_is_asked_for_in_halves() {
     let (setup, _) = troubled().await;

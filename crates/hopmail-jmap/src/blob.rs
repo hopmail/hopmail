@@ -78,6 +78,36 @@ impl BlobId {
         Ok(Some(bytes))
     }
 
+    /// The bytes of a part. The message it's in stays `open` for the next one. Opening it is taken
+    /// from what the answers may hold, but never so much that a large one can't be.
+    pub(crate) async fn read_part(
+        &self,
+        call: &mut Call<'_>,
+        open: &mut Option<(Self, Plaintext, Option<Part>)>,
+    ) -> Result<Option<Plaintext>, Failure> {
+        let (mut message, objects) = (self.clone(), call.session.objects());
+        let Some(part) = message.parts.pop() else {
+            return Ok(None);
+        };
+        if open.as_ref().is_none_or(|(id, ..)| *id != message) {
+            let size = Self::whole(self.object).size(objects, call.parser).await?;
+            let size = usize::try_from(size.unwrap_or(0)).unwrap_or(usize::MAX);
+            call.spend(size.min(call.limits.answer_size / 8) * self.parts.len())?;
+            let Some(bytes) = message.read(objects, call.parser).await? else {
+                return Ok(None);
+            };
+            let root = call.parser.parse(bytes.clone()).await.root;
+            *open = Some((message, bytes, root));
+        }
+        let Some((_, bytes, Some(root))) = open else {
+            return Ok(None);
+        };
+        Ok(match root.find(&part) {
+            Some(part) => Some(contents(part, bytes, call.parser).await),
+            None => None,
+        })
+    }
+
     /// How many bytes there are. `None` if there's no such blob.
     pub(crate) async fn size(
         &self,
