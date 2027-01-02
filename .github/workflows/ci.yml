@@ -80,7 +80,7 @@ jobs:
       - uses: getkono/vibe-check@a83081ac680d53e407ebea9f0b6d20432becc075 # v0.3.0
         with:
           # A pull request names its own base; the other events don't.
-          # Keep this list the same as `mise run ci:light`.
+          # Keep this list, with the step below, the same as `mise run ci:light`.
           args: >-
             ${{ github.event_name != 'pull_request' && '--base origin/master' || '' }}
             --check rust.fmt
@@ -99,8 +99,13 @@ jobs:
             --check repo.command.deps
             --check repo.command.docs
             --check repo.command.references
-            --check repo.command.commits
             --check repo.freshness.diagrams
+      # Not a vibe-check command: those are cached on file contents, which a reworded commit
+      # doesn't change. The action above installed mise.
+      - if: ${{ !cancelled() }}
+        env:
+          MISE_NO_HOOKS: "1"
+        run: mise exec --locked cocogitto -- cog check
 
   full:
     needs: tier

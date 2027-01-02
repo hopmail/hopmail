@@ -1,5 +1,7 @@
-# Every check CI runs. .github/workflows/ci.yml picks the light ones for pull requests and runs
-# them all nightly and on release pull requests. Every key is documented by `vibe-check schema`.
+# Every check CI runs, except `cog check`: a command's pass is cached on file contents, so reworded
+# commits would never be read, and it's a step in .github/workflows/ci.yml instead. That file picks
+# the light checks for pull requests and runs them all nightly and on release pull requests. Every
+# key is documented by `vibe-check schema`.
 version = 1
 
 # web/gen only generates web/src/api.gen.ts (covered by the `web` freshness check below);
@@ -15,6 +17,11 @@ ignore-paths = ["web/gen", "fuzz"]
 # ci.yml turns incremental builds off, which keeps the saved target/ small.
 [env]
 pass = ["CARGO_INCREMENTAL"]
+
+# Nightly runs on master, and every pull request restores what it saved. An entry a pull request
+# saved would serve only itself, and could push master's out of GitHub's 10 GB.
+[cache]
+save-dependencies = "default-branch"
 
 [rust]
 fmt = true
@@ -93,12 +100,6 @@ command = ["scripts/docs.sh"]
 name = "references"
 description = "Every vendored spec is pinned and matches its sha256"
 command = ["mise", "exec", "--locked", "pkl", "--", "scripts/references.sh", "--check"]
-
-# repo.commits reads only a pull request's commits, and doesn't know the scopes in cog.toml.
-[[repo.command]]
-name = "commits"
-description = "Every commit in the history follows cog.toml, scopes included"
-command = ["mise", "exec", "--locked", "cocogitto", "--", "cog", "check"]
 
 [[repo.command]]
 name = "chart"
