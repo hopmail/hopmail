@@ -57,7 +57,8 @@ impl Client {
         Self { network }
     }
 
-    /// Its network, coarse enough to show its owner and no finer (PWD.10): a /24 or a /48.
+    /// Its network, coarse enough to show its owner and no finer (PWD.10): a /24 or a /48, about
+    /// what one site has.
     pub fn coarse_network(&self) -> Option<String> {
         Some(match self.network?.to_canonical() {
             IpAddr::V4(a) => {

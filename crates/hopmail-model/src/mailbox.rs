@@ -24,7 +24,8 @@ pub struct BadName;
 pub struct MailboxName(String);
 
 impl MailboxName {
-    /// The longest name, in bytes.
+    /// The longest name, in bytes: JMAP's `maxSizeMailboxName`, which must be 100 or more (RFC 8621
+    /// section 1.3.1).
     pub const MAX: usize = 255;
 
     /// The name.

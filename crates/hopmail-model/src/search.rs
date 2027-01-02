@@ -81,7 +81,8 @@ pub enum Filter {
 }
 
 impl Filter {
-    /// How deep a filter may be nested.
+    /// How deep a filter may be nested. Whoever walks one recurses, so there has to be a limit; no
+    /// search a person builds comes near this one.
     pub const MAX_DEPTH: usize = 32;
 
     /// Every message.
