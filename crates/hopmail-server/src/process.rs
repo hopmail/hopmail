@@ -78,9 +78,10 @@ pub fn main(role: Role) -> Result<(), String> {
             SignalKind::interrupt(),
             SignalKind::hangup(),
         ] {
-            // Taken and left unread. A service manager may signal every process at once, but the
+            // Taken for good, even once dropped. A service manager may signal every process at once, but the
             // supervisor says when each one stops.
-            tokio::signal::unix::signal(signal).map_err(|e| e.to_string())?;
+            let taken = tokio::signal::unix::signal(signal);
+            drop(taken.map_err(|e| e.to_string())?);
         }
         let channel = stdin.channel().map_err(|e| e.to_string())?;
         run(role, *settings, listener, channel).await
