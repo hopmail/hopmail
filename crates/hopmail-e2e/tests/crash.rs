@@ -17,9 +17,7 @@ use std::time::Duration;
 use hopmail_core::config::{DrainFile, RelayFile};
 use hopmail_core::link::PublicKey;
 use hopmail_core::secret::ExposeSecret as _;
-use hopmail_e2e::harness::{
-    free_port, free_udp_port, link_key, lmtp_sink, send, wait_for_port, wait_until,
-};
+use hopmail_e2e::harness::{free_port, free_udp_port, link_key, lmtp_sink, send, wait_until};
 use hopmail_relay::aliases::NewAlias;
 use hopmail_relay::model::{AliasState, User};
 use tokio::net::TcpListener;
@@ -202,10 +200,12 @@ relay_key = "{relay_key}"
         cmd.spawn().unwrap()
     }
 
+    /// Starts the relay and waits until it says it's listening. An open port wouldn't show that:
+    /// another process can hold it.
     async fn start_relay(&mut self, crash_at: Option<&str>) {
         let c = self.spawn("relay", crash_at);
         self.relay = Some(c);
-        wait_for_port(self.smtp).await;
+        self.relay_logs("SMTP listening").await;
     }
 
     fn start_drain(&mut self, crash_at: Option<&str>) {
@@ -215,8 +215,13 @@ relay_key = "{relay_key}"
 
     /// Waits until the drain is connected to the running relay.
     async fn linked(&self) {
-        wait_until("the drain is connected", || {
-            std::fs::read_to_string(&self.relay_log).is_ok_and(|l| l.contains("drain connected"))
+        self.relay_logs("drain connected").await;
+    }
+
+    /// Waits until the log of the relay started last has `message`.
+    async fn relay_logs(&self, message: &str) {
+        wait_until(&format!("the relay logs {message:?}"), || {
+            std::fs::read_to_string(&self.relay_log).is_ok_and(|l| l.contains(message))
         })
         .await;
     }
