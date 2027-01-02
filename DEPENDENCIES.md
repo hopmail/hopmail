@@ -19,31 +19,48 @@ Web packages install through pnpm, which refuses releases younger than a week
 
 | Crate | Used for | Why this one | Vet |
 |---|---|---|---|
+| aes-gcm | Tests and the standalone reader: opening what aws-lc-rs sealed | RustCrypto, unrelated to aws-lc-rs, so two implementations check each other (CRY.9) | trusted |
 | age | Sealing every message | The age format with post-quantum hybrid recipients; streaming, so a message is never whole in memory. By str4d, who co-designed age | trusted |
 | age-core | The age stanza type, for key pinning | Comes with age; the drain reads stanzas to refuse unexpected recipients | trusted |
-| aws-lc-rs | Generating link keys (Ed25519) | The crypto library rustls already runs on; nothing new in the build | exempt |
+| async-trait | The store contract's traits | The traits are held as `dyn`, which a native `async fn` in a trait doesn't allow, and their futures must be `Send` | trusted |
+| aws-lc-rs | Generating link keys (Ed25519); in hopmail-server all encryption, key derivation and hashing at rest | The crypto library rustls already runs on; nothing new in the build | exempt |
 | base64 | Tokens and ids, JWT segments, sealed alias notes | The ecosystem's standard | exempt |
 | bytes | Zero-copy buffers through SMTP and HTTP | tokio's buffer type; what kynos and reqwest take | exempt |
+| calcard | iCalendar, vCard, and their JSCalendar and JSContact forms | Stalwart's; the only one with all four and repetition. It brings its own mail-parser 0.11, and chrono and chrono-tz, which are unmaintained (RUSTSEC-2026-0543, -0555): don't depend on those directly | trusted |
 | chacha20poly1305 | Sealing history records under each day's key | RustCrypto; already in the build under age, which uses it for the same job | trusted |
+| ciborium | CBOR: what's inside every sealed file, and messages between processes | Plain serde, permissive licence. It writes the shortest integers and floats, but keeps maps in the order given and writes an unknown length as indefinite, and it reads any form: sorting keys, known lengths and refusing other forms are ours to do. Its own `canonical` order is the older, length-first one | exempt |
 | clap | The command line | Derive API, help text from doc comments, env fallbacks | exempt |
+| data-encoding | Base32 for written keys, app passwords and ids | Strict decoding (no stray bits or characters); already in the graph | exempt |
+| futures-util | Streams in HTTP bodies, and waiting on several futures | Already in the graph under hyper | trusted |
 | hex | Hash and id rendering | Small, no dependencies | audited |
+| hkdf | Tests and the standalone reader: deriving the keys aws-lc-rs derived | RustCrypto, for the same reason as aes-gcm | exempt |
 | hmac | Keyed hashes of addresses for logs and indexes | RustCrypto | exempt |
+| http-body-util | Collecting and limiting DAV request bodies | hyper's own | trusted |
+| hyper | HTTP for CalDAV and CardDAV | kynos routes only the methods OpenAPI names, so never `PROPFIND` or `REPORT`; it's built on hyper, so nothing new | trusted |
+| hyper-util | hyper on tokio, HTTP/1 or 2 on a stream it's handed | hyper's own | trusted |
+| imap-codec | The IMAP grammar, both directions | Typed, fuzzed, doesn't own the connection. Has CONDSTORE and QRESYNC only in the 2.0 prereleases, so it's pinned exactly. No ESEARCH, SEARCHRES or LIST-STATUS, and `INTERNALDATE` is a chrono type: both are parsed and written in our crate | exempt |
 | kynos | Every HTTP server and its OpenAPI 3.1 document; conformance tests | The owner's framework: one place for routes, schemas and the spec, which CI diffs | trusted |
 | landlock | The Landlock sandbox each binary puts itself in at startup (Linux) | By Landlock's own maintainers; best-effort across kernel versions, safe API | exempt |
 | mail-auth | SPF, DKIM, DMARC, ARC | The only complete Rust implementation; Stalwart's, in production there | trusted |
-| mail-parser | Tests only: what a mail program reads in From | Already in the graph through mail-auth | trusted |
+| mail-parser | Reading messages in hopmail-server, with its character sets; in the relay tests only | Stalwart's; byte offsets for every part; already in the graph through mail-auth | trusted |
 | opentelemetry | Traces, behind the `otlp` feature | The reference API | exempt |
 | opentelemetry-otlp | OTLP export | The reference exporter | exempt |
 | opentelemetry_sdk | Span processing and sampling | The reference SDK | exempt |
+| percent-encoding | DAV paths | Already in the graph under url | audited |
 | prometheus-client | `/metrics` | The Prometheus project's own Rust client: typed families, OpenMetrics text | exempt |
+| proptest | Tests (dev): random input, shrunk to the smallest failure | The standard; strategies are values, so they compose | exempt |
+| quick-xml | DAV's XML | Streaming, and never expands an entity or fetches a DTD; depth and size limits are ours | exempt |
 | quinn | The relay–drain link (QUIC) | The mature Rust QUIC stack, on rustls; streams per message, path MTU discovery, keep-alives | trusted |
 | rand | Tokens, session ids, PKCE verifiers, alias names | The ecosystem's standard, OS randomness | exempt |
-| rustix | Turning off core dumps and making the process undumpable (Linux) | Safe wrappers for `prctl` and `setrlimit`, so `unsafe_code` stays forbidden; already in the graph | trusted |
+| rcgen | Tests (dev): certificates, good and bad | The rustls project's; signs with aws-lc-rs | trusted |
 | redb | The relay's state: aliases, users, tokens, spool index | Pure Rust, ACID, single file, no C; one writer, which the relay is | exempt |
 | reqwest | OIDC discovery and token exchange | rustls-only; follows the platform verifier | trusted |
+| rustix | Turning off core dumps and making the process undumpable; in hopmail-server also the volume's lock, kernel randomness and passing sockets to roles (Linux) | Safe wrappers for the system calls, so `unsafe_code` stays forbidden; already in the graph | trusted |
 | rustls | Every TLS connection | Memory-safe, aws-lc-rs provider with X25519MLKEM768 key exchange | trusted |
 | rustls-platform-verifier | Verifying public servers (OIDC, SMTP STARTTLS) against the system's roots | rustls's own; follows the OS trust store and its revocations | exempt |
 | rustls-webpki | Reading the certificate's public key for the DANE check | Already in the build under rustls, which maintains it; parses X.509 without a second parser | trusted |
+| ruzstd | Tests and the standalone reader: reading back what zstd wrote | Pure Rust, unrelated to the C library (BEN.1) | exempt |
+| seccompiler | Each role's system-call filter (Linux) | The rust-vmm project's, from Firecracker; compiles and installs a filter through a safe API, no C library | exempt |
 | secrecy | Keys and passwords in memory: zeroed on drop, no `Debug` | The type age itself returns secrets in; already in the graph | exempt |
 | serde | Config, API and control-socket types | The standard | trusted |
 | serde_json | JSON APIs, logs, the seal's metadata | The standard | trusted |
@@ -60,7 +77,11 @@ Web packages install through pnpm, which refuses releases younger than a week
 | tracing-opentelemetry | Spans to OTLP, behind the `otlp` feature | The bridge the tracing project lists | exempt |
 | tracing-subscriber | JSON and pretty log output, filters | tracing's | trusted |
 | ulid | Message, session and alias ids | Sortable by time, so the spool lists oldest first | exempt |
+| unicode-normalization | Folding accents and width for search; one spelling per mailbox name | The unicode-rs project's; compatibility forms and combining marks. Case is folded with std: upper, then lower | audited |
+| unicode-segmentation | Splitting text into words for search | The unicode-rs project's; Unicode's own word rules | audited |
+| x509-parser | Names and expiry in certificates | rustls-webpki verifies a certificate but doesn't give its names or dates | exempt |
 | zeroize | Zeroing plaintext buffers and keys | RustCrypto; what secrecy builds on | trusted |
+| zstd | Compressing what's stored | Bindings to the reference C library (BEN.1), built from its source, without the legacy formats | exempt |
 
 ### Considered and rejected
 
@@ -76,6 +97,10 @@ Web packages install through pnpm, which refuses releases younger than a week
 | figment | Config | Unmaintained |
 | rustls-pemfile | PEM | Unmaintained (RUSTSEC-2025-0134); rustls-pki-types parses PEM |
 | s2n-quic, quiche | The link | s2n-quic brings its own TLS stack or OpenSSL; quiche is C-shaped (BoringSSL, callbacks). quinn runs on the rustls already here |
+| sieve-rs | Sieve | AGPL |
+| minicbor | CBOR | Blue Oak licence, which deny.toml doesn't allow |
+| chrono, chrono-tz | Dates and zones | Unmaintained; `time` is here. calcard and imap-codec still bring them |
+| tantivy | Search | Waits for measurements (docs/mail/search.md) |
 | mimalloc, jemallocator | Allocator | Not needed on glibc at this scale (Containerfile) |
 
 ## Web UI

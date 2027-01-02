@@ -1,0 +1,33 @@
+[package]
+name = "hopmail-journal"
+description = "hopmail-server's journal: numbered commits that survive a crash and show any damage"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[package.metadata.hopmail]
+layer = 2
+used-by = ["hopmail-store"]
+
+[lints]
+workspace = true
+
+[dependencies]
+aws-lc-rs.workspace = true
+ciborium.workspace = true
+hopmail-container.workspace = true
+hopmail-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+rustix = { workspace = true, features = ["fs"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+proptest.workspace = true
+tempfile.workspace = true

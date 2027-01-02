@@ -1,0 +1,52 @@
+[package]
+name = "hopmail-store"
+description = "hopmail-server's store: the only crate that touches keys and the volume"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[package.metadata.hopmail]
+layer = 3
+# Front ends know the contract in hopmail-model, never the store itself (ARC.10).
+used-by = ["hopmail-server"]
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+aws-lc-rs.workspace = true
+bytes.workspace = true
+ciborium.workspace = true
+data-encoding.workspace = true
+hopmail-container.workspace = true
+hopmail-core.workspace = true
+hopmail-journal.workspace = true
+hopmail-model.workspace = true
+mail-auth.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+rustix = { workspace = true, features = ["fs", "process", "rand"] }
+rustls.workspace = true
+serde_json.workspace = true
+smtp-proto.workspace = true
+subtle.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+unicode-normalization.workspace = true
+unicode-segmentation.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+hopmail-model = { workspace = true, features = ["contract"] }
+proptest.workspace = true
+rcgen.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

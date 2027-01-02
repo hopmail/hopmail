@@ -1,0 +1,41 @@
+[package]
+name = "hopmail-reader"
+description = "Reads a hopmail volume with the recovery key and nothing of hopmail's own code"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[package.metadata.hopmail]
+# No hopmail crate, not even in tests: what it proves is that the storage pages are enough.
+layer = "standalone"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "hopmail-reader"
+path = "src/main.rs"
+
+[dependencies]
+aes-gcm.workspace = true
+ciborium.workspace = true
+clap.workspace = true
+data-encoding.workspace = true
+hex.workspace = true
+hkdf.workspace = true
+ruzstd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+time.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

@@ -32,6 +32,55 @@ version_group = "hopmail"
 name = "hopmail-drain"
 version_group = "hopmail"
 
+# Unpublished crates: no version of their own, no changelog, no tag.
 [[package]]
 name = "hopmail-e2e"
+release = false
+
+[[package]]
+name = "hopmail-container"
+release = false
+
+[[package]]
+name = "hopmail-dav"
+release = false
+
+[[package]]
+name = "hopmail-imap"
+release = false
+
+[[package]]
+name = "hopmail-jmap"
+release = false
+
+[[package]]
+name = "hopmail-journal"
+release = false
+
+[[package]]
+name = "hopmail-lmtp"
+release = false
+
+[[package]]
+name = "hopmail-model"
+release = false
+
+[[package]]
+name = "hopmail-parse"
+release = false
+
+[[package]]
+name = "hopmail-reader"
+release = false
+
+[[package]]
+name = "hopmail-server"
+release = false
+
+[[package]]
+name = "hopmail-store"
+release = false
+
+[[package]]
+name = "hopmail-submission"
 release = false

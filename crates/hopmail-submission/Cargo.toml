@@ -1,0 +1,36 @@
+[package]
+name = "hopmail-submission"
+description = "hopmail-server's submission front end: how mail is sent"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[package.metadata.hopmail]
+layer = 4
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+hopmail-core.workspace = true
+hopmail-model.workspace = true
+serde.workspace = true
+smtp-proto.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+hopmail-model = { workspace = true, features = ["contract"] }
+hopmail-parse.workspace = true
+mail-auth.workspace = true
+proptest.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

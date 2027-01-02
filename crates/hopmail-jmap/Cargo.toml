@@ -1,0 +1,40 @@
+[package]
+name = "hopmail-jmap"
+description = "hopmail-server's JMAP front end"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[package.metadata.hopmail]
+layer = 4
+
+[lints]
+workspace = true
+
+[dependencies]
+kynos = { workspace = true, features = ["http2"] }
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+data-encoding.workspace = true
+futures-util.workspace = true
+hopmail-core.workspace = true
+hopmail-model.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+kynos = { workspace = true, features = ["test-util"] }
+hopmail-model = { workspace = true, features = ["contract"] }
+hopmail-parse.workspace = true
+proptest.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

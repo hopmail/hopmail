@@ -1,0 +1,70 @@
+[package]
+name = "hopmail-server"
+description = "Mail, calendars and contacts on files that outlive the software"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[package.metadata.hopmail]
+layer = 5
+
+[lints]
+workspace = true
+
+[features]
+default = ["otlp"]
+# OTLP trace export (`telemetry.otlp_endpoint`).
+otlp = ["hopmail-core/otlp"]
+
+[[bin]]
+name = "hopmail-server"
+path = "src/main.rs"
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+ciborium.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+hopmail-core.workspace = true
+hopmail-dav.workspace = true
+hopmail-imap.workspace = true
+hopmail-jmap.workspace = true
+hopmail-lmtp.workspace = true
+hopmail-model.workspace = true
+hopmail-parse.workspace = true
+hopmail-store.workspace = true
+hopmail-submission.workspace = true
+kynos.workspace = true
+prometheus-client.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["process"] }
+tokio-rustls.workspace = true
+toml.workspace = true
+webpki.workspace = true
+x509-parser.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock.workspace = true
+rustix = { workspace = true, features = ["event", "fs", "net", "pipe", "process", "rand", "stdio", "system", "thread"] }
+seccompiler.workspace = true
+
+[dev-dependencies]
+hopmail-model = { workspace = true, features = ["contract"] }
+proptest.workspace = true
+rcgen.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
