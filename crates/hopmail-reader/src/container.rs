@@ -107,11 +107,9 @@ pub enum Fault {
 
 impl Fault {
     /// The fault of this file, and whether its trailer tells it from a file that's merely unknown.
+    /// Another version might have no trailer, so nothing is said of that.
     pub(crate) fn explain(&self, file: &[u8]) -> String {
-        let unknown = matches!(
-            self,
-            Self::Version(_) | Self::Suite(_) | Self::Header(_) | Self::Key(_)
-        );
+        let unknown = matches!(self, Self::Suite(_) | Self::Header(_) | Self::Key(_));
         if unknown && !trailer(file) {
             format!("{self}; it's damaged, as it doesn't match its trailer")
         } else {

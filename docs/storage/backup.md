@@ -29,15 +29,16 @@ flowchart LR
 The volume says what it is:
 
 ```
-FORMAT              plain text: format versions, and what SPEC/ holds
+FORMAT              plain text: `#` comments, then a name and a version a line:
+                    hopmail-volume 1, container 1, schema 1
 SPEC/               the storage pages as shipped, and every standard they cite
 recovery{,.2}       root key, sealed to the recovery key
 keyring{,.2}        account keys, sealed to the root key
 lock
 accounts/<account id>/        the server's own is all zeros
   objects/<xx>/<object id>    xx: the id's first byte
-  journal/<segment>.seg       numbered from 1
-  journal/<commit>.ckp        numbered by its commit
+  journal/<segment>.seg       numbered from 1, in decimal without leading zeros
+  journal/<commit>.ckp        numbered by its commit, the same way
   journal.2/                  the second copy
 index/              delete freely
 ```

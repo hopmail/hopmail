@@ -36,6 +36,8 @@ segment i       = AES-256-GCM(seal_key, nonce(i, final), plaintext, no associate
 final           = 1 for the last segment, else 0
 ```
 
+In suite 1 `recipients` is empty: the SHA-256 of nothing goes in.
+
 A reader checks, in order: magic, version, known values, key id and commitment, each tag, that the last segment and only it is final, then the metadata against the file's name, place and purpose. Having read everything it also checks the padding, the trailer and the body's hash.
 
 To read only part of a body, it opens the segments the metadata is in, the last one, which settles the file's length, and those the part needs. A compressed body is read from its start.

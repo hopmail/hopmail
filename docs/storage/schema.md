@@ -63,7 +63,7 @@ In a keyring every key id is there once, every epoch once per account, counted f
 | Keyring | The root key |
 | Recovery | The recovery key |
 
-Root and recovery keys have as id the first 16 bytes of `SHA-256("hopmail key" ‖ key)`. Written down, they are `HOPROOT1-` or `HOPRECOVERY1-`, then the key and the first 4 bytes of its SHA-256 in [Base32](../../references/message/rfc4648.txt) without padding, in groups of four split by `-`.
+Root and recovery keys have as id the first 16 bytes of `SHA-256("hopmail key" ‖ key)`. Written down, they are `HOPROOT1-` or `HOPRECOVERY1-`, then the key and the first 4 bytes of the SHA-256 of the key alone, together in [Base32](../../references/message/rfc4648.txt) without padding, in groups of four split by `-`.
 
 [App passwords](../identity/app-passwords.md) are hashed with `HKDF-SHA256(a key of the server's own account, no salt, "hopmail app passwords")`. What's hashed is `hop_<id>_<secret>`.
 
@@ -87,7 +87,7 @@ Every frame of a commit repeats its 0, 1 and 2, and the changes are those of all
 record = [kind, bstr, { * uint => any }] / [kind, bstr, null]   ; kind, key, whole new value / tombstone
 ```
 
-Fields are numbered in the value's map. One with a `?` may be missing; any other number is an error. A record has to fit in one frame, so what one write can make as long as it likes is split: a part has at most 1,000 answers, or 1,000 of each thing removed. Parts count from 0. In a key a commit is 8 bytes and a part 4, big-endian.
+Fields are numbered in the value's map. Names, addresses and keywords are text; what is or isn't so is `true` or `false`; numbers are unsigned, and times are a `time`; a list is an array. One with a `?` may be missing; any other number is an error. A record has to fit in one frame, so what one write can make as long as it likes is split: a part has at most 1,000 answers, or 1,000 of each thing removed. Parts count from 0. In a key a commit is 8 bytes and a part 4, big-endian.
 
 | | Kind | Key | Value holds |
 | ---: | --- | --- | --- |
@@ -98,10 +98,10 @@ Fields are numbered in the value's map. One with a `?` may be missing; any other
 | 6 | Own view of a shared one | collection id | Colour, visibility, alarms |
 | 7 | Scheduling | hash of UID and party | Last sequence and time, sent and received |
 | 8 · 9 · 10 | Identity · outbox entry · Sieve script | id | |
-| 11 | Seen | write id ‖ part, or hash of a delivery | 0 when, ?1 `[commit, answers]` to a write |
+| 11 | Seen | write id (16 bytes) ‖ part, or hash of a delivery (32) | 0 when, ?1 `[commit, answers]` to a write |
 | 12 | Volume | empty | 0 incarnation, 1 term of the latest holder |
 | 13 | [Hidden birthday](../calendar/generated.md#hiding-one) | card's UID | That this person hides it |
-| 14 | Object no message needs | id | 0 commitment, 1 size, 2 protocol, ?3 `[when, write id]` of its upload, ?4 since when nothing can use it |
+| 14 | Object no message needs | id | 0 commitment, 1 size, 2 protocol, ?3 `[when, write id]` of its upload, ?4 since when nothing can use it: its file may be gone already |
 | 15 | Removal | commit ‖ part | 0 when, 1 messages: `[id, commit that made it, thread]` each, 2 mailboxes: `[id, commit that made it, UIDVALIDITY]` each, 3 places: `[mailbox, UID]` each |
 | 32 | Account | id | 0 name, 1 addresses, 2 suspended, 3 made |
 | 33 | Group | id | |

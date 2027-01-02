@@ -29,6 +29,7 @@ The [container's](container.md) 96-byte header with purpose `2`, then frames, nu
 ```
 frame i = u32 n ‖ AES-256-GCM(seal_key, nonce(i, final), plaintext, associated data = u32 n)
           n = bytes of ciphertext and tag, at most 16 MiB
+          final isn't written anywhere: a reader tries 0, then 1
 plaintext = u32 length ‖ CBOR ‖ zeros up to a multiple of 256
 ```
 
@@ -40,11 +41,11 @@ plaintext = u32 length ‖ CBOR ‖ zeros up to a multiple of 256
 
 A segment gets its name once its head is fsynced, in the first copy before the second, and a commit only when it has both. One ended by a crash or a failed write has no tail or trailer. `chain(0)` is 32 zero bytes; `chain(k) = SHA-256(chain(k−1) ‖ the CBOR of commit k)`, its frames' CBOR joined.
 
-A **checkpoint** is a container with purpose `7`. Its [body](schema.md#journal) is the records that rebuild the state; its metadata, its commit number, chain hash, and the oldest commit whose tombstones are all still there. The open segment is closed first, so every segment is wholly before a checkpoint or wholly after it. The second copy has the first one's bytes.
+A **checkpoint** is a container with purpose `7`. Its [body](schema.md#journal) is the records that rebuild the state, and the tombstones still kept; its metadata, its commit number, chain hash, and the oldest commit whose tombstones are all still there. The open segment is closed first, so every segment is wholly before a checkpoint or wholly after it. The second copy has the first one's bytes.
 
 ## Torn or damaged
 
-The chain starts at the newest checkpoint that verifies, and each frame is taken from whichever copy it verifies in. A checkpoint with a lower term or key epoch than a file it replaced, if that's still there, is damage and passed over (KEY.9, UPG.2): it isn't newer, whatever its number says. As the first copy is always ahead, a crash can only leave this:
+The chain starts at the newest checkpoint that verifies, or without any, at segment 1 and commit 1; and each frame is taken from whichever copy it verifies in. A checkpoint with a lower term or key epoch than a file it replaced, if that's still there, is damage and passed over (KEY.9, UPG.2): it isn't newer, whatever its number says. As the first copy is always ahead, a crash can only leave this:
 
 | Copy | May differ from the chain by |
 | --- | --- |

@@ -41,7 +41,7 @@ The keyring and the sealed root key are both kept this way. The first copy is du
 
 If writing either copy fails, nothing more is written until both have been opened again.
 
-Damage to the few plain bytes that name the version, suite, purpose or key can't be told from a version or key that isn't known. Someone who knows it's damage moves that copy away, and the next start restores it.
+Damage to the few plain bytes that name the version, suite, purpose or key looks like a version or key that isn't known. In version 1, a trailer that doesn't match shows that it's damage; of another version that can't be said. Someone who knows it's damage moves that copy away, and the next start restores it.
 
 ## What erasing means
 
