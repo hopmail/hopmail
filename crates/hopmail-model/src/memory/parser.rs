@@ -331,19 +331,22 @@ mod tests {
         let strings = |all: [&str; 2]| Some(all.map(str::to_owned).to_vec());
 
         let text = read(HeaderForm::Text, b" Green\r\n tea\r\n").await;
-        assert!(text == HeaderValue::Text("Green tea".into()));
+        assert_eq!(text, HeaderValue::Text("Green tea".into()));
         let ids = read(HeaderForm::MessageIds, b" <1@x>\r\n\t<2@x>\r\n").await;
-        assert!(ids == HeaderValue::MessageIds(strings(["1@x", "2@x"])));
+        assert_eq!(ids, HeaderValue::MessageIds(strings(["1@x", "2@x"])));
         let urls = read(HeaderForm::Urls, b" <https://a.example> <mailto:b>\r\n").await;
-        assert!(urls == HeaderValue::Urls(strings(["https://a.example", "mailto:b"])));
+        assert_eq!(
+            urls,
+            HeaderValue::Urls(strings(["https://a.example", "mailto:b"]))
+        );
         let date = read(HeaderForm::Date, b" 1700000000000\r\n").await;
         let sent = SentDate {
             at: Time(1_700_000_000_000),
             offset_minutes: 0,
         };
-        assert!(date == HeaderValue::Date(Some(sent)));
+        assert_eq!(date, HeaderValue::Date(Some(sent)));
         let no_date = read(HeaderForm::Date, b" yesterday\r\n").await;
-        assert!(no_date == HeaderValue::Date(None));
+        assert_eq!(no_date, HeaderValue::Date(None));
 
         let people = read(
             HeaderForm::Addresses,
@@ -358,7 +361,7 @@ mod tests {
             name: None,
             addresses: vec![person(Some("Ada"), "ada@example.org"), person(None, "b@c")],
         };
-        assert!(people == HeaderValue::Addresses(vec![group]));
+        assert_eq!(people, HeaderValue::Addresses(vec![group]));
     }
 
     #[tokio::test]
