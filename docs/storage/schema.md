@@ -79,8 +79,8 @@ record = [kind, bstr, { * uint => any }] / [kind, bstr, null]   ; kind, key, who
 
 | | Kind | Key | Value holds |
 | ---: | --- | --- | --- |
-| 1 | Mailbox | id | Name, parent, role, subscribed, rights, `UIDVALIDITY`, next UID |
-| 2 | Message | id | Object id and commitment, thread, UID per mailbox, keywords |
+| 1 | Mailbox | id | Name, parent, role, subscribed, sort order, rights, `UIDVALIDITY`, next UID |
+| 2 | Message | id | Object id and commitment, thread, received, UID and `\Deleted` mark per mailbox, keywords |
 | 3 · 4 | Calendar · address book | id | Name, colour, order, rights, defaults |
 | 5 | Resource in one | collection id ‖ name | Object id and commitment, tag, schedule tag |
 | 6 | Own view of a shared one | collection id | Colour, visibility, alarms |
@@ -92,6 +92,7 @@ record = [kind, bstr, { * uint => any }] / [kind, bstr, null]   ; kind, key, who
 | 32 · 33 · 34 | Account · group · app password | id | |
 | 35 · 36 | Provider grant · push subscription | id | |
 | 37 | Account position | account id | Commit, chain hash |
+| 38 | [Edge](../mail/inbound.md) | name | Its deployment check: how it stands, since when, its token |
 
 ![open](../badges/open.svg) Each value's field numbers are added here by the change that first writes them.
 

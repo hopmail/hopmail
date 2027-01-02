@@ -21,6 +21,18 @@ trusted-publisher = "github:RustCrypto/traits"
 start = "2026-06-08"
 end = "2027-12-02"
 
+[[trusted.aes]]
+criteria = "safe-to-deploy"
+trusted-publisher = "github:RustCrypto/block-ciphers"
+start = "2026-04-10"
+end = "2028-01-02"
+
+[[trusted.aes-gcm]]
+criteria = "safe-to-deploy"
+trusted-publisher = "github:RustCrypto/AEADs"
+start = "2026-08-21"
+end = "2028-01-02"
+
 [[trusted.age]]
 criteria = "safe-to-deploy"
 user-id = 6289 # Jack Grigg (str4d)
@@ -141,6 +153,12 @@ user-id = 6741 # Alice Ryhl (Darksonn)
 start = "2021-01-11"
 end = "2027-12-02"
 
+[[trusted.calcard]]
+criteria = "safe-to-deploy"
+user-id = 136999 # Maurus Decimus (mdecimus)
+start = "2025-05-10"
+end = "2028-01-02"
+
 [[trusted.cc]]
 criteria = "safe-to-deploy"
 user-id = 1 # Alex Crichton (alexcrichton)
@@ -170,6 +188,18 @@ criteria = "safe-to-deploy"
 user-id = 267 # Tony Arcieri (tarcieri)
 start = "2019-08-30"
 end = "2027-12-02"
+
+[[trusted.chrono]]
+criteria = "safe-to-deploy"
+user-id = 4556 # Dirkjan Ochtman (djc)
+start = "2022-07-25"
+end = "2028-01-02"
+
+[[trusted.chrono-tz]]
+criteria = "safe-to-deploy"
+user-id = 4556 # Dirkjan Ochtman (djc)
+start = "2022-07-24"
+end = "2028-01-02"
 
 [[trusted.cipher]]
 criteria = "safe-to-deploy"
@@ -309,6 +339,12 @@ trusted-publisher = "github:RustCrypto/traits"
 start = "2026-02-04"
 end = "2027-12-02"
 
+[[trusted.ctr]]
+criteria = "safe-to-deploy"
+trusted-publisher = "github:RustCrypto/block-modes"
+start = "2026-02-27"
+end = "2028-01-02"
+
 [[trusted.ctutils]]
 criteria = "safe-to-deploy"
 user-id = 267 # Tony Arcieri (tarcieri)
@@ -434,6 +470,12 @@ criteria = "safe-to-deploy"
 user-id = 5059 # Artyom Pavlov (newpavlov)
 start = "2019-06-28"
 end = "2027-12-02"
+
+[[trusted.ghash]]
+criteria = "safe-to-deploy"
+trusted-publisher = "github:RustCrypto/universal-hashes"
+start = "2026-02-28"
+end = "2028-01-02"
 
 [[trusted.h2]]
 criteria = "safe-to-deploy"
@@ -621,6 +663,12 @@ user-id = 3618 # David Tolnay (dtolnay)
 start = "2019-05-02"
 end = "2027-12-02"
 
+[[trusted.jmap-tools]]
+criteria = "safe-to-deploy"
+user-id = 136999 # Maurus Decimus (mdecimus)
+start = "2025-08-18"
+end = "2028-01-02"
+
 [[trusted.jobserver]]
 criteria = "safe-to-deploy"
 user-id = 1 # Alex Crichton (alexcrichton)
@@ -722,6 +770,12 @@ criteria = "safe-to-deploy"
 user-id = 136999 # Maurus Decimus (mdecimus)
 start = "2022-12-01"
 end = "2027-12-02"
+
+[[trusted.mail-builder]]
+criteria = "safe-to-deploy"
+user-id = 136999 # Maurus Decimus (mdecimus)
+start = "2022-01-24"
+end = "2028-01-02"
 
 [[trusted.mail-parser]]
 criteria = "safe-to-deploy"
@@ -909,6 +963,12 @@ user-id = 5059 # Artyom Pavlov (newpavlov)
 start = "2021-07-20"
 end = "2027-12-02"
 
+[[trusted.polyval]]
+criteria = "safe-to-deploy"
+trusted-publisher = "github:RustCrypto/universal-hashes"
+start = "2026-02-10"
+end = "2028-01-02"
+
 [[trusted.portable-atomic]]
 criteria = "safe-to-deploy"
 user-id = 33035 # Taiki Endo (taiki-e)
@@ -968,6 +1028,12 @@ criteria = "safe-to-deploy"
 user-id = 4556 # Dirkjan Ochtman (djc)
 start = "2024-03-28"
 end = "2027-12-02"
+
+[[trusted.rcgen]]
+criteria = "safe-to-run"
+user-id = 209038 # Daniel McCarney (cpu)
+start = "2024-01-26"
+end = "2028-01-02"
 
 [[trusted.ref-cast]]
 criteria = "safe-to-deploy"
@@ -1323,6 +1389,12 @@ user-id = 6743 # Ed Page (epage)
 start = "2022-10-21"
 end = "2027-12-02"
 
+[[trusted.toml_edit]]
+criteria = "safe-to-deploy"
+user-id = 6743 # Ed Page (epage)
+start = "2021-09-13"
+end = "2028-01-02"
+
 [[trusted.toml_parser]]
 criteria = "safe-to-deploy"
 user-id = 6743 # Ed Page (epage)
@@ -1466,6 +1538,24 @@ criteria = "safe-to-deploy"
 user-id = 189 # Andrew Gallant (BurntSushi)
 start = "2020-01-11"
 end = "2027-12-02"
+
+[[trusted.windows-core]]
+criteria = "safe-to-deploy"
+user-id = 64539 # Kenny Kerr (kennykerr)
+start = "2021-11-15"
+end = "2028-01-02"
+
+[[trusted.windows-implement]]
+criteria = "safe-to-deploy"
+user-id = 64539 # Kenny Kerr (kennykerr)
+start = "2022-01-27"
+end = "2028-01-02"
+
+[[trusted.windows-interface]]
+criteria = "safe-to-deploy"
+user-id = 64539 # Kenny Kerr (kennykerr)
+start = "2022-02-18"
+end = "2028-01-02"
 
 [[trusted.windows-registry]]
 criteria = "safe-to-deploy"

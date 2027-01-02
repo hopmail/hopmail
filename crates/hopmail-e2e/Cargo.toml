@@ -1,6 +1,6 @@
 [package]
 name = "hopmail-e2e"
-description = "End-to-end tests of hopmail: a relay and a drain on loopback. Not published."
+description = "End-to-end tests of hopmail: a relay, a drain and a server on loopback. Not published."
 publish = false
 version.workspace = true
 edition.workspace = true
@@ -9,6 +9,10 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[package.metadata.hopmail]
+# Tests the whole, so it may depend on every crate.
+layer = "any"
+
 [lints]
 workspace = true
 
@@ -16,17 +20,28 @@ workspace = true
 age.workspace = true
 chacha20poly1305.workspace = true
 hopmail-core.workspace = true
+hopmail-container.workspace = true
 hopmail-drain.workspace = true
+hopmail-journal.workspace = true
+hopmail-model.workspace = true
+hopmail-parse.workspace = true
 hopmail-relay.workspace = true
+hopmail-server.workspace = true
+hopmail-store.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
+x509-parser.workspace = true
 
 [dev-dependencies]
 # A dev-dependency, so the feature reaches test builds only, never a `cargo build`.
 hopmail-core = { workspace = true, features = ["crash-points"] }
 base64.workspace = true
+hopmail-reader.workspace = true
 prometheus-client.workspace = true
 
 [[bin]]

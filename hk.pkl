@@ -11,10 +11,6 @@ local linters = new Mapping<String, Step> {
         check = "cargo fmt --all --check"
         fix = "cargo fmt --all"
     }
-    ["cargo_clippy"] {
-        glob = List("**/*.rs", "**/Cargo.toml", "Cargo.lock", "clippy.toml")
-        check = "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings"
-    }
     ["taplo_format"] = Builtins.taplo_format
     ["typos"] = Builtins.typos
     ["actionlint"] = Builtins.actionlint
@@ -24,6 +20,14 @@ local linters = new Mapping<String, Step> {
         glob = List("web/**/*.ts", "web/**/*.tsx", "web/**/*.json", "web/**/*.css")
         check = "pnpm -C web run lint"
         fix = "pnpm -C web run format"
+    }
+}
+
+// Clippy compiles the whole workspace, so it's a gate per branch (`hk check --all`), not per commit.
+local compiled = new Mapping<String, Step> {
+    ["cargo_clippy"] {
+        glob = List("**/*.rs", "**/Cargo.toml", "Cargo.lock", "clippy.toml")
+        check = "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings"
     }
 }
 
@@ -41,10 +45,16 @@ hooks {
         }
     }
     ["check"] {
-        steps = linters
+        steps {
+            ...linters
+            ...compiled
+        }
     }
     ["fix"] {
         fix = true
-        steps = linters
+        steps {
+            ...linters
+            ...compiled
+        }
     }
 }

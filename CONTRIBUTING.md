@@ -12,13 +12,14 @@ mise run dev        # relay, drain, Dex and Mailpit on loopback
 
 ## Checks
 
-Hooks run on every commit, over the staged files only: rustfmt, clippy, taplo, typos, shellcheck, actionlint, zizmor, biome, and the commit message convention. Everything else is a task, and CI runs the same tasks.
+Hooks run on every commit, over the staged files only: rustfmt, taplo, typos, shellcheck, actionlint, zizmor, biome, and the commit message convention. Clippy compiles the workspace, so it runs once per branch instead: `mise run lint` has it beside the hook linters, and `mise run clippy` alone. Everything else is a task, and CI runs the same tasks.
 
 | Task | |
 | --- | --- |
 | `check`, `clippy`, `test`, `doc` | Build, lint (warnings denied), nextest and doctests, docs |
-| `fmt`, `lint`, `fix` | Format everything; run every hook linter over the tree, checking or fixing |
+| `fmt`, `lint`, `fix` | Format everything; run every hook linter and clippy over the tree, checking or fixing |
 | `deny`, `vet`, `deps:check` | Licences and advisories; audits; DEPENDENCIES.md complete |
+| `layers` | Every crate depends only on crates in lower layers, and a published one never on an unpublished one. A new crate says its layer in its `[package.metadata.hopmail]`; the rules are in `scripts/layers.sh` |
 | `docs:check`, `references:check` | Pages are consistent; vendored specs match their hashes |
 | `openapi`, `web:build`, `diagrams` | Regenerate what's committed from source; each has a `:check` that CI runs |
 | `chart`, `msrv`, `semver` | Helm lint and kubeconform; the MSRV build; cargo-semver-checks |
@@ -41,12 +42,12 @@ Generated and committed: `openapi/*.json` (from the code), `web/src/api.gen.ts` 
 
 `ci-success` is the only required check; it passes when every job that ran passed.
 
-- **Pull requests**: the light tier: hook linters over the tree, cargo-deny, cargo-vet, the dependency ledger, diagram drift, the docs and vendored specs, commit messages, and the pull request title.
+- **Pull requests**: the light tier: hook linters and clippy over the tree, cargo-deny, cargo-vet, the dependency ledger, the crate layers, diagram drift, the docs and vendored specs, commit messages, and the pull request title.
 - **Release pull requests** (`release-plz-*`) and **nightly**: the full tier on top: clippy, tests, docs, OpenAPI drift, the web UI, the chart, MSRV and semver. Nightly runs on master only when master changed since the last passing nightly and nothing has landed for two hours.
 
 ## Releases
 
-[release-plz](https://release-plz.dev) keeps a release pull request open on master, with the next version and its CHANGELOG.md section. Merging it publishes the three crates to crates.io and pushes the `v<version>` tag, and the tag's workflow builds and publishes the binaries, the two images and the two charts, then the GitHub release.
+[release-plz](https://release-plz.dev) keeps a release pull request open on master, with the next version and its CHANGELOG.md section. Merging it publishes `hopmail-core`, `hopmail-relay` and `hopmail-drain` to crates.io (every other crate is `publish = false` and `release = false`) and pushes the `v<version>` tag, and the tag's workflow builds and publishes the binaries, the two images and the two charts, then the GitHub release.
 
 Versions: `0.1.0-alpha.N` while [Stabilization](docs/operate/stabilization.md) stage 1 runs (release-plz bumps `N`), then `0.1.0`. To leave alpha, run `release-plz set-version hopmail-core@0.1.0 hopmail-relay@0.1.0 hopmail-drain@0.1.0` on the release branch.
 

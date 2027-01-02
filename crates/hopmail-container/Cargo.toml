@@ -1,0 +1,40 @@
+[package]
+name = "hopmail-container"
+description = "hopmail-server's one file format for everything at rest, and its key files"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[package.metadata.hopmail]
+layer = 1
+used-by = ["hopmail-journal", "hopmail-store"]
+
+[lints]
+workspace = true
+
+[dependencies]
+aws-lc-rs.workspace = true
+ciborium.workspace = true
+data-encoding.workspace = true
+hopmail-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+rustix = { workspace = true, features = ["fs", "rand"] }
+subtle.workspace = true
+zeroize.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+aes-gcm.workspace = true
+hex.workspace = true
+hkdf.workspace = true
+proptest.workspace = true
+ruzstd.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true

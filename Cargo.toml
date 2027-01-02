@@ -18,16 +18,50 @@ categories = ["email", "network-programming"]
 hopmail-core = { path = "crates/hopmail-core", version = "=0.1.0-alpha.6" }
 hopmail-relay = { path = "crates/hopmail-relay", version = "=0.1.0-alpha.6" }
 hopmail-drain = { path = "crates/hopmail-drain", version = "=0.1.0-alpha.6" }
+# Unpublished, so no version: a release has nothing to bump here.
+hopmail-container = { path = "crates/hopmail-container" }
+hopmail-dav = { path = "crates/hopmail-dav" }
+hopmail-imap = { path = "crates/hopmail-imap" }
+hopmail-jmap = { path = "crates/hopmail-jmap" }
+hopmail-journal = { path = "crates/hopmail-journal" }
+hopmail-lmtp = { path = "crates/hopmail-lmtp" }
+hopmail-model = { path = "crates/hopmail-model" }
+hopmail-parse = { path = "crates/hopmail-parse" }
+hopmail-reader = { path = "crates/hopmail-reader" }
+hopmail-server = { path = "crates/hopmail-server" }
+hopmail-store = { path = "crates/hopmail-store" }
+hopmail-submission = { path = "crates/hopmail-submission" }
 
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
 age = { version = "=0.13.0", default-features = false, features = ["async"] }
 age-core = "0.13"
+async-trait = "0.1.92"
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.23"
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
 bytes = "1"
+calcard = "0.3.14"
+ciborium = "0.2.2"
 clap = { version = "4.6", features = ["derive", "env"] }
+data-encoding = "2.11"
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 hex = "0.4"
+hkdf = "0.13"
 hmac = "0.13"
+http-body-util = "0.1.5"
+hyper = { version = "1.13", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1.21", features = ["http1", "http2", "server", "server-auto", "service", "tokio"] }
+# A prerelease: the stable line has neither CONDSTORE nor QRESYNC.
+imap-codec = { version = "=2.0.0-alpha.10", features = [
+  "ext_condstore_qresync",
+  "ext_id",
+  "ext_list_extended",
+  "ext_metadata",
+  "ext_namespace",
+  "ext_status_size",
+  "ext_utf8",
+  "ext_within",
+] }
 landlock = "0.4"
 kynos = { version = "0.6.2", default-features = false, features = [
   "openapi31",
@@ -48,9 +82,13 @@ opentelemetry-otlp = { version = "0.33", default-features = false, features = [
   "reqwest-blocking-client",
 ] }
 opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"] }
+percent-encoding = "2.3"
 prometheus-client = "0.26"
+proptest = { version = "1.12", default-features = false, features = ["std", "bit-set"] }
+quick-xml = "0.43"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 rand = "0.10"
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 redb = "5"
 reqwest = { version = "0.13", default-features = false, features = [
   "rustls",
@@ -63,7 +101,9 @@ rustix = { version = "1", default-features = false, features = ["std", "process"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 rustls-platform-verifier = "0.7"
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std"] }
+ruzstd = { version = "0.9.1", default-features = false, features = ["hash", "std"] }
 secrecy = "0.10"
+seccompiler = "0.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
@@ -79,7 +119,11 @@ tracing = "0.1.44"
 tracing-opentelemetry = "0.34"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json", "fmt", "ansi"] }
 ulid = { version = "3", features = ["serde"] }
+unicode-normalization = "0.1.26"
+unicode-segmentation = "1.14"
+x509-parser = "0.18.1"
 zeroize = { version = "1.8", features = ["std", "zeroize_derive"] }
+zstd = { version = "0.14.6", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -100,6 +144,13 @@ print_stdout = "warn"
 print_stderr = "warn"
 dbg_macro = "deny"
 unwrap_used = "warn"
+
+# Line numbers in our backtraces, nothing for dependencies: faster links and a smaller target/.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
 lto = "thin"

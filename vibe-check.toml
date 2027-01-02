@@ -49,3 +49,13 @@ name = "diagrams"
 # vibe-check installs no tools for a freshness command, and no other check needs d2.
 # --locked: installing it must not rewrite mise.lock, which would fail this check.
 command = ["mise", "exec", "--locked", "d2", "--", "scripts/diagrams.sh"]
+
+[[repo.command]]
+name = "layers"
+description = "Every crate depends only on crates in lower layers"
+command = ["scripts/layers.sh"]
+
+[[repo.command]]
+name = "layers-self-test"
+description = "The layer check itself still catches each kind of bad edge"
+command = ["scripts/layers.sh", "--self-test"]

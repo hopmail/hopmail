@@ -62,6 +62,15 @@ pub mod kind {
     pub const SANDBOX: &str = "sandbox";
     /// The memory limit is below what the config may need.
     pub const MEMORY: &str = "memory";
+    /// A stored file, or a frame in one, doesn't verify.
+    pub const DAMAGE: &str = "damage";
+    /// The volume went back in time: a client holds a token from a commit that hasn't happened, or
+    /// the writer's term goes backwards.
+    pub const ROLLBACK: &str = "rollback";
+    /// A certificate is close to expiring, or already has.
+    pub const CERTIFICATE: &str = "certificate";
+    /// A message couldn't be parsed. It's stored as it came, and flagged.
+    pub const PARSE: &str = "parse";
 }
 
 /// Keeps trace export alive; flushes on drop.

@@ -11,6 +11,9 @@ authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[package.metadata.hopmail]
+layer = 5
+
 [lints]
 workspace = true
 
