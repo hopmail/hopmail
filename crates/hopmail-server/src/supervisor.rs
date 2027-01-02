@@ -77,6 +77,7 @@ impl Launch for ThisBinary {
             .stdout(std::process::Stdio::null())
             .env_clear()
             .envs(std::env::var_os("RUST_LOG").map(|v| ("RUST_LOG", v)))
+            .envs(hopmail_core::crash::environment())
             .current_dir("/")
             // A terminal's Ctrl-C is for the supervisor, which then stops everyone in order.
             .process_group(0)
@@ -460,6 +461,11 @@ impl Supervisor {
             self.spare = None;
         }
         if member.dismissed {
+            if !exit.clean {
+                self.metrics.count(kind::PANIC);
+                let (role, how) = (member.role, &exit.how);
+                tracing::warn!(kind = kind::PANIC, %role, how, "a process didn't stop cleanly");
+            }
             return;
         }
         let why = match member.failed {
@@ -638,6 +644,22 @@ pub(crate) mod tests {
         }
     }
 
+    /// A store in memory, with its volume made unless it's the first start.
+    pub(crate) async fn in_memory(
+        settings: StoreSettings,
+        parsers: Arc<dyn hopmail_model::Parsers>,
+        confirmed: bool,
+    ) -> Result<Arc<dyn hopmail_model::Store>, String> {
+        let store = MemoryStore::new(parsers);
+        if !settings.first_start {
+            let key = store.create_volume().await.unwrap();
+            if confirmed {
+                store.confirm_recovery_key(&key).await.unwrap();
+            }
+        }
+        Ok(Arc::new(store))
+    }
+
     /// What a fake front end was given.
     enum Given {
         Started,
@@ -738,15 +760,8 @@ pub(crate) mod tests {
                 let Some((Down::Start(settings), _)) = channel.receive().await.unwrap() else {
                     return Ok(());
                 };
-                if unconfirmed {
-                    let open = |_, parsers| async {
-                        let store = MemoryStore::new(parsers);
-                        store.create_volume().await.unwrap();
-                        Ok(Arc::new(store) as Arc<dyn hopmail_model::Store>)
-                    };
-                    return process::run_with(role, *settings, None, channel, open).await;
-                }
-                process::run(role, *settings, None, channel).await
+                let open = |settings, parsers| in_memory(settings, parsers, !unconfirmed);
+                process::run_with(role, *settings, None, channel, open, async { Ok(()) }).await
             });
             let mut launched = self.launched.lock().unwrap();
             launched.push((role, task.abort_handle()));

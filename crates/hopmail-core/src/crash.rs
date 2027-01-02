@@ -2,16 +2,43 @@
 //! wall clock that a test can step.
 //!
 //! With the `crash-points` feature, [`point`] kills the process with SIGKILL when the
-//! `HOPMAIL_CRASH_AT` environment variable names that point. Without the feature it compiles to
+//! `HOPMAIL_CRASH_AT` environment variable names that point, perhaps beside others: `one,other`. If `HOPMAIL_CRASH_ONCE_THERE` names a
+//! file as well, that's only once the file exists: a test makes it when whatever comes first is
+//! over. Without the feature it compiles to
 //! nothing. Only `hopmail-e2e`'s tests turn the feature on, as a dev-dependency, so no binary
 //! that's built to be deployed has it.
 
-/// SIGKILLs this process if `HOPMAIL_CRASH_AT` is `name`.
+/// Which points to die at.
+#[cfg(feature = "crash-points")]
+const AT: &str = "HOPMAIL_CRASH_AT";
+/// The file that has to be there first.
+#[cfg(feature = "crash-points")]
+const ONCE_THERE: &str = "HOPMAIL_CRASH_ONCE_THERE";
+
+/// What a process with points of its own needs in its environment to die at them, if this one was
+/// given it.
+#[cfg(feature = "crash-points")]
+pub fn environment() -> Vec<(&'static str, std::ffi::OsString)> {
+    let given = |name| Some((name, std::env::var_os(name)?));
+    [AT, ONCE_THERE].into_iter().filter_map(given).collect()
+}
+
+/// Nothing: built without `crash-points`.
+#[cfg(not(feature = "crash-points"))]
+pub fn environment() -> Vec<(&'static str, std::ffi::OsString)> {
+    Vec::new()
+}
+
+/// SIGKILLs this process if `HOPMAIL_CRASH_AT` has `name` and the file it waits for, if any, exists.
 #[cfg(feature = "crash-points")]
 pub fn point(name: &str) {
-    if std::env::var_os("HOPMAIL_CRASH_AT").is_some_and(|v| v == name) {
+    let armed = || std::env::var_os(ONCE_THERE).is_none_or(|f| std::path::Path::new(&f).exists());
+    if std::env::var(AT).is_ok_and(|all| all.split(',').any(|at| at == name)) && armed() {
         let me = rustix::process::getpid();
-        let _ = rustix::process::kill_process(me, rustix::process::Signal::KILL);
+        if rustix::process::kill_process(me, rustix::process::Signal::KILL).is_err() {
+            // A sandbox may allow no signal but this. It ends the process just as suddenly.
+            std::process::abort();
+        }
         // The signal isn't delivered instantly; nothing after this point may run.
         loop {
             std::thread::park();

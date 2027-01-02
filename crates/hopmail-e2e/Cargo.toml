@@ -46,5 +46,10 @@ prometheus-client.workspace = true
 rcgen.workspace = true
 
 [[bin]]
+# hopmail-server as it is, for the tests: built with them, it has the crash points.
+name = "server-under-test"
+path = "src/bin/server-under-test.rs"
+
+[[bin]]
 name = "fixtures"
 path = "src/bin/fixtures.rs"

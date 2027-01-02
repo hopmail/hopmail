@@ -1,4 +1,5 @@
 # The server (`hopmail-server`). Every key is described in docs/operate/configuration.md.
+# To try it on one machine first: docs/operate/deploy.md, "Try it".
 
 [log]
 level = "info"
@@ -13,6 +14,8 @@ domains = ["example.org"]
 volume = "/var/lib/hopmail"
 # Made by `hopmail-server init`. Never on the volume, nor in its backups.
 root_key = "/etc/hopmail/keys/root.key"
+# Where the administrator's commands reach the running server.
+control = "/run/hopmail/server.sock"
 tls = { cert = "/etc/hopmail/tls/tls.crt", key = "/etc/hopmail/tls/tls.key" }
 # The CAs of the certificates that whoever delivers by LMTP presents.
 service_ca = "/etc/hopmail/tls/service-ca.crt"
