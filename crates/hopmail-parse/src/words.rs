@@ -47,8 +47,10 @@ fn fold(text: &str, max: usize) -> (String, bool) {
         if folded.len() >= max {
             return (folded.nfc().collect(), false);
         }
-        // Up and down again: `ß` is `SS`, and both forms of a small sigma have one capital.
-        for c in c.to_uppercase().flat_map(char::to_lowercase) {
+        // Up and down again: `ß` is `SS`, and both forms of a small sigma have one capital. Down
+        // first, because a capital `ẞ` stays what it is on the way up.
+        let small = c.to_lowercase().flat_map(char::to_uppercase);
+        for c in small.flat_map(char::to_lowercase) {
             match c {
                 // Letters with an accent that Unicode doesn't take apart.
                 'ø' => folded.push('o'),
@@ -118,8 +120,9 @@ impl Words {
             // It marks nothing, or a letter that never has one of its kind.
             return;
         }
-        // A mark goes with the letter it's on, whatever script it's from.
-        if self.pairs != unspaced && !is_mark {
+        // A mark goes with the letter it's on, whatever script it's from. Without one it stands for
+        // itself, and what follows has no part in it.
+        if self.pairs != unspaced && (!is_mark || self.chars == 0) {
             self.end();
             self.pairs = unspaced;
         }
@@ -164,6 +167,7 @@ mod tests {
         for (one, other) in [
             ("CAFÉ", "cafe\u{301}"),
             ("Straße", "STRASSE"),
+            ("STRAẞE", "strasse"),
             ("ＦＡＸ１２", "fax12"),
             ("ｶﾞｲﾄﾞ", "ガイド"),
             ("ΟΔΟΣ", "οδός"),
@@ -186,6 +190,8 @@ mod tests {
         assert_ne!(words("की"), words("का"));
         assert_ne!(words("がき"), words("かき"));
         assert_eq!(words("हिन्दी भाषा").len(), 2);
+        // Alone, after something that isn't a letter.
+        assert_eq!(words("a'\u{e34}b"), ["a", "\u{e34}", "b"]);
     }
 
     #[test]

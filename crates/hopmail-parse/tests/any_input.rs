@@ -181,6 +181,12 @@ proptest! {
         }
     }
 
+}
+
+proptest! {
+    // Splitting depends on how scripts, marks and punctuation meet, which takes more tries to hit.
+    #![proptest_config(ProptestConfig { cases: 20_000, failure_persistence: None, ..ProptestConfig::default() })]
+
     /// Folding what's folded changes nothing, so an index can be searched with what's in it.
     #[test]
     fn any_text_is_split_into_folded_words(text in any::<String>()) {
