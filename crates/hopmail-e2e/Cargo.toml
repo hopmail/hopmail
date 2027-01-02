@@ -28,7 +28,6 @@ hopmail-parse.workspace = true
 hopmail-relay.workspace = true
 hopmail-server.workspace = true
 hopmail-store.workspace = true
-rcgen.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -43,6 +42,7 @@ hopmail-core = { workspace = true, features = ["crash-points"] }
 base64.workspace = true
 hopmail-reader.workspace = true
 prometheus-client.workspace = true
+rcgen.workspace = true
 
 [[bin]]
 name = "fixtures"
