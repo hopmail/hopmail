@@ -80,7 +80,7 @@ With `cert` and `key` set:
 | | |
 | --- | --- |
 | **TLS** | 1.3 only. Mail waits in custody while the server offers less, or its certificate isn't for the host in `lmtp` or `smtp` |
-| **Renewal** | Replace both files. They're looked at every minute, and at a SIGHUP. What can't be loaded is an error with `kind="tls"`, and the old pair stays in use. `ca` is read at the start only |
+| **Renewal** | Replace both files. They're looked at every minute, and at a SIGHUP. What can't be loaded is an error with `kind="tls"`, and the old pair stays in use. `ca` is read at the start only, and its own expiry isn't watched: restart the drain after changing it |
 | **Expiry** | An error with `kind="certificate"`, daily, from 14 days ahead, or a third of its life if shorter ([NET.6](../security/network.md)) |
 
 The sandbox lets the drain read the directory each file is in, so a renewed one may be moved into place.
