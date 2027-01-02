@@ -221,6 +221,65 @@ fn a_torn_copy_beside_one_that_is_gone_may_be_a_loss() {
     made.assert_lost(11);
 }
 
+/// Changes a byte in each of these frames of the last segment: the head, then commits 9 to 12.
+fn change_frames(made: &Made, copy: usize, which: &[usize]) {
+    made.change(copy, "3.seg", |b| {
+        let at = frames(b);
+        for &frame in which {
+            b[at[frame] + 20] ^= 1;
+        }
+    });
+}
+
+#[test]
+fn a_copy_that_goes_on_after_the_chain_is_a_loss_wherever_else_it_is_damaged() {
+    // The second, with its header damaged too.
+    let made = made();
+    made.change(0, "3.seg", |b| b.truncate(96));
+    made.change(1, "3.seg", |b| {
+        b[372] ^= 1;
+        b[0] ^= 1;
+    });
+    made.assert_lost(8);
+
+    // The first, while the second doesn't reach the chain's end.
+    let made = self::made();
+    change_frames(&made, 0, &[1, 4]);
+    change_frames(&made, 1, &[2]);
+    made.change(1, "3.seg", |b| b.truncate(frames(b)[3] + 50));
+    made.assert_lost(11);
+
+    // To a reader, a writer may just not have got further with the second. When nobody else
+    // writes, it's a loss.
+    let made = self::made();
+    change_frames(&made, 0, &[1, 4]);
+    made.change(1, "3.seg", |b| b.truncate(frames(b)[3] + 50));
+    assert!(!read(&made.disk, &made.keys).unwrap().0.lost);
+    let refused = open(&made.disk, &made.keys);
+    assert!(matches!(refused, Err(Error::Lost { after: 11, .. })));
+}
+
+#[test]
+fn a_write_that_was_cut_is_no_loss_beside_earlier_damage() {
+    // Cut in the first copy and not begun in the second, then whole in the first and not begun or
+    // cut in the second.
+    for (missing, begun, commit) in [(10, 0, 11), (0, 0, 12), (0, 10, 12)] {
+        let made = made();
+        let last = frames(&made.bytes(0, "3.seg"))[4];
+        change_frames(&made, 0, &[1]);
+        made.change(0, "3.seg", |b| b.truncate(b.len() - missing));
+        made.change(1, "3.seg", |b| b.truncate(last + begun));
+        assert!(!read(&made.disk, &made.keys).unwrap().0.lost);
+        let (_, opened, replayed) = open(&made.disk, &made.keys).unwrap();
+        assert_eq!(opened.position.commit, commit);
+        assert_eq!(
+            replayed.contents,
+            made.states[usize::try_from(commit).unwrap()]
+        );
+        assert_same(&made.disk);
+    }
+}
+
 #[test]
 fn a_segment_missing_from_both_copies_shows() {
     for (name, left) in [("1.seg", 0), ("2.seg", 4)] {
@@ -574,7 +633,7 @@ fn a_file_that_cannot_be_read_for_another_reason_stops_the_opening() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 64, failure_persistence: None, ..Default::default() })]
+    #![proptest_config(ProptestConfig { cases: 512, failure_persistence: None, ..Default::default() })]
     /// Whatever happens to both copies: it opens with all there was, or says it can't.
     #[test]
     fn any_damage_is_mended_or_shows(

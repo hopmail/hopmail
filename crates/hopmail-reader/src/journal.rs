@@ -722,22 +722,29 @@ impl Segment {
         if copy.same == whole && copy.len == whole as u64 {
             return None;
         }
+        // The second copy is only begun once the first is whole. So what's after the chain is a write
+        // that was cut only if it's in the first, and the second reaches the chain's end.
+        let beyond = if self.tail.is_some() || copy.len <= whole as u64 {
+            None
+        } else if i == 1 {
+            Some("the second copy goes on")
+        } else if other.is_none_or(|o| o.len < whole as u64) {
+            Some("the second copy doesn't reach that far")
+        } else {
+            None
+        };
+        // What comes next says which commit this was the last before.
+        let lost = match after {
+            After::Commit(..) => "",
+            After::Nothing | After::Unknown => ". Commits may be lost",
+        };
         if copy.same == whole {
             if self.tail.is_some() {
                 return Some((Severity::Damage, "has bytes after its trailer".to_owned()));
             }
-            let why = if i == 1 {
-                "the second copy goes on"
-            } else if other.is_none_or(|o| o.len < whole as u64) {
-                "the second copy doesn't reach that far"
-            } else {
+            let Some(why) = beyond else {
                 let what = format!("ends with a write that was cut, after commit {number}");
                 return Some((Severity::Note, what));
-            };
-            // What comes next says which commit this was the last before.
-            let lost = match after {
-                After::Commit(..) => "",
-                After::Nothing | After::Unknown => ". Commits may be lost",
             };
             let what =
                 format!("has bytes after commit {number} that don't verify, and {why}{lost}");
@@ -783,6 +790,10 @@ impl Segment {
         let mut what = format!("{how} at byte {}", copy.same);
         if other.is_some_and(|o| o.same > copy.same) {
             what = format!("{what}; the other copy {good}");
+        }
+        // As much may be lost when the copy is damaged earlier too.
+        if let Some(why) = beyond {
+            what = format!("{what}. It has bytes after commit {number}, and {why}{lost}");
         }
         Some((Severity::Damage, what))
     }
