@@ -52,9 +52,11 @@ The chain starts at the newest checkpoint that verifies, or without any, at segm
 | First | Part of one commit, or of the tail, after the chain's end; the second then ends there |
 | Second | Lacking part or all of the chain's last commit or of the tail, or a segment without commits, or the newest checkpoint |
 
-Everything else is damage. Commits may be lost if the second copy goes on after the chain, if only the first does and the second doesn't reach the chain's end, or if a segment or checkpoint that can't be read, or was passed over, comes after it.
+The tail here is its frame and the trailer after it. Everything else is damage. Commits may be lost if the second copy goes on after the chain, if only the first does and the second doesn't reach the chain's end, or if a segment or checkpoint that can't be read, or was passed over, comes after it.
 
 A commit whose write failed may be whole in the first copy. The next segment then starts with the same number, and settles that it never happened. That can undo one commit, the last of a segment without a tail.
+
+A segment that isn't the newest can show a failed write too, as nothing makes its copies the same before the next one starts (JRN.3). So the table holds for it, with one difference: its last commit may only be missing from the second copy if the next segment undoes it. If the next segment or a checkpoint counts that commit, it was acknowledged or made good, so it was in both copies, and a second copy without it is damaged.
 
 What's missing from the end of both copies can't be seen here. The position the server's journal holds shows it (JRN.11).
 

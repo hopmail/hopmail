@@ -95,10 +95,10 @@ pub struct Account {
 }
 
 impl State {
-    pub fn apply(&mut self, record: &Record) {
+    pub fn apply(&mut self, record: Record) {
         let of = self.0.entry(record.kind).or_default();
-        match &record.value {
-            Some(value) => of.insert(record.key.clone(), value.clone()),
+        match record.value {
+            Some(value) => of.insert(record.key, value),
             None => of.remove(&record.key),
         };
     }

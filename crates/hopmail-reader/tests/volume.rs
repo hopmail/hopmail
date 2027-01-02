@@ -392,6 +392,125 @@ fn a_commit_whose_write_failed_never_happened() {
     assert!(of_alice(&report)[0].contains("doesn't follow commit 2"));
 }
 
+/// Alice's journal with these copies of its first segment, and what follows it in both.
+fn copies(first: &[u8], second: &[u8], rest: &[(&str, &[u8])]) -> Tree {
+    let mut tree = journal(rest);
+    for (copy, file) in [("journal", first), ("journal.2", second)] {
+        tree.insert(
+            format!("{}/{copy}/1.seg", writer::dir(&ALICE)),
+            file.to_vec(),
+        );
+    }
+    tree
+}
+
+/// What's wrong with Alice's journal without a key.
+fn keyless(tree: &Tree) -> Vec<String> {
+    of_alice(&check(tree, None))
+}
+
+#[test]
+fn only_the_chains_last_commit_may_be_in_one_copy() {
+    let start = Head::alice(1, [0; 32], 1).start().commit(&inbox("first"));
+    let (chain, end) = (start.chain, start.bytes.len());
+    let one = start.commit(&inbox("second"));
+    let whole = &one.bytes;
+    let counted = Head::alice(2, one.chain, 3).start();
+    let undoing = Head::alice(2, chain, 2).start();
+    let state = checkpoint(&one, 1, 2, &inbox("second")[0]);
+
+    for cut in [end, end + 1, whole.len() - 1] {
+        // Nothing comes after it: a crash.
+        let (names, report) = mailboxes(&copies(whole, &whole[..cut], &[]));
+        assert_eq!((names, of_alice(&report)), (vec!["second".into()], vec![]));
+        says(&report, "a write was cut");
+
+        // What comes next starts with its number: its write failed.
+        let tree = copies(whole, &whole[..cut], &[("2.seg", &undoing.bytes)]);
+        let (names, report) = mailboxes(&tree);
+        assert_eq!((names, of_alice(&report)), (vec!["first".into()], vec![]));
+
+        // What comes next counts it, so it was in both.
+        for next in [
+            ("2.seg", counted.bytes.as_slice()),
+            ("2.ckp", state.as_slice()),
+        ] {
+            let (names, report) = mailboxes(&copies(whole, &whole[..cut], &[next]));
+            assert_eq!(names, ["second"]);
+            let said = of_alice(&report);
+            assert_eq!(said.len(), 1, "{said:?}");
+            let what = format!("journal.2/1.seg: is cut short at byte {cut}; the other copy has");
+            assert!(said[0].contains(&what), "{said:?}");
+        }
+    }
+}
+
+#[test]
+fn a_tail_that_was_cut_is_no_damage() {
+    let one = Head::alice(1, [0; 32], 1).start().commit(&inbox("first"));
+    let (chain, next, tail) = (one.chain, one.next, one.bytes.len());
+    let one = one.close();
+    let whole = &one.bytes;
+    let two = Head::alice(2, chain, next).start();
+    let after: [&[(&str, &[u8])]; 2] = [&[], &[("2.seg", &two.bytes)]];
+    let trailer = whole.len() - 32;
+    for rest in after {
+        // The first copy's write was cut, in the tail's frame or in the trailer, and the second's
+        // never begun.
+        for cut in [tail + 1, trailer - 1, trailer, trailer + 1, whole.len() - 1] {
+            let tree = copies(&whole[..cut], &whole[..tail], rest);
+            let (names, report) = mailboxes(&tree);
+            assert_eq!(names, ["first"]);
+            assert_eq!(of_alice(&report), [""; 0], "first at {cut}");
+            says(&report, "ends with a write that was cut, after commit 1");
+            assert_eq!(keyless(&tree), [""; 0], "first at {cut}");
+        }
+        // The first is whole, and the second's was cut.
+        for cut in [tail, tail + 1, trailer, whole.len() - 1] {
+            let tree = copies(whole, &whole[..cut], rest);
+            let (_, report) = mailboxes(&tree);
+            assert_eq!(of_alice(&report), [""; 0], "second at {cut}");
+            says(&report, "ends before the first copy: a write was cut");
+            assert_eq!(keyless(&tree), [""; 0], "second at {cut}");
+        }
+
+        // Neither begins before every commit is in both copies.
+        let tree = copies(whole, &whole[..tail - 1], rest);
+        assert_eq!(of_alice(&mailboxes(&tree).1).len(), 1);
+        assert_eq!(keyless(&tree).len(), 1);
+        // The second isn't begun before the first is whole, and then neither has the rest.
+        let tree = copies(&whole[..=trailer], &whole[..trailer], rest);
+        let said = of_alice(&mailboxes(&tree).1);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(!said[0].contains("other copy"), "{said:?}");
+    }
+
+    // A whole copy of a closed segment that says something else was damaged later.
+    let mut bad = whole.clone();
+    bad[trailer + 3] ^= 1;
+    let tree = copies(whole, &bad, after[1]);
+    assert_eq!(of_alice(&mailboxes(&tree).1).len(), 1);
+    assert_eq!(keyless(&tree).len(), 1);
+}
+
+/// A length that's damaged must not fill the memory: what's read ends where the frames do.
+#[test]
+fn a_segment_of_any_length_is_read_as_far_as_it_makes_sense() {
+    let dir = tempfile::tempdir().unwrap();
+    save(&volume().0, dir.path());
+    let path = format!("{}/journal/2.seg", writer::dir(&ALICE));
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.path().join(&path));
+    // Far more than any machine has.
+    file.unwrap().set_len(1 << 42).unwrap();
+    let report = verify(dir.path(), Some(&recovery())).unwrap();
+    assert_eq!(
+        damages(&report),
+        [format!("DAMAGE: {path}: has bytes after its trailer")]
+    );
+}
+
 #[test]
 fn a_segment_out_of_the_chain_is_left_out() {
     let one = Head::alice(1, [0; 32], 1)
@@ -492,6 +611,30 @@ fn the_newest_sound_checkpoint_is_where_reading_starts() {
     let (names, report) = mailboxes(&files(&bad));
     assert_eq!(names, ["second"]);
     assert_ne!(of_alice(&report), [] as [std::string::String; 0]);
+}
+
+#[test]
+fn an_older_checkpoint_is_used_when_the_newest_cannot_be() {
+    let one = Head::alice(1, [0; 32], 1).start();
+    let one = one.commit(&inbox("one")).close();
+    let two = Head::alice(2, one.chain, one.next).start();
+    let two = two.commit(&inbox("two")).close();
+    let older = checkpoint(&one, 1, 2, &inbox("older")[0]);
+    let mut newer = checkpoint(&two, 1, 3, &inbox("newer")[0]);
+    let three = Head::alice(3, two.chain, two.next).start();
+    let read = |newer: &[u8], segments: &[(&str, &[u8])]| {
+        let checkpoints = [("1.ckp", older.as_slice()), ("2.ckp", newer)];
+        mailboxes(&journal(&[checkpoints.as_slice(), segments].concat()))
+    };
+    let (names, report) = read(&newer, &[("3.seg", &three.bytes)]);
+    assert_eq!((names, of_alice(&report)), (vec!["newer".into()], vec![]));
+    newer[500] ^= 1;
+    let segments = [
+        ("2.seg", two.bytes.as_slice()),
+        ("3.seg", three.bytes.as_slice()),
+    ];
+    assert_eq!(read(&newer, &segments).0, ["two"]);
+    assert_eq!(read(&newer, &segments[1..]).0, ["older"]);
 }
 
 #[test]

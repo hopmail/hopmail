@@ -2,15 +2,22 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
-use std::io::ErrorKind;
+use std::fs::File;
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
-use crate::container::{MAX_FILE, Opened, Place, Purpose, open};
+use sha2::{Digest, Sha256};
+
+use crate::container::{MAX_FILE, Opened, Place, Purpose, TRAILER, open};
 use crate::journal::{self, Journal};
 use crate::key::{Key, Keys, unlock};
 use crate::records::{self, Mailbox, Message, Spare};
 use crate::report::Report;
 use crate::{Error, Hash, Id, SERVER, trailers};
+
+/// How much of a file is read at once where all of it isn't needed at once.
+const PIECE: usize = 1 << 16;
 
 /// The volume's files, by their paths from its top.
 pub struct Files {
@@ -52,6 +59,80 @@ pub fn id_of(name: &str) -> Option<Id> {
     (hex::encode(id) == name).then_some(id)
 }
 
+/// An open file, read a piece at a time: its length may be what's damaged, so nothing is made that
+/// large.
+pub struct Stored {
+    file: File,
+    pub len: u64,
+}
+
+impl Stored {
+    /// The `n` bytes from `at` on, or as many as there are.
+    pub fn at(&self, at: u64, n: usize) -> io::Result<Vec<u8>> {
+        let left = self.len.saturating_sub(at);
+        let mut bytes = vec![0; usize::try_from(left).map_or(n, |left| left.min(n))];
+        self.file.read_exact_at(&mut bytes, at)?;
+        Ok(bytes)
+    }
+
+    /// Every byte before `end`, a piece at a time, for as long as `each` wants more.
+    fn pieces(&self, end: u64, mut each: impl FnMut(&[u8]) -> bool) -> io::Result<()> {
+        let mut at = 0;
+        while at < end {
+            let n = usize::try_from(end - at).map_or(PIECE, |left| left.min(PIECE));
+            let piece = self.at(at, n)?;
+            if piece.is_empty() || !each(&piece) {
+                break;
+            }
+            at += piece.len() as u64;
+        }
+        Ok(())
+    }
+
+    /// Whether it ends with the SHA-256 of what's before it.
+    pub fn trailer(&self) -> io::Result<bool> {
+        let Some(end) = self.len.checked_sub(TRAILER as u64) else {
+            return Ok(false);
+        };
+        let mut hash = Sha256::new();
+        self.pieces(end, |piece| {
+            hash.update(piece);
+            true
+        })?;
+        Ok(self.at(end, TRAILER)? == hash.finalize().as_slice())
+    }
+
+    /// How many bytes it has in common with `bytes` from the start.
+    pub fn common(&self, bytes: &[u8]) -> io::Result<usize> {
+        let mut same = 0;
+        self.pieces(bytes.len() as u64, |piece| {
+            let pairs = piece.iter().zip(&bytes[same..]);
+            let n = pairs.take_while(|(a, b)| a == b).count();
+            same += n;
+            n == piece.len()
+        })?;
+        Ok(same)
+    }
+
+    /// Whether it starts with the whole of `other`.
+    pub fn starts_with(&self, other: &Self) -> io::Result<bool> {
+        if other.len > self.len {
+            return Ok(false);
+        }
+        let (mut at, mut failed) = (0, None);
+        let mut same = true;
+        other.pieces(other.len, |piece| {
+            match self.at(at, piece.len()) {
+                Ok(bytes) => same = bytes == piece,
+                Err(e) => failed = Some(e),
+            }
+            at += piece.len() as u64;
+            same && failed.is_none()
+        })?;
+        failed.map_or(Ok(same), Err)
+    }
+}
+
 impl Files {
     pub fn open(root: &Path) -> Result<Self, Error> {
         std::fs::read_dir(root).map_err(Error::Volume)?;
@@ -68,24 +149,37 @@ impl Files {
         self.root.join(path).is_dir()
     }
 
-    /// The whole of a file that should be there.
+    /// The whole of a container that should be there.
     pub fn read(&self, path: &str, report: &mut Report) -> Option<Vec<u8>> {
+        let file = self.stored(path, MAX_FILE, report)?;
+        match file.at(0, usize::try_from(file.len).unwrap_or(usize::MAX)) {
+            Ok(bytes) => Some(bytes),
+            Err(e) => {
+                report.damage(path, format!("can't be read: {e}"));
+                None
+            }
+        }
+    }
+
+    /// A file that should be there, and has `max` bytes at most.
+    pub fn stored(&self, path: &str, max: u64, report: &mut Report) -> Option<Stored> {
         let full = self.root.join(path);
-        let read = std::fs::metadata(&full).and_then(|meta| {
+        let opened = std::fs::metadata(&full).and_then(|meta| {
             // A pipe or a device would be waited on for ever.
             if !meta.is_file() {
-                return Err(std::io::Error::other("it isn't a file"));
+                return Err(io::Error::other("it isn't a file"));
             }
-            let journal = Path::new(path).extension().is_some_and(|e| e == "seg");
-            if meta.len() > MAX_FILE && !journal {
-                return Err(std::io::Error::other("it's larger than any file may be"));
+            let file = File::open(&full)?;
+            let len = file.metadata()?.len();
+            if len > max {
+                return Err(io::Error::other("it's larger than any such file may be"));
             }
-            std::fs::read(&full)
+            Ok(Stored { file, len })
         });
-        match read {
-            Ok(bytes) => {
+        match opened {
+            Ok(file) => {
                 report.files += 1;
-                Some(bytes)
+                Some(file)
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 report.damage(path, "is missing");
@@ -100,7 +194,7 @@ impl Files {
 
     /// The names in a directory that should be there, in order.
     pub fn list(&self, path: &str, report: &mut Report) -> Vec<String> {
-        let list = || -> std::io::Result<Vec<String>> {
+        let list = || -> io::Result<Vec<String>> {
             let mut names = Vec::new();
             for entry in std::fs::read_dir(self.root.join(path))? {
                 names.push(entry?.file_name().to_string_lossy().into_owned());
@@ -276,7 +370,8 @@ pub fn walk<S: Sink>(
             report.damage(&dir, "is missing");
             continue;
         }
-        let journal = journal::read(files, &dir, *id, keys, report);
+        let seen = positions.get(id).map(|(commit, _)| *commit);
+        let journal = journal::read(files, &dir, *id, keys, seen, report);
         journal.state.check(&place, report);
         if *id == SERVER {
             known = journal.state.accounts(&place, report);
@@ -306,7 +401,7 @@ fn position(journal: &Journal, commit: u64, chain: &Hash, place: &str, report: &
                 journal.last
             ),
         );
-    } else if journal.chain.get(&commit).is_some_and(|c| c != chain) {
+    } else if journal.seen.is_some_and(|c| c != *chain) {
         report.damage(
             place,
             format!("has another commit {commit} than the server's journal has seen"),

@@ -1,9 +1,11 @@
 //! What can be checked without any key (BAK.4).
 
-use crate::container::{HEADER, TRAILER, trailer};
-use crate::journal::looks_closed;
-use crate::report::Report;
-use crate::volume::{Files, Name};
+use std::io;
+
+use crate::container::{HEADER, MAX_FILE};
+use crate::journal::last_frame;
+use crate::report::{Report, Severity};
+use crate::volume::{Files, Name, Stored};
 
 /// Both copies of a file that's closed.
 pub fn pair(files: &Files, name: &str, report: &mut Report) {
@@ -12,12 +14,15 @@ pub fn pair(files: &Files, name: &str, report: &mut Report) {
     }
 }
 
-fn closed(files: &Files, path: &str, report: &mut Report) -> Option<Vec<u8>> {
-    let bytes = files.read(path, report)?;
-    if !trailer(&bytes) {
-        report.damage(path, "doesn't match its trailer");
+fn closed(files: &Files, path: &str, report: &mut Report) {
+    let Some(file) = files.stored(path, MAX_FILE, report) else {
+        return;
+    };
+    match file.trailer() {
+        Ok(true) => {}
+        Ok(false) => report.damage(path, "doesn't match its trailer"),
+        Err(e) => report.damage(path, format!("can't be read: {e}")),
     }
-    Some(bytes)
 }
 
 /// Every object and journal of every account.
@@ -55,9 +60,16 @@ pub fn accounts(files: &Files, report: &mut Report) {
                     }
                 }
                 Name::Segment(n) => {
-                    let bytes =
-                        [0, 1].map(|i| there[i].then(|| files.read(&copies[i], report)).flatten());
-                    segments(&copies, &bytes, Some(n) == newest, report);
+                    let both = [0, 1].map(|i| {
+                        if there[i] {
+                            one_copy(files, &copies[i], report)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Err(e) = segments(&copies, &both, Some(n) == newest, report) {
+                        report.damage(&copies[0], format!("can't be compared: {e}"));
+                    }
                 }
                 Name::Temporary => {
                     report.note(
@@ -78,47 +90,72 @@ pub fn accounts(files: &Files, report: &mut Report) {
     }
 }
 
-/// A segment without a trailer is open, or was cut by a crash.
-fn segments(paths: &[String; 2], copies: &[Option<Vec<u8>>; 2], newest: bool, report: &mut Report) {
-    let good = copies.each_ref().map(|c| c.as_deref().is_some_and(trailer));
-    for (i, copy) in copies.iter().enumerate() {
-        let Some(copy) = copy else {
-            continue;
-        };
-        if good[i] {
-            continue;
+/// One copy of a segment, and whether its trailer vouches for it.
+fn one_copy(files: &Files, path: &str, report: &mut Report) -> Option<(Stored, bool)> {
+    let file = files.stored(path, u64::MAX, report)?;
+    match file.trailer() {
+        Ok(good) => Some((file, good)),
+        Err(e) => {
+            report.damage(path, format!("can't be read: {e}"));
+            None
         }
-        let path = &paths[i];
-        let other = copies[1 - i].as_deref();
-        let begins = |long: &[u8]| {
-            let long = long.get(..long.len() - TRAILER).unwrap_or(long);
-            long.starts_with(copy)
+    }
+}
+
+/// A segment without a trailer is open, or was cut by a crash or a failed write.
+fn segments(
+    paths: &[String; 2],
+    copies: &[Option<(Stored, bool)>; 2],
+    newest: bool,
+    report: &mut Report,
+) -> io::Result<()> {
+    for (i, copy) in copies.iter().enumerate() {
+        let Some((copy, false)) = copy else {
+            continue;
         };
-        if copy.len() < HEADER {
+        let path = &paths[i];
+        let vouched = copies[1 - i].as_ref().filter(|(_, good)| *good);
+        let other = copies[1 - i].as_ref().map(|(other, _)| other);
+        let (last, looks_closed) = last_frame(copy);
+        if copy.len < HEADER as u64 {
             report.damage(path, "is shorter than any journal segment");
-        } else if good[1 - i] {
-            // Only the second copy, and only the newest segment, can be behind by a crash.
-            if i == 1 && newest && other.is_some_and(begins) {
+        } else if let Some((other, _)) = vouched {
+            // A tail is only written once both copies have every commit, and then to the first copy
+            // first. So the second may lack some of it, and nothing else.
+            let (tail, _) = last_frame(other);
+            if i == 1 && copy.len >= tail && other.starts_with(copy)? {
                 report.note(path, "ends before the first copy: a write was cut");
             } else {
                 report.damage(path, "has no good trailer, and the other copy has");
             }
-        } else if looks_closed(copy) {
-            report.damage(path, "doesn't match its trailer");
-        } else {
-            report.note(path, "has no trailer: it's open, or a crash cut it");
-            if i == 1 && other.is_some_and(|o| o != copy && !o.starts_with(copy)) {
-                let what = "differs from the first copy, which takes the key to judge";
-                report.add(
-                    if newest {
-                        crate::Severity::Note
-                    } else {
-                        crate::Severity::Damage
-                    },
-                    path.clone(),
-                    what.to_owned(),
-                );
+        } else if looks_closed {
+            let second = other.filter(|o| i == 0 && o.len == last);
+            if second.map_or(Ok(false), |o| copy.starts_with(o))? {
+                report.note(path, "ends with a write that was cut, in its trailer");
+            } else {
+                report.damage(path, "doesn't match its trailer");
             }
+        } else {
+            report.note(path, "has no trailer: it's open, or a write was cut");
+            let Some(first) = other.filter(|_| i == 1) else {
+                continue;
+            };
+            let begins = first.starts_with(copy)?;
+            if begins && (newest || first.len == copy.len) {
+                continue;
+            }
+            // What both have may end in the first copy's cut write. Where the second goes another
+            // way in an older segment, no write explains it.
+            let (severity, what) = if begins {
+                (Severity::Note, "ends before the first copy")
+            } else if newest {
+                (Severity::Note, "differs from the first copy")
+            } else {
+                (Severity::Damage, "differs from the first copy")
+            };
+            let what = format!("{what}, which takes the key to judge");
+            report.add(severity, path.clone(), what);
         }
     }
+    Ok(())
 }
