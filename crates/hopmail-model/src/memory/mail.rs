@@ -625,12 +625,16 @@ impl Account {
         }
         let commit = log.commit;
         next.log.push(log);
-        // An object goes with the last message it was the bytes of.
+        // A delivered object goes with the last message it was the bytes of. An uploaded one stays:
+        // it's promised for a day, and nothing here lives that long.
         let objects = |mail: &MailState| -> BTreeSet<_> {
             mail.messages.values().map(|m| m.message.object).collect()
         };
+        let uploaded: BTreeSet<_> = self.uploads.values().map(|info| info.id).collect();
         for gone in objects(&self.mail).difference(&objects(&next)) {
-            self.objects.remove(gone);
+            if !uploaded.contains(gone) {
+                self.objects.remove(gone);
+            }
         }
         self.mail = next;
         self.commit.send_replace(commit);

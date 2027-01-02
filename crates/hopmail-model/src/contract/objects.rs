@@ -62,6 +62,29 @@ pub async fn an_upload_retried_is_the_same_object(store: Arc<dyn Store>) {
     assert_ne!(other.id, first.id, "never deduplicated (STO.7)");
 }
 
+/// An upload is kept for a day, whatever becomes of a message made from it meanwhile.
+pub async fn an_upload_outlives_its_message(store: Arc<dyn Store>) {
+    let desk = Desk::new(store).await;
+    let objects = desk.session.objects();
+    let id = WriteId::random();
+    let bytes = crate::Plaintext::from(message(&["Subject: hi"], "hi"));
+    let upload = objects.upload(id, bytes.clone()).await.unwrap();
+    let drafts = desk.role(Role::Drafts).await;
+    for _ in 0..2 {
+        let add = MailChange::AddMessage(NewMessage::new(upload.id, drafts));
+        let message = desk.changed_message(add).await.id;
+        let gone = desk.change(MailChange::RemoveMessage {
+            message,
+            unchanged_since: None,
+        });
+        gone.await.unwrap();
+        let retried = objects.upload(id, bytes.clone()).await;
+        assert_eq!(retried, Ok(upload.clone()));
+        let read = objects.read(upload.id, ByteRange::WHOLE).await;
+        assert_eq!(read, Ok(bytes.clone()));
+    }
+}
+
 /// ARC.11, PWD.5.
 pub async fn objects_are_their_own_accounts(store: Arc<dyn Store>) {
     let desk = Desk::new(store).await;

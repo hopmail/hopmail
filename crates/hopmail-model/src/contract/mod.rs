@@ -110,6 +110,7 @@ macro_rules! contract_tests {
                 an_object_is_read_whole_or_in_part,
                 an_upload_is_no_message_until_it_is_added,
                 an_upload_retried_is_the_same_object,
+                an_upload_outlives_its_message,
                 objects_are_their_own_accounts,
                 an_object_tells_what_it_is_in,
             ]
