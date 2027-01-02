@@ -496,6 +496,57 @@ fn only_the_chains_last_commit_may_be_in_one_copy() {
 }
 
 #[test]
+fn bytes_after_the_chain_may_be_a_loss_wherever_else_their_copy_is_damaged() {
+    let one = Head::alice(1, [0; 32], 1).start();
+    let head = one.bytes.len();
+    let one = one.commit(&inbox("first"));
+    let (first, chain) = (one.bytes.len(), one.chain);
+    let one = one.commit(&inbox("second"));
+    let second = one.bytes.len();
+    let whole = one.commit(&inbox("third")).bytes;
+    let bad = |places: [usize; 2]| {
+        let mut bytes = whole.clone();
+        for at in places {
+            bytes[at] ^= 1;
+        }
+        bytes
+    };
+    let losses = |tree: &Tree| {
+        let (names, report) = mailboxes(tree);
+        let mut said = of_alice(&report);
+        said.retain(|f| f.contains("Commits may be lost"));
+        (names, said)
+    };
+
+    // The second copy goes on, and its header is damaged too.
+    let goes_on = bad([0, first + 20]);
+    let (names, said) = losses(&copies(&whole[..first], &goes_on, &[]));
+    assert_eq!((names, said.len()), (vec!["first".into()], 1), "{said:?}");
+    let what = "journal.2/1.seg: is damaged at byte 0; the other copy is good there. It has bytes \
+                after commit 1, and the second copy goes on. Commits may be lost";
+    assert!(said[0].contains(what), "{said:?}");
+
+    // The first goes on, and the second ends before the chain does.
+    let damaged = bad([head + 20, second + 20]);
+    let (names, said) = losses(&copies(&damaged, &whole[..first + 50], &[]));
+    assert_eq!((names, said.len()), (vec!["second".into()], 1), "{said:?}");
+    let what = "the other copy is good there. It has bytes after commit 2, and the second copy \
+                doesn't reach that far. Commits may be lost";
+    assert!(said[0].contains("journal/1.seg: is damaged"), "{said:?}");
+    assert!(said[0].contains(what), "{said:?}");
+
+    // The second ends where the chain does: a write that was cut.
+    let (names, said) = losses(&copies(&damaged, &whole[..second], &[]));
+    assert_eq!((names, said), (vec!["second".into()], vec![]));
+
+    // What comes next says that the chain ended there.
+    let two = Head::alice(2, chain, 2).start();
+    let tree = copies(&whole[..first], &goes_on, &[("2.seg", &two.bytes)]);
+    let (names, said) = losses(&tree);
+    assert_eq!((names, said), (vec!["first".into()], vec![]));
+}
+
+#[test]
 fn a_tail_that_was_cut_is_no_damage() {
     let one = Head::alice(1, [0; 32], 1).start().commit(&inbox("first"));
     let (chain, next, tail) = (one.chain, one.next, one.bytes.len());
