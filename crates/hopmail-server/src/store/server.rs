@@ -16,7 +16,7 @@ use crate::wire::{self, Service, Stream, WireError, encode};
 const SESSIONS: usize = 1 << 16;
 
 /// Sessions of one account that one peer may have open: a few devices with a few connections each.
-/// One that loops doesn't take everybody's connections.
+/// One that loops doesn't take everybody's connections. `docs/mail/access.md` publishes it.
 const PER_ACCOUNT: usize = 32;
 
 /// The longest answer but for an object's bytes and what's short: a list of everything.

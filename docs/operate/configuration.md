@@ -49,7 +49,7 @@ hopmail-server has no `sandbox` table: its roles are always [confined](../archit
 | `service_ca` | required for `lmtp` | The CAs of the certificates LMTP peers present |
 | `control` | `/run/hopmail/server.sock` | The socket of the administrator's commands. Only the server's own user can open it |
 | `max_message_size` | `50MiB` | `1MiB` to `1GiB`, in and out |
-| `max_connections` | `1024` | Open at once, for each front end |
+| `max_connections` | `1024` | Open at once, for each front end. One account may have [32 sessions](../mail/access.md#limits) of its own at each. A connection whose client vanished is closed within 7 minutes; behind an ingress, noticing that is the ingress's part |
 | `imap.listen` | `[::]:993` | |
 | `jmap.listen` | `[::]:443` | |
 | `lmtp.listen` | `[::]:24` | |
