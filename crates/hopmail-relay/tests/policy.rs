@@ -804,6 +804,19 @@ async fn inb_15_a_dmarc_failure_is_refused_only_when_nothing_authenticates() {
         // The setting is about refusing only.
         ("reject, off", OFF, failed(theirs, "reject"), "250", true),
         ("ours, off", OFF, failed(ours, "none"), "250", true),
+        // A From that is refused whatever DNS says isn't put off.
+        (
+            "unread, two From lines",
+            "",
+            Offline {
+                dmarc_unsure: Some(theirs.into()),
+                dmarc_unread: true,
+                from_lines_differ: true,
+                ..Offline::default()
+            },
+            "550 5.7.1",
+            false,
+        ),
     ] {
         let q = start(config, verify).await;
         let mut c = Client::connect(&q).await;
@@ -853,6 +866,178 @@ async fn inb_15_list_mail_under_reject_is_marked_as_junk() {
     assert!(meta.junk);
     let results = &meta.authentication_results;
     assert!(results.contains("dmarc=fail"), "{results}");
+}
+
+/// NET.15 with the real checks: DNS fails for the author domain's own records. The sender is asked
+/// to come back only if nothing authenticates and the answer would change what happens.
+#[cfg(feature = "fuzzing")]
+#[tokio::test]
+async fn net_15_dns_failing_for_the_author_domain_defers_only_what_it_decides() {
+    const OFF: &str = "[relay.auth]\nenforce_dmarc_reject = false\n[relay.limits]";
+    const AUTHOR: &str = "shop.test";
+    const POLICY: &str = "_dmarc.shop.test";
+    const KEY: &str = "s._domainkey.shop.test";
+    const LIST: &str = "list.example";
+    for (case, config, author, sender, policy, failing, code, junk) in [
+        (
+            "SPF, reject",
+            "",
+            AUTHOR,
+            AUTHOR,
+            "reject",
+            AUTHOR,
+            "451 4.4.3",
+            false,
+        ),
+        (
+            "SPF, quarantine",
+            "",
+            AUTHOR,
+            AUTHOR,
+            "quarantine",
+            AUTHOR,
+            "451 4.4.3",
+            false,
+        ),
+        (
+            "SPF, none",
+            "",
+            AUTHOR,
+            AUTHOR,
+            "none",
+            AUTHOR,
+            "250",
+            false,
+        ),
+        (
+            "SPF, no record",
+            "",
+            AUTHOR,
+            AUTHOR,
+            "",
+            AUTHOR,
+            "250",
+            false,
+        ),
+        (
+            "SPF, off", OFF, AUTHOR, AUTHOR, "reject", AUTHOR, "250", true,
+        ),
+        (
+            "key, reject",
+            "",
+            AUTHOR,
+            "other.example",
+            "reject",
+            KEY,
+            "451 4.4.3",
+            false,
+        ),
+        (
+            "key, none",
+            "",
+            AUTHOR,
+            "other.example",
+            "none",
+            KEY,
+            "250",
+            false,
+        ),
+        (
+            "key, list passes",
+            "",
+            AUTHOR,
+            LIST,
+            "reject",
+            KEY,
+            "250",
+            true,
+        ),
+        (
+            "key, list passes, none",
+            "",
+            AUTHOR,
+            LIST,
+            "none",
+            KEY,
+            "250",
+            false,
+        ),
+        (
+            "policy",
+            "",
+            AUTHOR,
+            "other.example",
+            "",
+            POLICY,
+            "451 4.4.3",
+            false,
+        ),
+        (
+            "policy, list passes",
+            "",
+            AUTHOR,
+            LIST,
+            "",
+            POLICY,
+            "250",
+            false,
+        ),
+        (
+            "policy, off",
+            OFF,
+            AUTHOR,
+            "other.example",
+            "",
+            POLICY,
+            "250",
+            false,
+        ),
+        (
+            "ours, SPF, none",
+            "",
+            "example.org",
+            "example.org",
+            "none",
+            "example.org",
+            "451 4.4.3",
+            false,
+        ),
+        (
+            "ours, policy, list passes",
+            "",
+            "example.org",
+            LIST,
+            "",
+            "_dmarc.example.org",
+            "250",
+            true,
+        ),
+    ] {
+        let name = format!("_dmarc.{author}");
+        let record = format!("v=DMARC1; p={policy}");
+        let mut records = vec![(LIST, "v=spf1 ip4:127.0.0.1 -all")];
+        if !policy.is_empty() {
+            records.push((&name, &record));
+        }
+        let dns = hopmail_relay::auth::Dns::fixed("mx.example.org", &records)
+            .with_txt_failing(&[failing]);
+        let q = start(config, dns).await;
+        let message = format!(
+            "DKIM-Signature: v=1; a=ed25519-sha256; c=relaxed/relaxed; d={author}; s=s; h=from;\r\n \
+             bh=2jUSOH9NhtVGCQWNr9BrIAPreKQjO6Sn7XIkfJVOzv8=; b=AAAA\r\n\
+             From: <joe@{author}>\r\nSubject: x\r\n\r\nHi.\r\n\r\n\
+             We lost the game.  Are you hungry yet?\r\n\r\nJoe.\r\n"
+        );
+        let mut c = Client::connect(&q).await;
+        let from = format!("bounce@{sender}");
+        let r = c.send(&from, "shop@example.org", message.as_bytes()).await;
+        assert!(r.starts_with(code), "{case}: {r}");
+        if code == "250" {
+            assert_eq!(spooled(&q).meta.junk, junk, "{case}");
+        } else {
+            assert_eq!(q.spool.usage().messages, 0, "{case}");
+        }
+    }
 }
 
 #[tokio::test]

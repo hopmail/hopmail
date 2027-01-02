@@ -595,7 +595,8 @@ pub struct AuthConfig {
     /// or `quad9`.
     pub resolver: String,
     /// Refuse (550) mail that fails DMARC under `p=reject`, or for one of `relay.domains`, when
-    /// nothing in it authenticates: no SPF or DKIM pass for any domain. Off, it is accepted and
+    /// nothing in it authenticates: no SPF or DKIM pass for any domain. Put it off (451) when DNS
+    /// fails where its answer decides that. Off, neither happens, and such mail is accepted and
     /// delivered as junk, like other failures under `reject` or `quarantine`.
     pub enforce_dmarc_reject: bool,
     /// Refuse (550) mail whose From doesn't name exactly one valid author domain, or that mail

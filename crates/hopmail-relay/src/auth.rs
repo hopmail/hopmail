@@ -65,9 +65,13 @@ pub struct Verdict {
     pub out_of_time: bool,
     /// The author domain DMARC failed for, whatever its policy; in ASCII, lowercase.
     pub dmarc_failed: Option<String>,
-    /// DMARC failed under `p=reject`.
+    /// The author domain DMARC has no result for because DNS failed; in ASCII, lowercase.
+    pub dmarc_unsure: Option<String>,
+    /// DNS failed for the DMARC policy itself, so nobody knows whether there is one.
+    pub dmarc_unread: bool,
+    /// DMARC failed, or DNS failed for its result, under `p=reject`.
     pub dmarc_reject: bool,
-    /// DMARC failed under `p=quarantine`.
+    /// DMARC failed, or DNS failed for its result, under `p=quarantine`.
     pub dmarc_quarantine: bool,
     /// From doesn't name exactly one valid author domain, as RFC 9989 needs. A bounce whose From is
     /// only a name is let through: refused, it would be lost for good.
@@ -374,6 +378,16 @@ impl Dns {
     pub fn with_ptr(mut self, ptr: &[(IpAddr, &str)]) -> Self {
         if let Some(r) = self.records.as_mut().and_then(Arc::get_mut) {
             r.add_ptr(ptr);
+        }
+        self
+    }
+
+    /// Makes DNS fail for the TXT records of these names in [`Dns::fixed`].
+    #[cfg(feature = "fuzzing")]
+    #[must_use]
+    pub fn with_txt_failing(mut self, names: &[&str]) -> Self {
+        if let Some(r) = self.records.as_mut().and_then(Arc::get_mut) {
+            r.fail_txt(names);
         }
         self
     }
@@ -770,7 +784,8 @@ impl Dns {
         results.push(("arc", arc_name(arc.result())));
         results.push(("iprev", iprev_name(&iprev.result)));
         let failed = matches!(dmarc.result(), DmarcResult::Fail(_));
-        let failed_under = |policy| failed && dmarc.policy() == policy;
+        let unsure = matches!(dmarc.result(), DmarcResult::TempError(_));
+        let unproven_under = |policy| (failed || unsure) && dmarc.policy() == policy;
         let judged: Vec<&[u8]> = msg
             .headers()
             .iter()
@@ -791,8 +806,10 @@ impl Dns {
             dkim_unsure,
             out_of_time: false,
             dmarc_failed: failed.then(|| dmarc.domain().to_owned()),
-            dmarc_reject: failed_under(Policy::Reject),
-            dmarc_quarantine: failed_under(Policy::Quarantine),
+            dmarc_unsure: unsure.then(|| dmarc.domain().to_owned()),
+            dmarc_unread: unsure && dmarc.record().is_none(),
+            dmarc_reject: unproven_under(Policy::Reject),
+            dmarc_quarantine: unproven_under(Policy::Quarantine),
             from_unusable,
             from_lines_differ,
             header,
@@ -842,6 +859,10 @@ pub struct Offline {
     pub takes_no_mail: Option<Result<bool, String>>,
     /// The author domain to report a DMARC failure for.
     pub dmarc_failed: Option<String>,
+    /// The author domain to report no DMARC result for, for want of DNS.
+    pub dmarc_unsure: Option<String>,
+    /// Report that DNS failed for the DMARC policy itself.
+    pub dmarc_unread: bool,
     /// Report a DMARC reject.
     pub dmarc_reject: bool,
     /// Report a DMARC quarantine.
@@ -890,6 +911,8 @@ impl Verify for Offline {
             dkim_unsure: self.dkim_unsure.clone(),
             out_of_time: self.out_of_time,
             dmarc_failed: self.dmarc_failed.clone(),
+            dmarc_unsure: self.dmarc_unsure.clone(),
+            dmarc_unread: self.dmarc_unread,
             dmarc_reject: self.dmarc_reject,
             dmarc_quarantine: self.dmarc_quarantine,
             from_unusable: self.from_unusable,
@@ -912,7 +935,7 @@ impl Verify for Offline {
 #[cfg(feature = "fuzzing")]
 mod fixed {
     use std::borrow::Borrow;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::hash::Hash;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -924,8 +947,8 @@ mod fixed {
         code: ResponseCode::NXDomain,
     };
 
-    /// The fixed TXT records; a name they don't hold is NXDOMAIN.
-    pub struct Txt(HashMap<Box<str>, TxtRecord>);
+    /// The fixed TXT records, and the names DNS fails for; any other name is NXDOMAIN.
+    pub struct Txt(HashMap<Box<str>, TxtRecord>, HashSet<Box<str>>);
 
     impl ResolverCache<Box<str>, TxtRecord> for Txt {
         fn get<Q>(&self, name: &Q) -> Option<TxtRecord>
@@ -933,6 +956,10 @@ mod fixed {
             Box<str>: Borrow<Q>,
             Q: Hash + Eq + ?Sized,
         {
+            // Left to the resolver, which has no name servers and so fails.
+            if self.1.contains(name) {
+                return None;
+            }
             Some(
                 self.0
                     .get(name)
@@ -1011,12 +1038,16 @@ mod fixed {
                 })
                 .collect();
             Self {
-                txt: Txt(txt),
+                txt: Txt(txt, HashSet::new()),
                 mx: Set(HashMap::new()),
                 ipv4: Set(HashMap::new()),
                 ipv6: Set(HashMap::new()),
                 ptr: Set(HashMap::new()),
             }
+        }
+
+        pub fn fail_txt(&mut self, names: &[&str]) {
+            self.txt.1.extend(names.iter().map(|name| fqdn(name)));
         }
 
         pub fn add_mx(&mut self, records: &[(&str, u16, &str)]) {
