@@ -38,9 +38,9 @@ impl MailState {
             return Ok(all);
         }
         // Of the commits that touched anything, as many as fit, and one at least.
-        let after = since.commit.next()..;
-        let touched = self.touched.range(after.clone()).map(|(c, _)| *c);
-        let removed = self.removals.range(after).map(|(c, _)| *c);
+        let after = since.commit.next();
+        let touched = self.touched.range(after..).map(|(c, _)| *c);
+        let removed = self.removals.range((after, 0)..).map(|((c, _), _)| *c);
         let commits: BTreeSet<_> = touched.chain(removed).collect();
         let commits: Vec<_> = commits.into_iter().collect();
         let Some(first) = commits.first() else {
@@ -93,7 +93,8 @@ impl MailState {
             mailboxes.extend(&touched.mailboxes);
             counts.extend(&touched.counts);
         }
-        for (commit, removal) in self.removals.range(range.clone()) {
+        let removals = (since.next(), 0)..=(to, u32::MAX);
+        for ((commit, _), removal) in self.removals.range(removals) {
             for (id, _, thread) in &removal.messages {
                 messages.insert(*id);
                 threads.insert(*thread);

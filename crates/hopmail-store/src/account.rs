@@ -107,6 +107,12 @@ impl Account {
         }
     }
 
+    /// Its objects, for tests that look closer.
+    #[cfg(test)]
+    pub fn files(&self) -> &Files {
+        &self.files
+    }
+
     pub fn id(&self) -> AccountId {
         self.id
     }
@@ -258,7 +264,7 @@ impl Account {
     ) -> Result<Written> {
         self.ledger.commit(now, Some(write.id), |state, next| {
             if let Some(first) = state.answered(write.id) {
-                return Ok((Vec::new(), first.clone()));
+                return Ok((Vec::new(), first));
             }
             if write.if_state.is_some_and(|wanted| wanted != state.now()) {
                 return Err(Error::Stale);
@@ -272,11 +278,7 @@ impl Account {
             };
             if !changes.is_empty() {
                 written.state.commit = next;
-                let seen = Seen {
-                    at: now,
-                    answer: Some(Arc::new(written.clone())),
-                };
-                changes.push(Change::Seen(SeenKey::Write(write.id), Some(seen)));
+                changes.extend(Seen::answered(write.id, now, &written));
             }
             Ok((changes, written))
         })

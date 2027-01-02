@@ -45,7 +45,8 @@ pub(crate) struct MailState {
     letters: BTreeMap<MessageId, Arc<Letter>>,
     loose: BTreeMap<ObjectId, Loose>,
     seen: BTreeMap<SeenKey, Seen>,
-    pub(super) removals: BTreeMap<Commit, Removal>,
+    /// By commit and part.
+    pub(super) removals: BTreeMap<(Commit, u32), Removal>,
     /// The highest `UIDVALIDITY` there was.
     pub(super) validity: u32,
 
@@ -271,8 +272,17 @@ impl MailState {
     }
 
     /// What an earlier write with this id was answered.
-    pub fn answered(&self, write: WriteId) -> Option<&Written> {
-        self.seen.get(&SeenKey::Write(write))?.answer.as_deref()
+    pub fn answered(&self, write: WriteId) -> Option<Written> {
+        let parts = SeenKey::Write(write, 0)..=SeenKey::Write(write, u32::MAX);
+        let mut parts = self
+            .seen
+            .range(parts)
+            .filter_map(|(_, s)| s.answer.as_deref());
+        let mut all = parts.next()?.clone();
+        for part in parts {
+            all.answers.extend_from_slice(&part.answers);
+        }
+        Some(all)
     }
 
     /// Every object that has a file, or may still have one: whether it has to, and its id.
@@ -308,7 +318,7 @@ impl MailState {
     pub fn forget(&mut self, now: Time) {
         self.seen.retain(|key, seen| {
             let long = match key {
-                SeenKey::Write(_) => time::WRITE,
+                SeenKey::Write(..) => time::WRITE,
                 SeenKey::Delivery(_) => time::DELIVERY,
             };
             !passed(seen.at, long, now)
@@ -316,7 +326,9 @@ impl MailState {
         let old = |at: Time| passed(at, time::TOMBSTONE, now);
         let removed = self.removals.iter().filter(|(_, r)| old(r.at));
         let touched = self.touched.iter().filter(|(_, t)| t.at.is_some_and(old));
-        let last = removed.map(|(c, _)| *c).chain(touched.map(|(c, _)| *c));
+        let last = removed
+            .map(|((c, _), _)| *c)
+            .chain(touched.map(|(c, _)| *c));
         // A checkpoint has to be complete from its own commit on, at least.
         let Some(last) = last.max().filter(|c| *c > self.forgotten) else {
             return;
@@ -324,7 +336,7 @@ impl MailState {
         let last = last.min(Commit(self.commit.0.saturating_sub(1)));
         self.forgotten = last;
         self.touched = self.touched.split_off(&last.next());
-        let kept = self.removals.split_off(&last.next());
+        let kept = self.removals.split_off(&(last.next(), 0));
         for removal in std::mem::replace(&mut self.removals, kept).values() {
             for (id, _, thread) in &removal.messages {
                 self.gone.remove(&id.to_bytes());
@@ -412,7 +424,7 @@ impl MailState {
                     self.loose.insert(id, loose);
                 }
             }
-            Change::Removal(commit, Some(removal)) => {
+            Change::Removal((commit, part), Some(removal)) => {
                 let gone = |made, thread| Gone {
                     made,
                     removed: commit,
@@ -427,10 +439,10 @@ impl MailState {
                     self.gone.insert(id.to_bytes(), gone(made, None));
                     self.validity = self.validity.max(validity.0.get());
                 }
-                self.removals.insert(commit, removal);
+                self.removals.insert((commit, part), removal);
             }
-            Change::Removal(commit, None) => {
-                self.removals.remove(&commit);
+            Change::Removal(key, None) => {
+                self.removals.remove(&key);
             }
         }
     }
@@ -544,8 +556,8 @@ impl ledger::State for MailState {
         let seen = seen.map(|(key, s)| Change::Seen(*key, Some(s.clone())));
         let loose = self.loose.iter();
         let loose = loose.map(|(id, l)| Change::Loose(*id, Some(*l)));
-        let removals = self.removals.iter().flat_map(|(commit, removal)| {
-            let whole = Change::Removal(*commit, Some(removal.clone()));
+        let removals = self.removals.iter().flat_map(|(key, removal)| {
+            let whole = Change::Removal(*key, Some(removal.clone()));
             tombstones(removal).chain([whole])
         });
         let all = removals.chain(folders).chain(letters).chain(seen);

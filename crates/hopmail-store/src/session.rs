@@ -298,7 +298,7 @@ impl Mail for AccountSession {
 
     async fn write(&self, write: &MailWrite) -> Result<Written> {
         if let Some(first) = self.account()?.ledger().state().answered(write.id) {
-            return Ok(first.clone());
+            return Ok(first);
         }
         // Reading and parsing take a while, so they're done before anything is locked.
         let mut new = BTreeMap::new();

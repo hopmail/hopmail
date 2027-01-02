@@ -98,17 +98,19 @@ Fields are numbered in the value's map. One with a `?` may be missing; any other
 | 6 | Own view of a shared one | collection id | Colour, visibility, alarms |
 | 7 | Scheduling | hash of UID and party | Last sequence and time, sent and received |
 | 8 · 9 · 10 | Identity · outbox entry · Sieve script | id | |
-| 11 | Seen | write id, or hash of a delivery | 0 when, ?1 `[commit, answers]` to a write |
+| 11 | Seen | write id ‖ part, or hash of a delivery | 0 when, ?1 `[commit, answers]` to a write |
 | 12 | Volume | empty | 0 incarnation, 1 term of the latest holder |
 | 13 | [Hidden birthday](../calendar/generated.md#hiding-one) | card's UID | That this person hides it |
 | 14 | Object no message needs | id | 0 commitment, 1 size, 2 protocol, ?3 `[when, write id]` of its upload, ?4 since when nothing can use it |
-| 15 | Removal | commit, 8 bytes big-endian | 0 when, 1 messages: `[id, commit that made it, thread]` each, 2 mailboxes: `[id, commit that made it, UIDVALIDITY]` each, 3 places: `[mailbox, UID]` each |
+| 15 | Removal | commit ‖ part | 0 when, 1 messages: `[id, commit that made it, thread]` each, 2 mailboxes: `[id, commit that made it, UIDVALIDITY]` each, 3 places: `[mailbox, UID]` each |
 | 32 | Account | id | 0 name, 1 addresses, 2 suspended, 3 made |
 | 33 | Group | id | |
 | 34 | App password | its id, as text | 0 account, 1 HMAC, 2 id of the key it's made from, 3 name, 4 protocols, 5 made, ?6 last use, ?7 its network |
 | 35 · 36 | Provider grant · push subscription | id | |
 | 37 | Account position | account id | 0 commit, 1 chain hash |
 | 38 | [Edge](../mail/inbound.md) | name | Its deployment check: 0 how it stands (1 waiting, 2 passed, 3 failed), 1 since when, ?2 its token while it waits |
+
+A record has to fit in one frame, so what one write can make as long as it likes is split: a part has at most 1,000 answers, or 1,000 of each thing removed. Parts count from 0. In a key a commit is 8 bytes and a part 4, big-endian.
 
 Roles count from 1: inbox, archive, drafts, junk, sent, trash. So do protocols: mail, sending, calendars, contacts. A thread key is the first 8 bytes of `SHA-256(subject without its prefixes ‖ 0 ‖ message id)`, one for each id the message has or names, at most 200; messages that share one share a thread. The hash of a delivery is over the edge, the edge id, the recipient and the SHA-256 of the message, the first three each after its length in 8 bytes.
 

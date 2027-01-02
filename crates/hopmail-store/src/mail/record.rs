@@ -20,6 +20,10 @@ const SEEN: u64 = 11;
 const OBJECT: u64 = 14;
 const REMOVAL: u64 = 15;
 
+/// The most answers in one record, and the most of each thing that one removal lists. A record has to
+/// fit in a frame, and nothing bounds how much one write changes, so what's longer is split.
+pub(crate) const PART: usize = 1000;
+
 /// Two messages that share one are in one thread: a hash of the subject and of one id, as
 /// [`thread_keys`] makes it.
 pub(crate) type ThreadKey = [u8; 8];
@@ -85,8 +89,8 @@ pub(crate) struct Upload {
 /// What's remembered so that it isn't done twice.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum SeenKey {
-    /// A write (FLO.9).
-    Write(WriteId),
+    /// A write (FLO.9), and which part of its answers, from 0.
+    Write(WriteId, u32),
     /// A delivery (FLO.3): a hash of all that makes it the same one.
     Delivery([u8; 32]),
 }
@@ -94,11 +98,29 @@ pub(crate) enum SeenKey {
 #[derive(Clone)]
 pub(crate) struct Seen {
     pub at: Time,
-    /// What was answered. For a delivery, that it's stored.
+    /// What was answered, or a part of that. For a delivery, that it's stored.
     pub answer: Option<Arc<Written>>,
 }
 
-/// What one commit took away. Tombstones say what's gone; this, when and from where.
+impl Seen {
+    /// What a write was answered, to be remembered.
+    pub fn answered(write: WriteId, at: Time, written: &Written) -> impl Iterator<Item = Change> {
+        let parts = (0..).zip(written.answers.chunks(PART));
+        parts.map(move |(part, answers)| {
+            let answer = Written {
+                state: written.state,
+                answers: answers.to_vec(),
+            };
+            let seen = Self {
+                at,
+                answer: Some(Arc::new(answer)),
+            };
+            Change::Seen(SeenKey::Write(write, part), Some(seen))
+        })
+    }
+}
+
+/// What one commit took away, or a part of that. Tombstones say what's gone; this, when and from where.
 #[derive(Clone, Default)]
 pub(crate) struct Removal {
     pub at: Time,
@@ -113,6 +135,24 @@ impl Removal {
     pub fn is_empty(&self) -> bool {
         self.messages.is_empty() && self.mailboxes.is_empty() && self.uids.is_empty()
     }
+
+    /// As the changes of commit `commit`: none if it's empty.
+    pub fn parts(self, commit: Commit) -> impl Iterator<Item = Change> {
+        fn part<T: Clone>(all: &[T], n: usize) -> Vec<T> {
+            all.chunks(PART).nth(n).unwrap_or_default().to_vec()
+        }
+        let parts = (0..).zip(0..).map(move |(number, n)| {
+            let removal = Self {
+                at: self.at,
+                messages: part(&self.messages, n),
+                mailboxes: part(&self.mailboxes, n),
+                uids: part(&self.uids, n),
+            };
+            (number, removal)
+        });
+        let parts = parts.take_while(|(_, removal)| !removal.is_empty());
+        parts.map(move |(number, removal)| Change::Removal((commit, number), Some(removal)))
+    }
 }
 
 /// One thing's whole new value, or that it's gone.
@@ -122,7 +162,8 @@ pub(crate) enum Change {
     Letter(MessageId, Option<Arc<Letter>>),
     Seen(SeenKey, Option<Seen>),
     Loose(ObjectId, Option<Loose>),
-    Removal(Commit, Option<Removal>),
+    /// By the commit, and which part, from 0.
+    Removal((Commit, u32), Option<Removal>),
 }
 
 fn record(kind: u64, key: &[u8], value: Option<Writing>) -> Record {
@@ -131,6 +172,17 @@ fn record(kind: u64, key: &[u8], value: Option<Writing>) -> Record {
         key: key.to_vec(),
         value: value.map(Writing::document),
     }
+}
+
+/// The key of one part of something.
+fn parted<const N: usize>(key: [u8; N], part: u32) -> Vec<u8> {
+    [&key[..], &part.to_be_bytes()].concat()
+}
+
+/// Undoes [`parted`]. `None` if it isn't of that length.
+fn part_of<const N: usize>(key: &[u8]) -> Option<([u8; N], u32)> {
+    let (key, part) = key.split_last_chunk()?;
+    Some((key.try_into().ok()?, u32::from_be_bytes(*part)))
 }
 
 impl Change {
@@ -160,7 +212,7 @@ impl Change {
                     Writing::default().put(0, &s.at).maybe(1, answer.as_ref())
                 });
                 match key {
-                    SeenKey::Write(id) => record(SEEN, &id.to_bytes(), value),
+                    SeenKey::Write(id, part) => record(SEEN, &parted(id.to_bytes(), *part), value),
                     SeenKey::Delivery(hash) => record(SEEN, hash, value),
                 }
             }
@@ -175,7 +227,7 @@ impl Change {
                 });
                 record(OBJECT, &id.to_bytes(), value)
             }
-            Self::Removal(commit, removal) => {
+            Self::Removal((commit, part), removal) => {
                 let value = removal.as_ref().map(|r| {
                     Writing::default()
                         .put(0, &r.at)
@@ -183,7 +235,7 @@ impl Change {
                         .put(2, &r.mailboxes)
                         .put(3, &r.uids)
                 });
-                record(REMOVAL, &commit.0.to_be_bytes(), value)
+                record(REMOVAL, &parted(commit.0.to_be_bytes(), *part), value)
             }
         }
     }
@@ -219,8 +271,8 @@ impl Change {
                 Self::Letter(id, letter?)
             }
             SEEN => {
-                let key = match id() {
-                    Some(id) => SeenKey::Write(WriteId::from_bytes(id)),
+                let key = match part_of(&record.key) {
+                    Some((id, part)) => SeenKey::Write(WriteId::from_bytes(id), part),
                     None => SeenKey::Delivery(record.key.as_slice().try_into().ok()?),
                 };
                 let seen = value(record, |fields| {
@@ -253,7 +305,8 @@ impl Change {
                 Self::Loose(ObjectId::from_bytes(id()?), loose?)
             }
             REMOVAL => {
-                let commit = u64::from_be_bytes(record.key.as_slice().try_into().ok()?);
+                let (commit, part) = part_of(&record.key)?;
+                let commit = Commit(u64::from_be_bytes(commit));
                 let removal = value(record, |fields| {
                     Some(Removal {
                         at: fields.need(0)?,
@@ -262,7 +315,7 @@ impl Change {
                         uids: fields.need(3)?,
                     })
                 });
-                Self::Removal(Commit(commit), removal?)
+                Self::Removal((commit, part), removal?)
             }
             _ => return None,
         })

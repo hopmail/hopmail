@@ -148,13 +148,17 @@ impl<'a> Draft<'a> {
         // promised to.
         let gone = self.letters.iter().filter(|(_, new)| new.is_none());
         let gone = gone.filter_map(|(id, _)| self.state.letter(*id));
-        let mut objects = BTreeSet::new();
+        // Each object with one of those letters, and how many there are. Counted once for them all:
+        // one object may have as many messages as the account.
+        let mut objects = BTreeMap::new();
         for letter in gone {
-            let object = letter.message.object;
-            let stays = |id| !matches!(self.letters.get(&id), Some(None));
-            let used = self.state.users(object).any(stays)
-                || self.changed().any(|l| l.message.object == object);
-            if used || self.state.is_loose(object) || !objects.insert(object) {
+            let (_, gone) = objects.entry(letter.message.object).or_insert((letter, 0));
+            *gone += 1;
+        }
+        let needed: BTreeSet<_> = self.changed().map(|l| l.message.object).collect();
+        for (object, (letter, gone)) in objects {
+            let used = needed.contains(&object) || self.state.users(object).count() > gone;
+            if used || self.state.is_loose(object) {
                 continue;
             }
             let loose = Loose {
@@ -171,9 +175,7 @@ impl<'a> Draft<'a> {
                 changes.push(Change::Letter(id, letter));
             }
         }
-        if !self.removal.is_empty() {
-            changes.push(Change::Removal(self.at, Some(self.removal)));
-        }
+        changes.extend(self.removal.parts(self.at));
         changes
     }
 

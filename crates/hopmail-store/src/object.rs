@@ -21,7 +21,7 @@ use crate::error;
 pub(crate) type Commitment = [u8; 32];
 
 /// Space that's left for the journals: with none, mail couldn't even be removed.
-const SPARE: u64 = 64 << 20;
+pub(crate) const SPARE: u64 = 64 << 20;
 
 const WHAT: &str = "an object";
 
@@ -31,11 +31,29 @@ pub(crate) struct Files {
     /// The account's directory.
     dir: PathBuf,
     keys: Keyring,
+    /// What a test says is left on the volume, however much there is.
+    #[cfg(test)]
+    pub left: std::sync::OnceLock<u64>,
 }
 
 impl Files {
     pub fn new(account: AccountId, dir: PathBuf, keys: Keyring) -> Self {
-        Self { account, dir, keys }
+        Self {
+            account,
+            dir,
+            keys,
+            #[cfg(test)]
+            left: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Bytes that can still be written.
+    fn left(&self) -> io::Result<u64> {
+        #[cfg(test)]
+        if let Some(left) = self.left.get() {
+            return Ok(*left);
+        }
+        available(&self.dir)
     }
 
     fn path(&self, id: ObjectId) -> PathBuf {
@@ -47,7 +65,7 @@ impl Files {
     /// Seals `bytes` as a new object. It's durable when this returns, and nothing until a commit
     /// names it.
     pub fn write(&self, bytes: &[u8], time: Time, edge: Edge) -> Result<(ObjectId, Commitment)> {
-        let space = available(&self.dir).map_err(|e| error::io(&e, WHAT))?;
+        let space = self.left().map_err(|e| error::io(&e, WHAT))?;
         if space < SPARE.saturating_add(bytes.len() as u64) {
             return Err(error::io(&ErrorKind::StorageFull.into(), WHAT));
         }

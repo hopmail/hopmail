@@ -8,5 +8,7 @@ pub(crate) mod search;
 mod state;
 
 pub(crate) use draft::{Draft, New};
+#[cfg(test)]
+pub(crate) use record::PART;
 pub(crate) use record::{Change, Loose, Seen, SeenKey, Upload, thread_keys};
 pub(crate) use state::MailState;
