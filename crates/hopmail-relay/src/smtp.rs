@@ -3,9 +3,10 @@
 //! Every check runs at the earliest command that has the information (docs/operate/relay.md), and
 //! every refusal happens inside the session, so the sender's own server reports it: hopmail never
 //! bounces. A message streams through the bare-CR/LF guard, the DKIM body hasher and the sealer
-//! into the spool; nothing readable is written and memory per session stays bounded.
+//! into the spool; nothing readable is written and memory per session stays bounded. Only its header
+//! section is held until it ends, so that results naming our host can be left out (INB.12).
 
-use hopmail_core::secret::{SecretVec, Zeroize as _, Zeroizing};
+use hopmail_core::secret::Zeroizing;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,6 +23,7 @@ use tracing::{Instrument as _, debug, info, warn};
 
 use crate::aliases::{Aliases, Resolution, Target, resolve};
 use crate::auth::{Accumulator, Envelope, Spf, Verify};
+use crate::headers::{Head, MAX_RECEIVED, Section};
 use crate::limits::{Limiter, Source, in_networks};
 use crate::metrics::{RelayMetrics, inc};
 use crate::model::{AliasState, now_ms, rfc3339};
@@ -29,6 +31,8 @@ use crate::spool::{Admission, Draft, Spool};
 
 /// The header section must end within this many bytes; DKIM needs it in memory.
 const MAX_HEADER_BYTES: usize = 1 << 20;
+/// The longest line without its CRLF (RFC 5322, 2.1.1). Longer ones are recorded.
+const MAX_LINE: usize = 998;
 /// The reply when DNS fails where its answer decides (INB.2).
 const DNS_FAILED: &str = "Can't look up the sender's domain, try again later";
 /// Protocol errors tolerated before the session is closed.
@@ -239,6 +243,8 @@ struct Tx {
     class: Option<String>,
     /// Handoff recipients whose sender proof must come from DKIM at end of DATA.
     needs_dkim: Option<String>,
+    /// The sender marked the message as internationalized.
+    smtputf8: bool,
 }
 
 /// The stream state of one message body.
@@ -248,11 +254,113 @@ struct Body {
     size: u64,
     oversize: bool,
     bare_eol: bool,
+    nul: bool,
     last: u8,
-    header_end: bool,
-    header_tail: SecretVec,
+    /// How long the line so far is, and whether any was over [`MAX_LINE`].
+    line: usize,
+    long_line: bool,
+    /// The header section while it arrives, then what it holds.
+    head: Option<Head>,
+    section: Section,
     header_overflow: bool,
     io_error: Option<String>,
+}
+
+impl Body {
+    fn new(sealer: Sealer) -> Self {
+        Self {
+            sealer,
+            auth: Accumulator::new(),
+            size: 0,
+            oversize: false,
+            bare_eol: false,
+            nul: false,
+            last: b'\n',
+            line: 0,
+            long_line: false,
+            head: Some(Head::default()),
+            section: Section::default(),
+            header_overflow: false,
+            io_error: None,
+        }
+    }
+
+    /// Looks at every byte, whatever has been found already: after a message that is refused, a bare
+    /// CR or LF still has to close the session.
+    fn scan(&mut self, chunk: &[u8]) {
+        for &b in chunk {
+            self.bare_eol |= bare(self.last, b);
+            self.nul |= b == 0;
+            if b == b'\n' {
+                // The CR was counted.
+                self.long_line |= self.line > MAX_LINE + 1;
+                self.line = 0;
+            } else {
+                self.line = self.line.saturating_add(1);
+            }
+            self.last = b;
+        }
+    }
+
+    /// Whether what arrived is refused already, so the rest needn't be kept.
+    fn refused(&self) -> bool {
+        self.bare_eol
+            || self.nul
+            || self.oversize
+            || self.header_overflow
+            || self.section.malformed
+            || self.io_error.is_some()
+    }
+
+    /// Seals `bytes` into `draft`.
+    async fn seal(&mut self, draft: Option<&mut Draft>, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if let Err(e) = self.sealer.write(bytes) {
+            self.io_error = Some(e.to_string());
+            return;
+        }
+        let ct = self.sealer.take();
+        if let Some(d) = draft
+            && let Err(e) = d.write(&ct).await
+        {
+            self.io_error = Some(e.to_string());
+        }
+    }
+
+    /// Reads the header section, now that all of it is here, and passes it on: as it came to the
+    /// checks, which a signature may need, and without the results that name `host` to the sealer.
+    async fn end_head(&mut self, host: &str, mut draft: Option<&mut Draft>) {
+        let Some(head) = self.head.take() else { return };
+        self.section = Section::read(head.as_slice(), host);
+        if self.section.malformed {
+            return;
+        }
+        self.auth.write(head.as_slice());
+        for part in std::mem::take(&mut self.section.keep) {
+            self.seal(draft.as_deref_mut(), &head.as_slice()[part])
+                .await;
+        }
+    }
+
+    /// What is odd about the message but no reason to refuse it.
+    fn odd(&self, smtputf8: bool) -> Vec<String> {
+        let mut odd = self.section.odd.clone();
+        if self.long_line || self.line > MAX_LINE {
+            odd.push(format!("line over {MAX_LINE} bytes"));
+        }
+        if self.section.eight_bit && !smtputf8 {
+            odd.push("8-bit header without SMTPUTF8".to_owned());
+        }
+        odd
+    }
+}
+
+/// Whether `b` after `prev` makes either of them a bare CR or LF. Refused, against SMTP smuggling and
+/// because downstream would read the line endings differently from us.
+fn bare(prev: u8, b: u8) -> bool {
+    (b == b'\n') != (prev == b'\r')
 }
 
 struct Session {
@@ -862,6 +970,7 @@ impl Session {
             rcpts: Vec::new(),
             class: None,
             needs_dkim: None,
+            smtputf8: from.flags & smtp_proto::MAIL_SMTPUTF8 != 0,
         });
         if !self.counted {
             self.counted = true;
@@ -1089,18 +1198,7 @@ impl Session {
                 }
             };
             self.draft = Some(self.ctx.spool.begin());
-            self.body = Some(Body {
-                sealer,
-                auth: Accumulator::new(),
-                size: 0,
-                oversize: false,
-                bare_eol: false,
-                last: b'\n',
-                header_end: false,
-                header_tail: SecretVec::default(),
-                header_overflow: false,
-                io_error: None,
-            });
+            self.body = Some(Body::new(sealer));
         }
         if bdat {
             Some(Phase::Bdat(BdatReceiver::new(chunk, last)))
@@ -1121,62 +1219,28 @@ impl Session {
         let Some(body) = self.body.as_mut() else {
             return;
         };
-        if chunk.is_empty() || body.oversize || body.bare_eol || body.io_error.is_some() {
-            body.last = chunk.last().copied().unwrap_or(body.last);
-            body.size += chunk.len() as u64;
-            body.oversize |= body.size > max;
-            return;
-        }
-        // Bare CR or LF: refused, against SMTP smuggling and because downstream would read the
-        // line endings differently from us.
-        let mut prev = body.last;
-        for &b in chunk {
-            if (b == b'\n' && prev != b'\r') || (prev == b'\r' && b != b'\n') {
-                body.bare_eol = true;
-                break;
-            }
-            prev = b;
-        }
-        body.last = prev;
+        body.scan(chunk);
         body.size += chunk.len() as u64;
-        if body.size > max {
-            body.oversize = true;
+        body.oversize |= body.size > max;
+        if body.refused() {
+            return;
         }
-        if !body.header_end {
-            body.header_tail.extend_from_slice(chunk);
-            if body.header_tail.windows(4).any(|w| w == b"\r\n\r\n") {
-                body.header_end = true;
-                body.header_tail = SecretVec::default();
-            } else if body.header_tail.len() > MAX_HEADER_BYTES {
-                body.header_overflow = true;
-            } else if body.header_tail.len() > 3 {
-                // Only the last three bytes matter for spotting a boundary across chunks; the
-                // total length is tracked by `size` while the header hasn't ended.
-                let n = body.header_tail.len();
-                let mut keep = [0u8; 3];
-                keep.copy_from_slice(&body.header_tail[n - 3..]);
-                body.header_tail.clear();
-                body.header_tail.extend_from_slice(&keep);
-                keep.zeroize();
-                if body.size > MAX_HEADER_BYTES as u64 {
-                    body.header_overflow = true;
-                }
+        let mut rest = chunk;
+        if let Some(head) = &mut body.head {
+            let ended = head.push(chunk);
+            body.header_overflow = head.as_slice().len() > MAX_HEADER_BYTES;
+            let Some(n) = ended.filter(|_| !body.header_overflow) else {
+                return;
+            };
+            rest = &chunk[n..];
+            body.end_head(&self.ctx.cfg.hostname, self.draft.as_mut())
+                .await;
+            if body.refused() {
+                return;
             }
         }
-        if body.bare_eol || body.oversize || body.header_overflow {
-            return;
-        }
-        body.auth.write(chunk);
-        if let Err(e) = body.sealer.write(chunk) {
-            body.io_error = Some(e.to_string());
-            return;
-        }
-        let ct = body.sealer.take();
-        if let Some(d) = self.draft.as_mut()
-            && let Err(e) = d.write(&ct).await
-        {
-            body.io_error = Some(e.to_string());
-        }
+        body.auth.write(rest);
+        body.seal(self.draft.as_mut(), rest).await;
     }
 
     async fn end_of_data(&mut self) {
@@ -1189,11 +1253,18 @@ impl Session {
     }
 
     async fn end_of_data_checked(&mut self) {
-        let Some(body) = self.body.take() else { return };
+        let Some(mut body) = self.body.take() else {
+            return;
+        };
         let Some(tx) = self.tx.take() else { return };
         let Some(mut draft) = self.draft.take() else {
             return;
         };
+        if !body.refused() {
+            // A message may be all header section, with no empty line to end it.
+            body.end_head(&self.ctx.cfg.hostname, Some(&mut draft))
+                .await;
+        }
         info!(msg = %draft.id(), size = body.size, rcpts = tx.rcpts.len(), "end of DATA");
         let fail = |s: &mut Self, code, enh, text, reason| {
             s.refuse("data", code, enh, text, reason);
@@ -1225,13 +1296,29 @@ impl Session {
             draft.abort().await;
             return fail(self, 552, "5.3.4", "Header section too big", "header_size");
         }
+        if body.nul {
+            draft.abort().await;
+            return fail(self, 550, "5.6.0", "NUL byte in message", "nul");
+        }
+        if body.section.malformed {
+            draft.abort().await;
+            let text = "Header section has a line that is no header field";
+            return fail(self, 550, "5.6.0", text, "header_syntax");
+        }
+        if body.section.received > MAX_RECEIVED {
+            draft.abort().await;
+            let text = "Too many Received fields: this is a mail loop";
+            return fail(self, 554, "5.4.6", text, "loop");
+        }
         let helo = self.helo.clone().unwrap_or_default();
         let env = Envelope {
             ip: self.ip,
             helo: &helo,
             mail_from: &tx.from,
         };
-        let verdict = self.ctx.verify.verify(env, &tx.spf, body.auth).await;
+        let odd = body.odd(tx.smtputf8);
+        let mut verdict = self.ctx.verify.verify(env, &tx.spf, body.auth).await;
+        verdict.record(&odd);
         let dmarc = verdict
             .results
             .iter()
@@ -1278,6 +1365,9 @@ impl Session {
                 "From must name exactly one valid author domain",
                 reason,
             );
+        }
+        if !odd.is_empty() {
+            info!(msg = %draft.id(), odd = odd.join(", "), "recorded with the message");
         }
         let mut handoff = None;
         if let Some(class) = tx.class.as_deref().filter(|c| *c != "direct") {

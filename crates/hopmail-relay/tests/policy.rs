@@ -23,7 +23,7 @@ struct Queue {
     /// `shop@example.org`'s alias id.
     shop_id: String,
     _stop: watch::Sender<bool>,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 /// `limits` is a `[relay.limits]` section, or empty; the banner delay is off unless it sets one.
@@ -127,7 +127,7 @@ require = {{ spf_domain = "fwd.example" }}
         metrics,
         shop_id,
         _stop: stop_tx,
-        _dir: dir,
+        dir,
     }
 }
 
@@ -755,7 +755,9 @@ async fn a_forged_author_is_refused_in_a_session() {
             let r = c
                 .send(sender, "shop@example.org", message(&from).as_bytes())
                 .await;
-            assert!(r.starts_with("550 5.7.1"), "{from:?} from {sender:?}: {r}");
+            // Some of these aren't even header fields, which is found first.
+            let refused = ["550 5.7.1", "550 5.6.0"].iter().any(|c| r.starts_with(c));
+            assert!(refused, "{from:?} from {sender:?}: {r}");
         }
     }
     assert_eq!(q.spool.usage().messages, 0);
@@ -792,6 +794,148 @@ async fn a_from_line_nobody_judged_is_refused() {
         ("reason", "from_lines".to_owned()),
     ];
     assert_eq!(q.metrics.refusals.get(&labels).map_or(0, |c| c.get()), 1);
+}
+
+/// The one message in the spool, opened: what the drain would get.
+fn spooled(q: &Queue) -> hopmail_core::seal::Opened {
+    let files: Vec<_> = walk(q.dir.path())
+        .into_iter()
+        .filter(|p| p.components().any(|c| c.as_os_str() == "spool"))
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    let frame = hopmail_core::secret::SecretVec::from_vec(std::fs::read(&files[0]).unwrap());
+    hopmail_core::seal::parse_frame(&frame).unwrap()
+}
+
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .flat_map(|p| if p.is_dir() { walk(&p) } else { vec![p] })
+        .collect()
+}
+
+/// INB.12: results that name our host are gone, ours are beside the message for the drain to put on
+/// top, and every other byte is as it came, in one piece or many.
+#[tokio::test]
+async fn inb_12_forged_results_are_removed_and_nothing_else_changes() {
+    const BEFORE: &str = "Received: a\r\nAuthentication-Results: other.example; spf=pass\r\n";
+    const FORGED: &str = "Authentication-Results: mx.example.org;\r\n\tdkim=pass header.d=x.example\r\n\
+        authentication-results : (c) \"MX.example.org\" 1; dmarc=pass\r\n";
+    const AFTER: &str = "From:  a@shop.test \r\nX-Odd:\t\u{fc}  \r\n fold\r\n\r\n\
+        Authentication-Results: mx.example.org; in=body\r\n\r\n..\r\nhello \t\r\n";
+    for pieces in [1, 7, 4096] {
+        let q = start("", Offline::default()).await;
+        let mut c = Client::connect(&q).await;
+        assert!(c.cmd("MAIL FROM:<a@shop.test>").await.starts_with("250"));
+        assert!(c.cmd("RCPT TO:<shop@example.org>").await.starts_with("250"));
+        let message = format!("{BEFORE}{FORGED}{AFTER}");
+        let size = message.len().div_ceil(pieces);
+        let chunks: Vec<&[u8]> = message.as_bytes().chunks(size).collect();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let last = if i + 1 == chunks.len() { " LAST" } else { "" };
+            let line = format!("BDAT {}{last}\r\n", chunk.len());
+            c.w.write_all(line.as_bytes()).await.unwrap();
+            c.w.write_all(chunk).await.unwrap();
+            let r = c.reply().await;
+            assert!(r.starts_with("250"), "{r}");
+        }
+        let opened = spooled(&q);
+        assert_eq!(
+            String::from_utf8_lossy(&opened.message),
+            format!("{BEFORE}{AFTER}")
+        );
+        let ours = &opened.meta.authentication_results;
+        assert!(ours.starts_with("offline ("), "{ours}");
+    }
+}
+
+/// A message that may not be: sent whole, each is refused with this reply, and nothing is kept.
+#[tokio::test]
+async fn message_that_programs_read_differently_is_refused() {
+    let received = |n: usize| {
+        let fields = "Received: from a by b\r\n".repeat(n);
+        format!("{fields}From: a@shop.test\r\n\r\nhi")
+    };
+    for (raw, reply) in [
+        (
+            "From: a@shop.test\r\nSubject: a\0b\r\n\r\nhi".to_owned(),
+            "550 5.6.0",
+        ),
+        ("From: a@shop.test\r\n\r\nh\0i".to_owned(), "550 5.6.0"),
+        ("hello\r\n\r\nFrom: a@shop.test".to_owned(), "550 5.6.0"),
+        ("\r\nFrom: a@shop.test\r\n\r\nhi".to_owned(), "550 5.6.0"),
+        (
+            "From: a@shop.test\r\nhello\r\nTo: b\r\n\r\nhi".to_owned(),
+            "550 5.6.0",
+        ),
+        (" From: a@shop.test\r\n\r\nhi".to_owned(), "550 5.6.0"),
+        (received(101), "554 5.4.6"),
+        (received(100), "250"),
+    ] {
+        let q = start("", Offline::default()).await;
+        let mut c = Client::connect(&q).await;
+        let r = c
+            .send("a@shop.test", "shop@example.org", raw.as_bytes())
+            .await;
+        assert!(r.starts_with(reply), "{raw:.60?}: {r}");
+        let kept = u64::from(reply == "250");
+        assert_eq!(q.spool.usage().messages, kept, "{raw:.60?}");
+        // The session goes on.
+        assert!(c.cmd("NOOP").await.starts_with("250"));
+    }
+}
+
+/// Broken, but often genuine: taken unchanged, and written down for filters and people (INB.3).
+#[tokio::test]
+async fn message_that_is_odd_is_recorded_and_unchanged() {
+    const WHOLE: &str = "From: a@shop.test\r\nDate: x\r\nMessage-ID: <x>\r\n";
+    let line = |n: usize| format!("{WHOLE}\r\n{}\r\nhi", "x".repeat(n));
+    for (params, raw, odd) in [
+        ("", format!("{WHOLE}\r\nhi"), ""),
+        (
+            "",
+            "From: a@shop.test\r\n\r\nhi".to_owned(),
+            " (no Date, no Message-ID)",
+        ),
+        (
+            "",
+            format!("{WHOLE}Subject: a\r\nsubject: b\r\n\r\nhi"),
+            " (Subject repeated)",
+        ),
+        ("", line(998), ""),
+        ("", line(999), " (line over 998 bytes)"),
+        (
+            "",
+            format!("{WHOLE}X: \u{fc}\r\n\r\nhi"),
+            " (8-bit header without SMTPUTF8)",
+        ),
+        (" SMTPUTF8", format!("{WHOLE}X: \u{fc}\r\n\r\n\u{fc}"), ""),
+        // Unknown fields, odd MIME and any character set are nothing to note.
+        (
+            "",
+            format!(
+                "{WHOLE}X-What: ?\r\nContent-Type: text/plain; charset=klingon; boundary\r\n\r\n\u{fc}"
+            ),
+            "",
+        ),
+    ] {
+        let q = start("", Offline::default()).await;
+        let mut c = Client::connect(&q).await;
+        let r = c.cmd(&format!("MAIL FROM:<a@shop.test>{params}")).await;
+        assert!(r.starts_with("250"), "{r}");
+        assert!(c.cmd("RCPT TO:<shop@example.org>").await.starts_with("250"));
+        assert!(c.cmd("DATA").await.starts_with("354"));
+        c.w.write_all(format!("{raw}\r\n.\r\n").as_bytes())
+            .await
+            .unwrap();
+        let r = c.reply().await;
+        assert!(r.starts_with("250"), "{raw:.90?}: {r}");
+        let opened = spooled(&q);
+        assert_eq!(&*opened.message, format!("{raw}\r\n").as_bytes());
+        let got = &opened.meta.authentication_results;
+        assert_eq!(*got, format!("offline{odd}; spf=none"), "{raw:.90?}");
+    }
 }
 
 #[tokio::test]

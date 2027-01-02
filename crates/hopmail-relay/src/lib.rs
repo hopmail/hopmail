@@ -9,6 +9,7 @@ mod author;
 mod bounds;
 pub mod control;
 pub mod dane;
+mod headers;
 pub mod history;
 pub mod ledger;
 pub mod limits;
