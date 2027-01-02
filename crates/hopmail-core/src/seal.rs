@@ -602,14 +602,14 @@ mod tests {
             ..meta()
         };
         let mut v = serde_json::to_value(&marked).unwrap();
-        assert!(parse_frame(&frame(&v)).unwrap().meta == marked);
+        assert_eq!(parse_frame(&frame(&v)).unwrap().meta, marked);
         v.as_object_mut().unwrap().remove("smtputf8").unwrap();
         let old = parse_frame(&frame(&v)).unwrap().meta;
         let unmarked = Meta {
             smtputf8: false,
             ..marked
         };
-        assert!(old == unmarked, "the rest is as it was sealed");
+        assert_eq!(old, unmarked, "the rest is as it was sealed");
     }
 
     /// A frame around `body`, with this metadata.
