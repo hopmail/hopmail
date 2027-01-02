@@ -2,6 +2,7 @@
 //! been told yet.
 
 use std::collections::{BTreeSet, HashMap};
+use std::fmt::Write as _;
 use std::ops::Range;
 
 use hopmail_model::{
@@ -144,11 +145,12 @@ pub(crate) fn compact(numbers: impl IntoIterator<Item = u32>) -> String {
         if !out.is_empty() {
             out.push(',');
         }
-        out.push_str(&if a == b {
-            a.to_string()
+        // Writing to memory doesn't fail.
+        let _ = if a == b {
+            write!(out, "{a}")
         } else {
-            format!("{a}:{b}")
-        });
+            write!(out, "{a}:{b}")
+        };
     };
     for n in numbers {
         run = match run {
@@ -677,21 +679,20 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
         };
         let last = view.last_uid();
         // Not more ranges than there are messages, or than the client named.
-        let gone: Vec<(u32, u32)> = match gone {
-            Some(gone) => gone.into_iter().map(|uid| (uid, uid)).collect(),
-            None => {
-                let mut next = 1;
-                let mut between = Vec::new();
-                for entry in &view.entries {
-                    if entry.uid > next {
-                        between.push((next, entry.uid - 1));
-                    }
-                    next = entry.uid.saturating_add(1);
+        let gone: Vec<(u32, u32)> = if let Some(gone) = gone {
+            gone.into_iter().map(|uid| (uid, uid)).collect()
+        } else {
+            let mut next = 1;
+            let mut between = Vec::new();
+            for entry in &view.entries {
+                if entry.uid > next {
+                    between.push((next, entry.uid - 1));
                 }
-                // Past the last one, whatever the client thinks is there isn't.
-                between.push((next, u32::MAX));
-                between
+                next = entry.uid.saturating_add(1);
             }
+            // Past the last one, whatever the client thinks is there isn't.
+            between.push((next, u32::MAX));
+            between
         };
         let mut wanted: Vec<(u32, u32)> = match known {
             None => vec![(1, u32::MAX)],
@@ -852,7 +853,7 @@ mod tests {
         assert_eq!(resolve(&[(6, 8)], true).unwrap(), []);
         assert!(resolve(&[(5, 5)], false).is_err());
         let saved = view.resolve(&Set::Saved, false, &[4, 5, 7]).unwrap();
-        assert_eq!(saved, [1..3]);
+        assert_eq!(saved, Vec::from_iter(std::iter::once(1..3)));
     }
 
     #[test]
@@ -861,7 +862,7 @@ mod tests {
         assert_eq!(take(&mut ranges, 2), [0, 1]);
         assert_eq!(take(&mut ranges, 2), [2, 5]);
         assert_eq!(take(&mut ranges, 100), [6, 7, 8]);
-        assert!(take(&mut ranges, 100).is_empty());
+        assert_eq!(take(&mut ranges, 100), [0_usize; 0]);
     }
 
     #[test]

@@ -223,16 +223,15 @@ where
     if mechanism != "PLAIN" {
         return Err(Reply::no("CANNOT", "Only PLAIN is offered").into());
     }
-    let response = match response {
-        Some(response) => response,
-        None => {
-            conn.put(format_args!("+ \r\n"));
-            let line = conn.answer(MAX_SIGNED_OUT).await?;
-            if &*line == b"*" {
-                return Err(Reply::bad("Never mind").into());
-            }
-            from_base64(&line).map_err(wrong)?
+    let response = if let Some(response) = response {
+        response
+    } else {
+        conn.put(format_args!("+ \r\n"));
+        let line = conn.answer(MAX_SIGNED_OUT).await?;
+        if &*line == b"*" {
+            return Err(Reply::bad("Never mind").into());
         }
+        from_base64(&line).map_err(wrong)?
     };
     let unclear = || Reply::bad("That isn't a PLAIN response");
     let text = std::str::from_utf8(&response).map_err(|_| unclear())?;

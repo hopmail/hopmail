@@ -343,25 +343,24 @@ impl<'a, S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'a, S> {
             len: message.size,
         };
         let bytes = self.bytes(message.object, whole).await?;
-        let root = match self.parser.parse(bytes).await.root {
-            Some(root) => root,
-            None => {
-                let header = self.headers_of(message).await?.len();
-                Part {
-                    id: PartId("1".into()),
-                    media_type: "text".into(),
-                    subtype: "plain".into(),
-                    encoding: Encoding::EightBit,
-                    header: ByteRange {
-                        start: 0,
-                        len: header,
-                    },
-                    body: ByteRange {
-                        start: header,
-                        len: message.size.saturating_sub(header),
-                    },
-                    ..Part::default()
-                }
+        let root = if let Some(root) = self.parser.parse(bytes).await.root {
+            root
+        } else {
+            let header = self.headers_of(message).await?.len();
+            Part {
+                id: PartId("1".into()),
+                media_type: "text".into(),
+                subtype: "plain".into(),
+                encoding: Encoding::EightBit,
+                header: ByteRange {
+                    start: 0,
+                    len: header,
+                },
+                body: ByteRange {
+                    start: header,
+                    len: message.size.saturating_sub(header),
+                },
+                ..Part::default()
             }
         };
         let root = Arc::new(root);
@@ -416,7 +415,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'a, S> {
             }
             Item::BinarySize(piece) => {
                 let size = self.decoded_size(message, piece, known).await;
-                let size = self.or_gone(size)?;
+                let size = Self::or_gone(size)?;
                 self.conn.put(format_args!("{} {size}", piece.label));
             }
             Item::Section(piece) => {
@@ -429,7 +428,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'a, S> {
     }
 
     /// Once an answer has begun there's no way to take it back: the client would count on the rest.
-    fn or_gone<T>(&self, got: Done<T>) -> Done<T> {
+    fn or_gone<T>(got: Done<T>) -> Done<T> {
         got.map_err(|_| {
             tracing::warn!(
                 kind = hopmail_core::telemetry::kind::DELIVERY,
@@ -471,7 +470,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'a, S> {
             Content::Ranges(ranges, line) => (ranges, line),
             Content::Encoded(part) => {
                 let decoded = self.decode(message, &part).await;
-                let (decoded, _held) = self.or_gone(decoded)?;
+                let (decoded, _held) = Self::or_gone(decoded)?;
                 let decoded = match piece.range {
                     Some(range) => decoded.slice(range),
                     None => decoded,
@@ -480,7 +479,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'a, S> {
                 let mark = if decoded.contains(&0) { "~" } else { "" };
                 self.conn
                     .put(format_args!("{mark}{{{}}}\r\n", decoded.len()));
-                for chunk in decoded.chunks(FIRST as usize) {
+                for chunk in decoded.chunks(64 << 10) {
                     self.conn.put_bytes(chunk);
                     self.conn.flush_some().await?;
                 }
@@ -510,11 +509,11 @@ impl<'a, S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'a, S> {
                     let len = (end - start).clamp(least, CHUNK);
                     let objects = self.session.objects();
                     let bytes = objects.read(message.object, ByteRange { start, len }).await;
-                    (at, read) = (start, self.or_gone(bytes.map_err(Into::into))?);
+                    (at, read) = (start, Self::or_gone(bytes.map_err(Into::into))?);
                     here = &read[wanted(at).within(read.len())];
                 }
                 if here.is_empty() {
-                    return self.or_gone(Err(Error::Damaged.into()));
+                    return Self::or_gone(Err(Error::Damaged.into()));
                 }
                 self.conn.put_bytes(here);
                 start += here.len() as u64;
@@ -527,7 +526,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'a, S> {
 }
 
 /// The part of `ranges`, and of `end` after them, that `wanted` counts out.
-fn cut<'a>(ranges: Vec<ByteRange>, end: &'a [u8], wanted: ByteRange) -> (Vec<ByteRange>, &'a [u8]) {
+fn cut(ranges: Vec<ByteRange>, end: &[u8], wanted: ByteRange) -> (Vec<ByteRange>, &[u8]) {
     let (mut skip, mut left) = (wanted.start, wanted.len);
     let mut out = Vec::with_capacity(ranges.len());
     for range in ranges {

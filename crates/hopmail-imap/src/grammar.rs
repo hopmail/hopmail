@@ -21,6 +21,9 @@ const MAX_PATTERNS: usize = 32;
 /// Wildcards in one pattern.
 const MAX_WILDCARDS: usize = 16;
 
+/// An initial response, decoded.
+pub(crate) type Response = Zeroizing<Vec<u8>>;
+
 /// What's wrong with a command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Wrong {
@@ -274,7 +277,7 @@ impl<'a> Cursor<'a> {
     }
 
     /// The mechanism, and the initial response. `=` is an empty one.
-    pub fn authenticate(&mut self) -> Result<(String, Option<Zeroizing<Vec<u8>>>), Wrong> {
+    pub fn authenticate(&mut self) -> Result<(String, Option<Response>), Wrong> {
         self.space()?;
         let mechanism = self.word()?;
         if !self.eat(b' ') {

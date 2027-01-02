@@ -5,6 +5,7 @@
 //! [`grammar`](crate::grammar).
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::io::Write as _;
 use std::num::NonZeroU32;
 
@@ -630,7 +631,7 @@ fn section_of(section: Option<&Section<'_>>) -> (String, String, What) {
                 } else {
                     ""
                 };
-                label.push_str(&format!("{space}{quote}{text}{quote}"));
+                let _ = write!(label, "{space}{quote}{text}{quote}");
             }
         }
         label.push(')');

@@ -53,7 +53,7 @@ pub struct Settings {
     /// The largest message taken, in bytes.
     pub max_message: u64,
     /// The longest command, in bytes, with every literal in it but a message. Before sign-in it's
-    /// never more than 8 KiB.
+    /// never more than 8192.
     pub max_command: usize,
     /// How many bytes of whole messages all connections hold at once: those being added, and those
     /// whose structure is being read. Whoever needs more waits. Never less than reading one message
@@ -97,11 +97,11 @@ pub struct Imap {
     settings: Settings,
     sign_in: Arc<dyn SignIn>,
     parsers: Arc<dyn Parsers>,
-    /// What's left of [`Settings::max_memory`], in KiB.
+    /// What's left of [`Settings::max_memory`], in units of 1024 bytes.
     memory: Semaphore,
 }
 
-/// `bytes` in the KiB that [`Imap::memory`] counts, and at least one.
+/// `bytes` in the units that [`Imap::memory`] counts, and at least one.
 fn kib(bytes: u64) -> u32 {
     u32::try_from(bytes.div_ceil(1 << 10).max(1)).unwrap_or(u32::MAX)
 }

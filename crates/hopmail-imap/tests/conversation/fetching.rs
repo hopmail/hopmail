@@ -22,7 +22,7 @@ Content-Type: multipart/mixed; boundary=\"b\"\r\n\
 Content-Type: text/plain; charset=iso-8859-1\r\n\
 Content-Transfer-Encoding: quoted-printable\r\n\
 \r\n\
-calf=E9\r\n\
+100=A3\r\n\
 --b\r\n\
 Content-Type: application/octet-stream; name=\"a.bin\"\r\n\
 Content-Transfer-Encoding: base64\r\n\
@@ -79,7 +79,7 @@ async fn each_section_is_found() {
     let office = office().await;
     let mut client = with_message(&office, RICH).await;
     for (section, text) in [
-        ("1", "calf=E9"),
+        ("1", "100=A3"),
         (
             "1.MIME",
             "Content-Type: text/plain; charset=iso-8859-1\r\n\
@@ -119,7 +119,7 @@ async fn a_range_of_a_section_is_cut_out() {
     let answer = client.say("FETCH 1 BODY.PEEK[]<6.5>").await;
     answer.says([format!("* 1 FETCH (BODY[]<6> {{5}}\r\n{})", &RICH[6..11])]);
     let answer = client.say("FETCH 1 BODY.PEEK[1]<4.100>").await;
-    answer.says(["* 1 FETCH (BODY[1]<4> {2}\r\nE9)"]);
+    answer.says(["* 1 FETCH (BODY[1]<4> {2}\r\nA3)"]);
     let answer = client.say("FETCH 1 BODY.PEEK[]<100000.5>").await;
     answer.says(["* 1 FETCH (BODY[]<100000> {0}\r\n)"]);
 }
@@ -128,13 +128,14 @@ async fn a_range_of_a_section_is_cut_out() {
 #[tokio::test]
 async fn a_large_message_goes_in_pieces() {
     let office = office_with(|s| s.max_message = 8 << 20).await;
-    let lines: String = (0..200_000).map(|n| format!("line {n}\r\n")).collect();
+    let lines: Vec<_> = (0..200_000).map(|n| format!("line {n}\r\n")).collect();
+    let lines = lines.concat();
     let message = format!("Subject: large\r\n\r\n{lines}");
     let mut client = with_message(&office, &message).await;
     let answer = client.say("FETCH 1 BODY.PEEK[]").await;
-    assert!(literal(&answer.lines[0]) == message);
+    assert_eq!(literal(&answer.lines[0]), message);
     let answer = client.say("FETCH 1 BODY.PEEK[TEXT]<300000.1000000>").await;
-    assert!(literal(&answer.lines[0]) == &lines[300_000..1_300_000]);
+    assert_eq!(literal(&answer.lines[0]), &lines[300_000..1_300_000]);
     assert!(office.how.read.load(Ordering::Relaxed) <= 256 << 10);
 }
 
@@ -149,7 +150,7 @@ async fn binary_undoes_the_encoding_and_nothing_else() {
     // The character set stays what it was.
     assert_eq!(
         line,
-        b"* 1 FETCH (BINARY[1] {4}\r\ncaf\xe9 BINARY.SIZE[1] 4)"
+        b"* 1 FETCH (BINARY[1] {4}\r\n100\xa3 BINARY.SIZE[1] 4)"
     );
     client.until("a").await.ok();
     client.send("a FETCH 1 BINARY.PEEK[2]\r\n").await;
@@ -241,7 +242,7 @@ async fn answers_are_what_another_implementation_reads() {
         assert!(text.starts_with(&format!("* {n} FETCH ")), "{text}");
         let read = ResponseCodec::default().decode(&line);
         let (rest, _) = read.unwrap_or_else(|e| panic!("{e:?}: {text}"));
-        assert!(rest.is_empty());
+        assert_eq!(rest, b"");
     }
     client.until("a").await.ok();
 }

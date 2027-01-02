@@ -1,5 +1,6 @@
 //! `ENVELOPE` and `BODYSTRUCTURE`, and where a message's parts are.
 
+use std::fmt::Write as _;
 use std::io::Write as _;
 
 use base64::Engine as _;
@@ -198,7 +199,7 @@ fn parameters(out: &mut SecretVec, all: &[(String, String)]) {
             if b.is_ascii_alphanumeric() || b"-._".contains(&b) {
                 coded.push(char::from(b));
             } else {
-                coded.push_str(&format!("%{b:02X}"));
+                let _ = write!(coded, "%{b:02X}");
             }
         }
         out.extend_from_slice(b" ");
