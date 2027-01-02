@@ -5,14 +5,19 @@
 //! smtp-proto's; the conversation is small enough to write out.
 
 use hopmail_core::secret::SecretVec;
+use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hopmail_core::config::{Deliver, StartTls};
+use hopmail_core::telemetry::kind;
+use hopmail_core::tls::{LOOK, REMIND, ReloadingCert, Validity};
 use smtp_proto::Response;
 use smtp_proto::response::parser::ResponseReceiver;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
+
+use crate::metrics::DrainMetrics;
 
 /// How one delivery ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,6 +109,7 @@ pub struct Downstream {
     helo: String,
     timeout: Duration,
     tls: Option<Arc<rustls::ClientConfig>>,
+    cert: Option<Arc<ReloadingCert>>,
 }
 
 impl std::fmt::Debug for Downstream {
@@ -125,28 +131,15 @@ impl Downstream {
             (None, Some(a)) => (a.clone(), false),
             _ => return Err("drain.deliver needs exactly one of lmtp or smtp".into()),
         };
+        let cert = match (&cfg.cert, &cfg.key) {
+            (Some(cert), Some(key)) => Some(
+                ReloadingCert::new(cert, key).map_err(|e| format!("drain.deliver.cert: {e}"))?,
+            ),
+            _ => None,
+        };
         let tls = match cfg.starttls {
             StartTls::Off => None,
-            StartTls::Require => {
-                let provider = hopmail_core::tls::provider();
-                let builder = rustls::ClientConfig::builder_with_provider(provider)
-                    .with_safe_default_protocol_versions()
-                    .map_err(|e| e.to_string())?;
-                let cfg = if let Some(ca) = &cfg.ca {
-                    builder
-                        .with_root_certificates(
-                            hopmail_core::tls::roots(ca).map_err(|e| e.to_string())?,
-                        )
-                        .with_no_client_auth()
-                } else {
-                    use rustls_platform_verifier::BuilderVerifierExt as _;
-                    builder
-                        .with_platform_verifier()
-                        .map_err(|e| e.to_string())?
-                        .with_no_client_auth()
-                };
-                Some(Arc::new(cfg))
-            }
+            StartTls::Require => Some(Arc::new(client_config(cfg.ca.as_deref(), cert.clone())?)),
         };
         Ok(Self {
             addr,
@@ -154,7 +147,13 @@ impl Downstream {
             helo: cfg.helo.clone(),
             timeout: cfg.timeout.get(),
             tls,
+            cert,
         })
+    }
+
+    /// The client certificate, for [`watch`].
+    pub fn certificate(&self) -> Option<Arc<ReloadingCert>> {
+        self.cert.clone()
     }
 
     /// Delivers `headers` followed by `message` (complete, CRLF line endings) from `mail_from`
@@ -320,6 +319,118 @@ impl Downstream {
     }
 }
 
+/// TLS to downstream, whose certificate has to be for the name in `lmtp` or `smtp`. With a
+/// certificate of our own, TLS 1.3 only: it's encrypted there.
+fn client_config(
+    ca: Option<&Path>,
+    cert: Option<Arc<ReloadingCert>>,
+) -> Result<rustls::ClientConfig, String> {
+    let versions = if cert.is_some() {
+        &[&rustls::version::TLS13]
+    } else {
+        rustls::DEFAULT_VERSIONS
+    };
+    let builder = rustls::ClientConfig::builder_with_provider(hopmail_core::tls::provider())
+        .with_protocol_versions(versions)
+        .map_err(|e| e.to_string())?;
+    let builder = if let Some(ca) = ca {
+        builder.with_root_certificates(hopmail_core::tls::roots(ca).map_err(|e| e.to_string())?)
+    } else {
+        use rustls_platform_verifier::BuilderVerifierExt as _;
+        builder
+            .with_platform_verifier()
+            .map_err(|e| e.to_string())?
+    };
+    Ok(match cert {
+        None => builder.with_no_client_auth(),
+        Some(cert) => {
+            let mut config = builder.with_client_cert_resolver(cert);
+            // A resumed session keeps the certificate it began with, and a renewed one has to show.
+            config.resumption = rustls::client::Resumption::disabled();
+            config
+        }
+    })
+}
+
+/// Takes over a renewed client certificate, within a minute or at a SIGHUP, and says when the one
+/// in use expires soon. Runs until `stop` turns true.
+///
+/// Listens for SIGHUP once called, not once polled: until something does, the signal ends the
+/// process.
+pub fn watch(
+    cert: Arc<ReloadingCert>,
+    metrics: DrainMetrics,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> std::io::Result<impl Future<Output = ()>> {
+    let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    Ok(async move {
+        let mut watched = Watched::new(cert, metrics);
+        let mut tick = tokio::time::interval(LOOK);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {}
+                Some(()) = hangup.recv() => {}
+                _ = stop.wait_for(|stop| *stop) => return,
+            }
+            let now = time::OffsetDateTime::now_utc().unix_timestamp();
+            watched.look(now, Instant::now());
+        }
+    })
+}
+
+struct Watched {
+    cert: Arc<ReloadingCert>,
+    metrics: DrainMetrics,
+    /// When the certificate in use was last said to expire. Not by the wall clock, which can be set
+    /// back.
+    reminded: Option<Instant>,
+}
+
+impl Watched {
+    fn new(cert: Arc<ReloadingCert>, metrics: DrainMetrics) -> Self {
+        Self {
+            cert,
+            metrics,
+            reminded: None,
+        }
+    }
+
+    /// `now` is in seconds since 1970, and `at` the same moment.
+    fn look(&mut self, now: i64, at: Instant) {
+        match self.cert.try_reload() {
+            Ok(true) => self.reminded = None,
+            Ok(false) => {}
+            Err(e) => {
+                self.metrics.error(kind::TLS);
+                tracing::error!(kind = kind::TLS, error = %e, "couldn't load the new client certificate; keeping the old one");
+            }
+        }
+        let chain = self.cert.chain();
+        let soon = chain.iter().filter_map(Validity::of);
+        let soon = soon.filter(|v| v.ends_soon(now)).map(|v| v.until);
+        let Some(until) = soon.min() else {
+            return;
+        };
+        if self
+            .reminded
+            .is_some_and(|last| at.duration_since(last) < REMIND)
+        {
+            return;
+        }
+        self.reminded = Some(at);
+        self.metrics.error(kind::CERTIFICATE);
+        tracing::error!(
+            kind = kind::CERTIFICATE,
+            file = %self.cert.path().display(),
+            days = (until - now).div_euclid(DAY),
+            "the client certificate for the mail server {}",
+            if until <= now { "has expired" } else { "expires soon" }
+        );
+    }
+}
+
+const DAY: i64 = 86_400;
+
 trait NotDelivered {
     fn classify_not_delivered(self) -> Outcome;
 }
@@ -460,6 +571,7 @@ impl Conn {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, reason = "tests")]
     use super::*;
 
     #[test]
@@ -480,5 +592,67 @@ mod tests {
             s.finish(&mut out);
             assert_eq!(out.as_slice(), dot_stuff(msg).as_slice(), "cut at {cut}");
         }
+    }
+
+    /// A self-signed certificate that began and ends this many days from now, and its key.
+    fn certificate(days: (i64, i64)) -> (rcgen::Certificate, rcgen::KeyPair) {
+        let mut params = rcgen::CertificateParams::new(vec!["mx.example.org".into()]).unwrap();
+        let now = time::OffsetDateTime::now_utc();
+        params.not_before = now + time::Duration::days(days.0);
+        params.not_after = now + time::Duration::days(days.1);
+        let key = rcgen::KeyPair::generate().unwrap();
+        (params.self_signed(&key).unwrap(), key)
+    }
+
+    #[test]
+    fn a_renewed_certificate_is_taken_over_and_a_bad_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+        let mut changes = 0;
+        let mut put = |path: &Path, text: &str| {
+            std::fs::write(path, text).unwrap();
+            changes += 10;
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(std::time::SystemTime::now() + Duration::from_secs(changes))
+                .unwrap();
+        };
+        // The one that signed it expires first, and counts too.
+        let ((old, old_key), (signer, _)) = (certificate((-5, 85)), certificate((-80, 10)));
+        put(&cert, &(old.pem() + &signer.pem()));
+        put(&key, &old_key.serialize_pem());
+
+        let metrics = DrainMetrics::new(&mut prometheus_client::registry::Registry::default());
+        let errors = |kind: &str| {
+            let labels = vec![("kind", kind.to_owned())];
+            metrics.errors.get_or_create(&labels).get()
+        };
+        let mut watched = Watched::new(ReloadingCert::new(&cert, &key).unwrap(), metrics.clone());
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let start = Instant::now();
+        // This many seconds from now, by both clocks.
+        let after = |s: i64| (now + s, start + Duration::from_secs(s.cast_unsigned()));
+        let mut look = |(now, at)| {
+            watched.look(now, at);
+            watched.cert.chain()
+        };
+        look(after(0));
+        look(after(60));
+        assert_eq!(errors(kind::CERTIFICATE), 1, "once a day");
+        look(after(DAY));
+        assert_eq!(errors(kind::CERTIFICATE), 2);
+        let (set_back, at) = (now - DAY, after(2 * DAY).1);
+        look((set_back, at));
+        assert_eq!(errors(kind::CERTIFICATE), 3, "a day on, whatever the clock");
+
+        // Only half of it is there yet.
+        let (new, new_key) = certificate((-1, 89));
+        put(&cert, &new.pem());
+        let kept = [old.der().clone(), signer.der().clone()];
+        assert_eq!(look(after(2 * DAY + 60)), kept);
+        assert_eq!(errors(kind::TLS), 1);
+        put(&key, &new_key.serialize_pem());
+        assert_eq!(look(after(2 * DAY + 120)), [new.der().clone()]);
+        look(after(4 * DAY));
+        assert_eq!((errors(kind::TLS), errors(kind::CERTIFICATE)), (1, 3));
     }
 }

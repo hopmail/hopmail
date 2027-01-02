@@ -26,7 +26,7 @@ flowchart LR
 
 Give the drain its own listener, reachable by nothing else: LMTP for hopmail-server, Stalwart, Dovecot or Cyrus; SMTP otherwise.
 
-- hopmail-server requires a client certificate: use the drain version that ships with it.
+- hopmail-server requires a client certificate: use the drain version that ships with it, and set `cert` and `key`. The name in the certificate must equal the relay's [`hostname`](relay-config.md), or hopmail-server won't trust the relay's results.
 - Aliases needn't exist there. Mail goes to each alias's target, a real mailbox.
 - It sees the drain as the client, so its own SPF result is meaningless; ours is in `Authentication-Results`.
 - Spam scoring and Sieve still apply, and belong there.
@@ -67,10 +67,23 @@ Give the drain its own listener, reachable by nothing else: LMTP for hopmail-ser
 | Key | Default | |
 | --- | --- | --- |
 | `lmtp` or `smtp` | required | `host:port` |
-| `starttls`, `ca` | `off`, system roots | `require` insists on STARTTLS, verified against `ca` |
+| `starttls`, `ca` | `off`, system roots | `require` insists on STARTTLS, and on a certificate for the host in `lmtp` or `smtp`, verified against `ca` |
+| `cert`, `key` | none | The client certificate to show, with its chain, and its key (PEM). Both or neither, and only with `starttls = "require"`. [More](#client-certificate) |
 | `timeout`, `helo` | `2m`, `hopmail-drain` | |
 | `fallback` | none | A mailbox for what the server refuses for good |
 | `add_headers` | `{}` | Extra `Name = "value"` headers on every message |
+
+## Client certificate
+
+With `cert` and `key` set:
+
+| | |
+| --- | --- |
+| **TLS** | 1.3 only. Mail waits in custody while the server offers less, or its certificate isn't for the host in `lmtp` or `smtp` |
+| **Renewal** | Replace both files. They're looked at every minute, and at a SIGHUP. What can't be loaded is an error with `kind="tls"`, and the old pair stays in use. `ca` is read at the start only, and its own expiry isn't watched: restart the drain after changing it |
+| **Expiry** | An error with `kind="certificate"`, daily, from 14 days ahead, or a third of its life if shorter ([NET.6](../security/network.md)) |
+
+The sandbox lets the drain read the directory each file is in, so a renewed one may be moved into place.
 
 ## Fallback
 

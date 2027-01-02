@@ -237,7 +237,8 @@ impl DrainConfig {
                 .map(PathBuf::from),
         );
         v.push(self.link.key.clone());
-        v.extend(self.deliver.ca.iter().cloned());
+        let d = &self.deliver;
+        v.extend([&d.ca, &d.cert, &d.key].into_iter().flatten().cloned());
         v
     }
 
@@ -249,6 +250,12 @@ impl DrainConfig {
         }
         if d.deliver.lmtp.is_some() == d.deliver.smtp.is_some() {
             return bad("drain.deliver needs exactly one of `lmtp` or `smtp`".into());
+        }
+        if d.deliver.cert.is_some() != d.deliver.key.is_some() {
+            return bad("drain.deliver needs both `cert` and `key`, or neither".into());
+        }
+        if d.deliver.cert.is_some() && d.deliver.starttls != StartTls::Require {
+            return bad("drain.deliver.cert needs `starttls = \"require\"`: a certificate is only shown inside TLS".into());
         }
         if let Some(f) = &d.deliver.fallback
             && !is_address(f)
@@ -1026,6 +1033,11 @@ pub struct Deliver {
     pub starttls: StartTls,
     /// CA for downstream's certificate (PEM). The system roots if unset.
     pub ca: Option<PathBuf>,
+    /// The certificate shown to a downstream that asks for one (PEM, leaf first), reloaded when it
+    /// changes. Needs `key` and `starttls = "require"`, and makes TLS 1.3 the only version.
+    pub cert: Option<PathBuf>,
+    /// The private key for `cert` (PEM).
+    pub key: Option<PathBuf>,
     /// How long downstream may take per command before the delivery counts as failed.
     #[serde(default = "default_deliver_timeout")]
     pub timeout: Span,
@@ -1089,6 +1101,28 @@ mod tests {
             DrainFile::parse(&limited(DRAIN)).is_err(),
             "nowhere for the notices"
         );
+    }
+
+    #[test]
+    fn a_client_certificate_has_its_key_and_starttls() {
+        let with = |more: &str| {
+            DrainFile::parse(&DRAIN.replacen("deliver = { ", &format!("deliver = {{ {more}, "), 1))
+        };
+        let (cert, key) = (r#"cert = "/tls/c.pem""#, r#"key = "/tls/k.pem""#);
+        let tls = r#"starttls = "require""#;
+        let drain = with(&[tls, cert, key].join(", ")).unwrap().drain;
+        for file in ["/tls/c.pem", "/tls/k.pem"] {
+            assert!(drain.files().contains(&file.into()), "the sandbox needs it");
+        }
+        assert!(with(tls).is_ok());
+        for (bad, why) in [
+            ([tls, cert].join(", "), "both"),
+            ([tls, key].join(", "), "both"),
+            ([cert, key].join(", "), "starttls"),
+        ] {
+            let e = with(&bad).unwrap_err().to_string();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
-//! TLS material from PEM files: the SMTP server config, whose certificate reloads when the file
-//! changes, and CA roots for the drain's STARTTLS to downstream. The link has its own
-//! (`crate::link`).
+//! TLS material from PEM files: certificates that reload when their files change, for the SMTP
+//! server config and for the drain's side of STARTTLS to downstream, and the CA roots for the
+//! latter. The link has its own (`crate::link`).
 //!
 //! Every config uses the aws-lc-rs provider, whose default key exchange prefers the post-quantum
 //! hybrid X25519MLKEM768.
@@ -9,10 +9,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
+use rustls::SignatureScheme;
+use rustls::client::ResolvesClientCert;
 use rustls::pki_types::pem::{self, PemObject as _};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
+use x509_parser::prelude::FromDer as _;
+
+/// How often certificate files are looked at (NET.5).
+pub const LOOK: Duration = Duration::from_secs(60);
+/// How often a certificate that expires soon is mentioned (NET.6).
+pub const REMIND: Duration = Duration::from_hours(24);
 
 /// The process-wide crypto provider. Installs it on first use.
 pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
@@ -60,9 +68,10 @@ fn mtime(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
-/// A server certificate that follows its files: [`ReloadingCert::reload_if_changed`] (called on
-/// a timer and on SIGHUP) swaps in the new certificate when either file's mtime moves. A file
-/// that fails to load keeps the old certificate and is logged with `kind = "tls"`.
+/// A certificate that follows its files, for a server or a client:
+/// [`ReloadingCert::reload_if_changed`] (called on a timer and on SIGHUP) swaps in the new
+/// certificate when either file's mtime moves. A file that fails to load keeps the old certificate
+/// and is logged with `kind = "tls"`.
 #[derive(Debug)]
 pub struct ReloadingCert {
     cert: PathBuf,
@@ -81,26 +90,29 @@ impl ReloadingCert {
         }))
     }
 
-    /// Reloads if either file changed. Returns whether a new certificate is in place.
+    /// Reloads if either file changed, and logs what came of it. Returns whether a new certificate
+    /// is in place.
     pub fn reload_if_changed(&self) -> bool {
+        self.try_reload().unwrap_or_else(|e| {
+            tracing::error!(kind = crate::telemetry::kind::TLS, error = %e, "TLS certificate reload failed; keeping the old one");
+            false
+        })
+    }
+
+    /// [`reload_if_changed`](Self::reload_if_changed), leaving it to the caller to report why the
+    /// files couldn't be loaded. The old certificate stays, and the next call tries again.
+    pub fn try_reload(&self) -> Result<bool, TlsError> {
         let (cm, km) = (mtime(&self.cert), mtime(&self.key));
         {
             let cur = self.current.read().expect("cert lock is never poisoned");
             if cur.1 == cm && cur.2 == km {
-                return false;
+                return Ok(false);
             }
         }
-        match certified_key(&self.cert, &self.key) {
-            Ok(ck) => {
-                *self.current.write().expect("cert lock is never poisoned") = (ck, cm, km);
-                tracing::info!(cert = %self.cert.display(), "TLS certificate reloaded");
-                true
-            }
-            Err(e) => {
-                tracing::error!(kind = crate::telemetry::kind::TLS, error = %e, "TLS certificate reload failed; keeping the old one");
-                false
-            }
-        }
+        let ck = certified_key(&self.cert, &self.key)?;
+        *self.current.write().expect("cert lock is never poisoned") = (ck, cm, km);
+        tracing::info!(cert = %self.cert.display(), "TLS certificate reloaded");
+        Ok(true)
     }
 
     /// Polls for changes every `every`, and on SIGHUP, until the task is dropped.
@@ -134,14 +146,18 @@ impl ReloadingCert {
         })
     }
 
+    fn current(&self) -> Arc<CertifiedKey> {
+        Arc::clone(&self.current.read().expect("cert lock is never poisoned").0)
+    }
+
     /// The certificate chain in use, leaf first.
     pub fn chain(&self) -> Vec<CertificateDer<'static>> {
-        self.current
-            .read()
-            .expect("cert lock is never poisoned")
-            .0
-            .cert
-            .clone()
+        self.current().cert.clone()
+    }
+
+    /// The certificate's file.
+    pub fn path(&self) -> &Path {
+        &self.cert
     }
 
     /// The certificate's modification time, for listeners that restart on change.
@@ -153,9 +169,45 @@ impl ReloadingCert {
 
 impl ResolvesServerCert for ReloadingCert {
     fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        Some(Arc::clone(
-            &self.current.read().expect("cert lock is never poisoned").0,
-        ))
+        Some(self.current())
+    }
+}
+
+/// The same certificate whichever CAs the server names: there's no other to choose.
+impl ResolvesClientCert for ReloadingCert {
+    fn resolve(&self, _: &[&[u8]], _: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
+        Some(self.current())
+    }
+
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
+/// When a certificate is valid, in seconds since 1970.
+#[derive(Clone, Copy, Debug)]
+pub struct Validity {
+    /// The first second it is.
+    pub from: i64,
+    /// The last second it is.
+    pub until: i64,
+}
+
+impl Validity {
+    /// That of `cert`, if it can be read.
+    pub fn of(cert: &CertificateDer<'_>) -> Option<Self> {
+        let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert).ok()?;
+        Some(Self {
+            from: cert.validity().not_before.timestamp(),
+            until: cert.validity().not_after.timestamp(),
+        })
+    }
+
+    /// NET.6: within 14 days of the end, or a third of its life if that's shorter.
+    pub fn ends_soon(self, now: i64) -> bool {
+        const DAY: i64 = 86_400;
+        let notice = (14 * DAY).min((self.until - self.from) / 3);
+        now >= self.until - notice
     }
 }
 
@@ -190,4 +242,22 @@ pub enum TlsError {
     /// rustls refused the material.
     #[error(transparent)]
     Rustls(#[from] rustls::Error),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ends_soon_14_days_ahead_or_a_third_of_a_short_life() {
+        let soon = |from: i64, until: i64| {
+            let (from, until) = (from * 86_400, until * 86_400);
+            Validity { from, until }.ends_soon(0)
+        };
+        assert!(!soon(-76, 15));
+        assert!(soon(-76, 14));
+        assert!(!soon(-4, 3), "seven days, a third is two and a bit");
+        assert!(soon(-5, 2));
+        assert!(soon(-90, -1), "over");
+    }
 }

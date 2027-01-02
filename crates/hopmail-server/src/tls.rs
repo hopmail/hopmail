@@ -7,7 +7,7 @@ use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 use std::time::{Duration, SystemTime};
 
 use hopmail_core::telemetry::kind;
-use hopmail_core::tls::{ReloadingCert, TlsError, load_certs, roots};
+use hopmail_core::tls::{ReloadingCert, TlsError, Validity, load_certs, roots};
 use rustls::crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs as crypto};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::server::danger::ClientCertVerifier;
@@ -25,7 +25,6 @@ use crate::wire::Stream;
 
 /// How long a peer may take to shake hands.
 const HANDSHAKE: Duration = Duration::from_secs(10);
-const DAY: i64 = 86_400;
 
 /// Who connects.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,11 +223,11 @@ impl Tls {
             .cert
             .chain()
             .iter()
-            .map(|c| (cert, validity(c)))
+            .map(|c| (cert, Validity::of(c)))
             .collect();
         if let Some(ca) = self.clients.ca() {
             let bundle = load_certs(ca).unwrap_or_default();
-            all.extend(bundle.iter().map(|c| (ca, validity(c))));
+            all.extend(bundle.iter().map(|c| (ca, Validity::of(c))));
         }
         let mut first = i64::MAX;
         let mut soon = Vec::new();
@@ -258,28 +257,6 @@ pub fn is_post_quantum(group: NamedGroup) -> bool {
         group,
         NamedGroup::X25519MLKEM768 | NamedGroup::secp256r1MLKEM768
     )
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Validity {
-    from: i64,
-    until: i64,
-}
-
-impl Validity {
-    /// NET.6: within 14 days of the end, or a third of its life if that's shorter.
-    fn ends_soon(self, now: i64) -> bool {
-        let notice = (14 * DAY).min((self.until - self.from) / 3);
-        now >= self.until - notice
-    }
-}
-
-fn validity(cert: &CertificateDer<'_>) -> Option<Validity> {
-    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert).ok()?;
-    Some(Validity {
-        from: cert.validity().not_before.timestamp(),
-        until: cert.validity().not_after.timestamp(),
-    })
 }
 
 fn peer_certificate(leaf: &CertificateDer<'_>) -> std::io::Result<PeerCertificate> {
@@ -565,20 +542,6 @@ pub(crate) mod tests {
         assert!(shake(&tls, moved).await.0.is_ok());
     }
 
-    /// NET.6.
-    #[test]
-    fn warns_14_days_ahead_or_a_third_of_a_short_life() {
-        let soon = |from: i64, until: i64| {
-            let (from, until) = (from * DAY, until * DAY);
-            Validity { from, until }.ends_soon(0)
-        };
-        assert!(!soon(-76, 15));
-        assert!(soon(-76, 14));
-        assert!(!soon(-4, 3), "seven days, a third is two and a bit");
-        assert!(soon(-5, 2));
-        assert!(soon(-90, -1), "over");
-    }
-
     #[test]
     fn every_certificate_in_use_is_watched() {
         let (ca, service, dir) = (Ca::new(), Ca::new(), TempDir::new().unwrap());
@@ -591,7 +554,7 @@ pub(crate) mod tests {
         let (first, soon) = tls.expiry(now);
         let files: Vec<_> = soon.iter().map(|(path, _)| path.clone()).collect();
         assert_eq!(files, [dir.path().join("cert.pem"), bundle]);
-        assert!((first - now - 5 * DAY).abs() < 10);
+        assert!((first - now - 5 * 86_400).abs() < 10);
     }
 
     #[test]

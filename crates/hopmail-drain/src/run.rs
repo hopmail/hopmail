@@ -5,6 +5,7 @@ use std::sync::Arc;
 use hopmail_core::config::DrainConfig;
 use hopmail_core::hash::HashKey;
 use hopmail_core::seal::{Opener, Recipients};
+use hopmail_core::tls::ReloadingCert;
 use prometheus_client::registry::Registry;
 use tokio::sync::watch;
 use tracing::{error, info};
@@ -21,6 +22,8 @@ pub struct Prepared {
     pub link: quinn::ClientConfig,
     /// Seals the relay's stored fields again, when it asks.
     pub resealer: Arc<Resealer>,
+    /// The certificate shown to the mail server, if there is one. [`run`] keeps it current.
+    pub client_cert: Option<Arc<ReloadingCert>>,
 }
 
 impl std::fmt::Debug for Prepared {
@@ -63,6 +66,7 @@ pub fn prepare(cfg: &DrainConfig, registry: &mut Registry) -> Result<Prepared, S
     };
     let resealer = Arc::new(Resealer::new(Arc::clone(&opener), reseal_to));
     let downstream = Downstream::new(&cfg.deliver)?;
+    let client_cert = downstream.certificate();
     let metrics = DrainMetrics::new(registry);
     let headers = cfg
         .deliver
@@ -92,6 +96,7 @@ pub fn prepare(cfg: &DrainConfig, registry: &mut Registry) -> Result<Prepared, S
         metrics,
         link,
         resealer,
+        client_cert,
     })
 }
 
@@ -109,6 +114,7 @@ pub async fn run(
         metrics,
         link,
         resealer,
+        client_cert,
     } = prepared;
     if let Err(e) = custody.take_back(|b| proc.id_of(b)).await {
         metrics.error(hopmail_core::telemetry::kind::SPOOL_IO);
@@ -124,7 +130,7 @@ pub async fn run(
         });
     }
     {
-        let stop = shutdown.clone();
+        let (stop, worker_metrics) = (shutdown.clone(), metrics.clone());
         let (n, retry) = (cfg.concurrency as usize, cfg.retry_interval.get());
         let limits = crate::worker::Limits {
             refused_max: cfg.refused_max.map(hopmail_core::units::ByteSize::bytes),
@@ -137,7 +143,15 @@ pub async fn run(
                 .then(|| cfg.deferred_max.get()),
         };
         tasks.spawn(async move {
-            crate::worker::run(custody, proc, n, retry, limits, metrics, stop).await
+            crate::worker::run(custody, proc, n, retry, limits, worker_metrics, stop).await
+        });
+    }
+    if let Some(cert) = client_cert {
+        let watch = crate::deliver::watch(cert, metrics, shutdown.clone())
+            .map_err(|e| format!("listening for SIGHUP: {e}"))?;
+        tasks.spawn(async move {
+            watch.await;
+            Ok(())
         });
     }
     if let Some(addr) = ops {

@@ -713,6 +713,8 @@ mod tests {
             smtp: Some(addr),
             starttls: hopmail_core::config::StartTls::Off,
             ca: None,
+            cert: None,
+            key: None,
             timeout: hopmail_core::units::Span(std::time::Duration::from_secs(5)),
             helo: "drain.test".into(),
             fallback: fallback.map(Into::into),

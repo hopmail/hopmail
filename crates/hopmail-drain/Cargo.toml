@@ -46,7 +46,6 @@ redb.workspace = true
 thiserror.workspace = true
 hex.workspace = true
 sha2.workspace = true
-x509-parser.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true

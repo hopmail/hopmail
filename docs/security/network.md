@@ -31,8 +31,8 @@ No 143, 587, 110, or plain 80.
 | **NET.2** | Post-quantum hybrid groups first; between our own parts, nothing else | CRY.3 |
 | **NET.3** | No early data | Replays |
 | **NET.4** | Peers are checked by name; public ones against the host's roots, private ones against a configured CA | A valid certificate for someone else is still someone else |
-| **NET.5** | Certificates and trust files reload when they change | Short-lived ones must be painless |
-| **NET.6** | hopmail warns when a certificate it uses expires within 14 days, or a third of its life if shorter | |
+| **NET.5** | Certificates and trust files reload when they change. The one exception is the CA [the drain](../operate/drain.md) checks the mail server against: it's read at the start | Short-lived ones must be painless |
+| **NET.6** | hopmail warns when a certificate it uses expires within 14 days, or a third of its life if shorter. The same CA is the exception | |
 | **NET.7** | The client address from a proxy is used for rate limits and logs only, and only from listed proxies | It's a hint |
 
 > [!NOTE]
