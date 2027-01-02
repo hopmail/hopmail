@@ -110,6 +110,12 @@ impl From<Error> for Stop {
 
 impl From<Refusal> for Stop {
     fn from(refusal: Refusal) -> Self {
+        Self::Reply(refusal.into())
+    }
+}
+
+impl From<Refusal> for Reply {
+    fn from(refusal: Refusal) -> Self {
         let (code, text) = match refusal {
             Refusal::NotFound => ("NONEXISTENT", "It isn't there any more"),
             Refusal::NoSuchMailbox => ("TRYCREATE", "There's no such mailbox"),
@@ -122,6 +128,6 @@ impl From<Refusal> for Stop {
             Refusal::OverLimit => ("LIMIT", "A limit is reached"),
             _ => ("CANNOT", "That can't be done"),
         };
-        Reply::no(code, text).into()
+        Self::no(code, text)
     }
 }

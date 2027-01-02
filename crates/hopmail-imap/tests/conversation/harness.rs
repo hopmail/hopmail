@@ -1,6 +1,7 @@
 //! A client that says what a test tells it, and a store that a test can hinder.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,16 +12,27 @@ use hopmail_model::contract::{Desk, Person};
 use hopmail_model::memory::MemoryStore;
 use hopmail_model::{
     ByteRange, Client as Peer, Commit, Credential, Decoded, DeliveryFacts, Ended, Error, Filter,
-    HeaderForm, HeaderValue, Listing, Mail, MailChanges, MailWrite, MailboxId, Mailboxes, Message,
-    MessageId, ObjectId, ObjectInfo, Objects, Parsed, Parser, Parsers, Part, Plaintext, Profile,
-    Protocol, Query, QueryAnswer, Result, Session, SignIn, Snippet, State, Store, Summary, Thread,
-    ThreadId, Uid, WriteId, Written,
+    HeaderForm, HeaderValue, Listing, Mail, MailChange, MailChanges, MailWrite, MailboxId,
+    Mailboxes, Message, MessageId, NewMessage, ObjectId, ObjectInfo, Objects, OnRefusal, Parsed,
+    Parser, Parsers, Part, Plaintext, Profile, Protocol, Query, QueryAnswer, Refusal, Result, Role,
+    Session, SignIn, Snippet, State, Store, Summary, Thread, ThreadId, Uid, WriteId, Written,
 };
 use hopmail_parse::MessageReader;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, duplex};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
+
+/// What happens at a write.
+pub enum Step {
+    Nothing,
+    /// Someone else changes this first.
+    After(MailChange),
+    /// The first of the changes is refused.
+    Refuse(Refusal),
+    /// It's made, and then the store is [mute](Hindrance::mute).
+    Mute,
+}
 
 /// What gets in the way between the front end and the store.
 #[derive(Default)]
@@ -29,6 +41,12 @@ pub struct Hindrance {
     pub most: Mutex<Option<usize>>,
     /// How many writes are made without their answer arriving.
     pub lost: AtomicUsize,
+    /// What happens at each of the next writes.
+    pub script: Mutex<VecDeque<Step>>,
+    /// Whether the store no longer says what state it's in.
+    pub mute: AtomicBool,
+    /// How many times it won't list a mailbox.
+    pub unlisted: AtomicUsize,
     /// The ids of the writes that came.
     pub writes: Mutex<Vec<WriteId>>,
     /// The most bytes read at once.
@@ -76,7 +94,20 @@ impl Parser for Watched {
     }
 }
 
+/// Takes one off. Gives whether there was any.
+fn one_less(count: &AtomicUsize) -> bool {
+    let less = |n: usize| n.checked_sub(1);
+    count
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, less)
+        .is_ok()
+}
+
 impl Hindrance {
+    /// Sets what happens at the next writes.
+    pub fn plan(&self, steps: impl IntoIterator<Item = Step>) {
+        self.script.lock().unwrap().extend(steps);
+    }
+
     fn fits(&self, n: usize) -> Result<()> {
         match *self.most.lock().unwrap() {
             Some(max) if n > max => Err(Error::TooLarge { max: max as u64 }),
@@ -121,6 +152,9 @@ impl Session for HinderedSession {
         self.session.ended().await
     }
     async fn state(&self) -> Result<State> {
+        if self.how.mute.load(Ordering::Relaxed) {
+            return Err(Error::Unavailable);
+        }
         self.session.state().await
     }
     async fn changed(&self, after: Commit) -> Result<Commit> {
@@ -162,6 +196,9 @@ impl Mail for HinderedSession {
     }
     async fn list(&self, mailbox: MailboxId, after: Option<Uid>, limit: usize) -> Result<Listing> {
         self.how.lists.fetch_add(1, Ordering::Relaxed);
+        if one_less(&self.how.unlisted) {
+            return Err(Error::Unavailable);
+        }
         let listing = self.inner().list(mailbox, after, limit).await?;
         self.how.fits(listing.messages.len())?;
         Ok(listing)
@@ -202,13 +239,33 @@ impl Mail for HinderedSession {
         self.how
             .changes
             .fetch_max(write.changes.len(), Ordering::Relaxed);
-        let written = self.inner().write(write).await?;
-        let lose = |n: usize| n.checked_sub(1);
-        let lost = self
-            .how
-            .lost
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, lose);
-        if lost.is_ok() {
+        let step = self.how.script.lock().unwrap().pop_front();
+        let written = match step {
+            Some(Step::Refuse(refusal)) => {
+                let all = write.on_refusal == OnRefusal::MakeNone;
+                let mut rest = write.clone();
+                rest.changes
+                    .drain(..if all { rest.changes.len() } else { 1 });
+                let mut written = self.inner().write(&rest).await?;
+                if all {
+                    written.answers = vec![Err(Refusal::Abandoned); write.changes.len() - 1];
+                }
+                written.answers.insert(0, Err(refusal));
+                written
+            }
+            Some(Step::After(change)) => {
+                self.inner().write(&MailWrite::new(vec![change])).await?;
+                self.inner().write(write).await?
+            }
+            step => {
+                let written = self.inner().write(write).await?;
+                if matches!(step, Some(Step::Mute)) {
+                    self.how.mute.store(true, Ordering::Relaxed);
+                }
+                written
+            }
+        };
+        if one_less(&self.how.lost) {
             return Err(Error::Unavailable);
         }
         Ok(written)
@@ -310,6 +367,23 @@ impl Office {
         self.desk
             .deliver(&["From: Bob <bob@example.net>", &subject], "Hello")
             .await
+    }
+
+    /// Adds `n` messages with so many long keywords that a write has room for some 60 of them.
+    pub async fn add_heavy(&self, n: usize) -> Vec<MessageId> {
+        let inbox = self.desk.role(Role::Inbox).await;
+        let object = self.desk.upload(b"A: b\r\n\r\n".to_vec()).await;
+        let keywords = (0..250).map(|n| format!("{n:0>250}").parse().unwrap());
+        let keywords: BTreeSet<_> = keywords.collect();
+        let (mut ids, mut changes) = (Vec::new(), Vec::new());
+        for _ in 0..n {
+            let mut new = NewMessage::new(object, inbox);
+            new.keywords.clone_from(&keywords);
+            ids.push(new.id);
+            changes.push(MailChange::AddMessage(new));
+        }
+        self.desk.write(changes).await;
+        ids
     }
 
     /// Delivers `n` messages, with the subjects `1`, `2` and so on.

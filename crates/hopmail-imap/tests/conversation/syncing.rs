@@ -305,6 +305,33 @@ async fn a_client_that_comes_back_hears_what_it_missed() {
         .says(["* VANISHED (EARLIER) 2:3"]);
 }
 
+/// An open end reaches past the last message there is: those that went may have been the last.
+#[tokio::test]
+async fn an_open_end_covers_the_last_ones_that_went() {
+    let office = office().await;
+    let ids = office.deliver_many(5).await;
+    let known = commit(&office).await;
+    let mut client = office.ada().await;
+    client.say("ENABLE QRESYNC").await.ok();
+    remove(&office, ids[1]).await;
+    remove(&office, ids[4]).await;
+    client.say("SELECT INBOX").await.ok();
+    let fetch = |set| format!("UID FETCH {set} UID (CHANGEDSINCE {known} VANISHED)");
+    for (set, gone) in [("1:*", "2,5"), ("*:3", "5"), ("9:*", "5"), ("1:4", "2")] {
+        let answer = client.say(&fetch(set)).await;
+        answer.says([format!("* VANISHED (EARLIER) {gone}")]).ok();
+    }
+    client.say(&fetch("*")).await.says::<&str>([]).ok();
+    for at in [0, 2, 3] {
+        remove(&office, ids[at]).await;
+    }
+    client.say("SELECT INBOX").await.ok();
+    client
+        .say(&fetch("1:*"))
+        .await
+        .says(["* VANISHED (EARLIER) 1:5"]);
+}
+
 /// A token that's too old, and one from a commit that hasn't happened: every UID that's gone is
 /// told (docs/storage/journal.md).
 #[tokio::test]

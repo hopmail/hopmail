@@ -10,10 +10,12 @@ use hopmail_model::{
     State, Uid,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::task::yield_now;
 
 use crate::command::{Resync, Set};
+use crate::conn::Conn;
 use crate::names::Tree;
-use crate::reply::{Done, Reply};
+use crate::reply::{Done, Over, Reply, Stop};
 use crate::session::{PAGE, Signed};
 
 /// Messages listed at once.
@@ -44,6 +46,8 @@ pub(crate) struct View {
     pub entries: Vec<Entry>,
     /// Everything up to here has been looked at.
     pub state: State,
+    /// Whether messages that are new may be missing, since the store couldn't say which they are.
+    behind: bool,
     /// UIDs that are gone, and since when, but the client can't be told yet.
     gone: Vec<(u32, Commit)>,
     /// What the client knows already, from the answer to its own command: messages, and the
@@ -75,8 +79,23 @@ impl View {
         let count = self.entries.len();
         let mut ranges: Vec<Range<usize>> = match set {
             Set::Saved => {
-                let found = saved.iter().filter_map(|uid| self.at(*uid));
-                found.map(|at| at..at + 1).collect()
+                // Both go up, so what one is found at is where to look for the next.
+                let (mut ranges, mut next) = (Vec::<Range<usize>>::new(), 0);
+                for uid in saved {
+                    let is_before = |e: &Entry| e.uid < *uid;
+                    if self.entries.get(next).is_some_and(is_before) {
+                        next += self.entries[next..].partition_point(is_before);
+                    }
+                    if self.entries.get(next).is_none_or(|e| e.uid != *uid) {
+                        continue;
+                    }
+                    match ranges.last_mut() {
+                        Some(last) if last.end == next => last.end += 1,
+                        _ => ranges.push(next..next + 1),
+                    }
+                    next += 1;
+                }
+                ranges
             }
             Set::Ranges(ranges) if uid => {
                 let last = self.last_uid();
@@ -137,11 +156,25 @@ pub(crate) fn take(ranges: &mut Vec<Range<usize>>, n: usize) -> Vec<usize> {
     taken
 }
 
+/// Numbers as the first and last of each row without gaps.
+fn runs(numbers: impl IntoIterator<Item = u32>) -> impl Iterator<Item = (u32, u32)> {
+    let mut numbers = numbers.into_iter().peekable();
+    std::iter::from_fn(move || {
+        let first = numbers.next()?;
+        let mut last = first;
+        while let Some(next) = last.checked_add(1)
+            && numbers.next_if_eq(&next).is_some()
+        {
+            last = next;
+        }
+        Some((first, last))
+    })
+}
+
 /// Numbers that go up, as a set: `1:3,5`.
 pub(crate) fn compact(numbers: impl IntoIterator<Item = u32>) -> String {
     let mut out = String::new();
-    let mut run: Option<(u32, u32)> = None;
-    let mut close = |(a, b): (u32, u32)| {
+    for (a, b) in runs(numbers) {
         if !out.is_empty() {
             out.push(',');
         }
@@ -151,18 +184,29 @@ pub(crate) fn compact(numbers: impl IntoIterator<Item = u32>) -> String {
         } else {
             write!(out, "{a}:{b}")
         };
-    };
-    for n in numbers {
-        run = match run {
-            Some((a, b)) if b.checked_add(1) == Some(n) => Some((a, n)),
-            other => {
-                other.into_iter().for_each(&mut close);
-                Some((n, n))
-            }
-        };
     }
-    run.into_iter().for_each(&mut close);
     out
+}
+
+/// Says a line that ends with numbers as a set, a part at a time. There's at least one.
+pub(crate) async fn put_set<S: AsyncRead + AsyncWrite + Send + Unpin>(
+    conn: &mut Conn<S>,
+    before: &str,
+    numbers: impl IntoIterator<Item = u32>,
+) -> Result<(), Over> {
+    conn.begin(format_args!("{before}"));
+    let mut comma = "";
+    for (a, b) in runs(numbers) {
+        if a == b {
+            conn.put(format_args!("{comma}{a}"));
+        } else {
+            conn.put(format_args!("{comma}{a}:{b}"));
+        }
+        comma = ",";
+        conn.flush_some().await?;
+    }
+    conn.end(format_args!(""));
+    Ok(())
 }
 
 /// An entry's sequence number.
@@ -219,6 +263,8 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
     /// Some messages with UIDs after `after`: as many as fit in one answer, and at least one.
     pub(crate) async fn some(&self, mailbox: MailboxId, after: u32) -> Result<Listing, Error> {
         let mut limit = LIST;
+        // A store may answer at once, and this is called over and over.
+        yield_now().await;
         loop {
             let listed = self.mail.list(mailbox, Uid::new(after), limit).await;
             match listed {
@@ -231,6 +277,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
     /// Some of what has changed since a state.
     async fn changes(&self, since: State) -> Result<MailChanges, Error> {
         let mut limit = PAGE;
+        yield_now().await;
         loop {
             match self.mail.changes(since, Some(limit)).await {
                 Err(Error::TooLarge { .. }) if limit > 1 => limit /= 2,
@@ -273,6 +320,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
             entries: Vec::with_capacity(messages),
             // Until the first page says.
             state: self.session.state().await?,
+            behind: false,
             gone: Vec::new(),
             told: HashMap::new(),
             keywords: BTreeSet::new(),
@@ -408,6 +456,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
             }
             if let Some(view) = &mut self.view {
                 view.state = since;
+                view.behind = true;
             }
         }
         if let Some(view) = &mut self.view {
@@ -424,14 +473,15 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
                 "* OK [HIGHESTMODSEQ {highest}] More is to come\r\n"
             ));
         }
-        if changed {
+        if self.view.as_ref().is_some_and(|view| view.behind) {
             self.add_new().await?;
         }
         Ok(())
     }
 
-    /// Moves on past a commit in which the client's own command did everything.
-    pub(crate) async fn past(&mut self, state: State) -> Done<()> {
+    /// Moves on past a commit in which the client's own command did everything. It's made by then,
+    /// so a store that can't say more changes nothing about the answer.
+    pub(crate) async fn past(&mut self, state: State) -> Result<(), Over> {
         if let Some(view) = &mut self.view {
             if state.commit == view.state.commit {
                 return Ok(());
@@ -443,7 +493,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
             }
         }
         // Someone else did something too.
-        self.refresh(false).await
+        self.refresh_after(false).await
     }
 
     fn note_gone(&mut self, page: &MailChanges) {
@@ -467,8 +517,8 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
             messages.sort_by_key(|m| m.as_ref()?.places.get(&mailbox).map(|p| p.uid));
             for message in messages.into_iter().flatten() {
                 self.put_if_changed(&message);
+                self.conn.flush_some().await?;
             }
-            self.conn.flush_some().await?;
         }
         Ok(())
     }
@@ -514,11 +564,11 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
                 if known {
                     if placed.modified > since && !told {
                         self.put_placed(next, &placed);
+                        self.conn.flush_some().await?;
                     }
                     next += 1;
                 }
             }
-            self.conn.flush_some().await?;
             if !page.more {
                 break;
             }
@@ -557,14 +607,24 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
         let mut gone: Vec<u32> = view.gone.drain(..).map(|(uid, _)| uid).collect();
         gone.sort_unstable();
         gone.dedup();
-        let places: Vec<_> = gone.iter().filter_map(|uid| view.at(*uid)).collect();
-        view.entries.retain(|e| gone.binary_search(&e.uid).is_err());
+        // Both go up, so one walk along them finds them all.
+        let (mut places, mut at, mut next) = (Vec::with_capacity(gone.len()), 0, 0);
+        view.entries.retain(|e| {
+            while gone.get(next).is_some_and(|uid| *uid < e.uid) {
+                next += 1;
+            }
+            let stays = gone.get(next) != Some(&e.uid);
+            if !stays {
+                places.push(at);
+            }
+            at += 1;
+            stays
+        });
         let highest = view.highest();
         if self.qresync {
-            let gone = compact(gone);
-            self.conn.put(format_args!(
-                "* VANISHED {gone}\r\n* OK [HIGHESTMODSEQ {highest}] Newest\r\n"
-            ));
+            put_set(self.conn, "* VANISHED ", gone).await?;
+            self.conn
+                .put(format_args!("* OK [HIGHESTMODSEQ {highest}] Newest\r\n"));
             return Ok(());
         }
         // From the end, so that the numbers of those still to come stay.
@@ -583,11 +643,16 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
         let (mailbox, before) = (view.mailbox, view.entries.len());
         // One that's gone but not told of still has the highest UID the client knows.
         let mut after = view.last_uid();
+        let mut failed = None;
         loop {
             let page = match self.some(mailbox, after).await {
+                Ok(page) => page,
                 // The mailbox was removed. It stays selected, and empty.
-                Err(Error::NotFound) => return Ok(()),
-                page => page?,
+                Err(Error::NotFound) => break,
+                Err(error) => {
+                    failed = Some(error);
+                    break;
+                }
             };
             let max = self.imap.settings.max_selected;
             let Some(view) = &mut self.view else { break };
@@ -604,11 +669,15 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
                 break;
             }
         }
-        let count = self.view.as_ref().map_or(0, |v| v.entries.len());
-        if count > before {
-            self.conn.put(format_args!("* {count} EXISTS\r\n"));
+        // What was added counts, even if there's more.
+        if let Some(view) = &mut self.view {
+            view.behind = failed.is_some();
+            let count = view.entries.len();
+            if count > before {
+                self.conn.put(format_args!("* {count} EXISTS\r\n"));
+            }
         }
-        Ok(())
+        failed.map_or(Ok(()), |error| Err(Stop::from(error)))
     }
 
     /// Which entries have changed since a commit, in order. Costs what changed, unless the store
@@ -698,9 +767,14 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
             None => vec![(1, u32::MAX)],
             Some(Set::Saved) => self.saved.iter().map(|uid| (*uid, *uid)).collect(),
             Some(Set::Ranges(ranges)) => {
-                let or_last = |n: u32| if n == 0 { last.max(1) } else { n };
-                let ranges = ranges.iter().map(|&(a, b)| (or_last(a), or_last(b)));
-                ranges.map(|(a, b)| (a.min(b), a.max(b))).collect()
+                let last = last.max(1);
+                let ranges = ranges.iter().map(|&(a, b)| match (a, b) {
+                    (0, 0) => (last, last),
+                    // An open end: also those that came after the last one there is, and went.
+                    (0, n) | (n, 0) => (n.min(last), u32::MAX),
+                    (a, b) => (a.min(b), a.max(b)),
+                });
+                ranges.collect()
             }
         };
         wanted.sort_unstable();
@@ -800,10 +874,10 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
             for ((at, entry), message) in now.iter().zip(&messages) {
                 if let Some(message) = message {
                     self.put_message_flags(*at, entry.uid, message);
+                    self.conn.flush_some().await?;
                 }
             }
             rest = later;
-            self.conn.flush_some().await?;
         }
         Ok(())
     }
@@ -828,6 +902,7 @@ mod tests {
                 incarnation: Incarnation::from_bytes([0; 16]),
                 commit: Commit(9),
             },
+            behind: false,
             gone: Vec::new(),
             told: HashMap::new(),
             keywords: BTreeSet::new(),

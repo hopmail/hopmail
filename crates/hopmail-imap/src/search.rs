@@ -5,11 +5,13 @@ use std::ops::Range;
 
 use hopmail_model::{Commit, Filter, Query, Uid, UidSet};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::task::yield_now;
 
+use crate::command::Set;
 use crate::grammar::{Give, Key, Search};
 use crate::reply::{Done, Reply, Stop};
 use crate::session::{PAGE, Signed};
-use crate::view::{View, compact, number, take};
+use crate::view::{Entry, View, number, put_set, take};
 
 /// How many messages one query is about. Its answer names no more than that.
 const SPAN: usize = 50_000;
@@ -38,6 +40,8 @@ pub(crate) fn both(a: &[Range<usize>], b: &[Range<usize>]) -> Vec<Range<usize>> 
 struct Plan<'a> {
     view: &'a View,
     saved: &'a [u32],
+    /// What `$` means here, once it's known: there may be a lot to go through.
+    found: Option<Vec<Range<usize>>>,
     /// How many more ranges there may be.
     room: usize,
 }
@@ -51,13 +55,22 @@ impl Plan<'_> {
             Key::Deleted => Filter::MarkedDeleted(self.view.mailbox),
             Key::Is(filter) => filter,
             Key::In(set, uid) => {
-                let ranges = self.view.resolve(&set, uid, self.saved)?;
+                let ranges = match (&set, self.found.take()) {
+                    (Set::Saved, Some(found)) => found,
+                    (_, found) => {
+                        self.found = found;
+                        self.view.resolve(&set, uid, self.saved)?
+                    }
+                };
                 self.room = self.room.checked_sub(ranges.len()).ok_or_else(|| {
                     Reply::no(
                         "LIMIT",
                         "Too many ranges inside other keys, search for fewer",
                     )
                 })?;
+                if set == Set::Saved {
+                    self.found = Some(ranges.clone());
+                }
                 let uid = |at: usize| Uid::new(self.view.entries[at].uid).unwrap_or(Uid::FIRST);
                 let ranges = ranges.into_iter().map(|r| (uid(r.start), uid(r.end - 1)));
                 Filter::Uids(self.view.mailbox, UidSet(ranges.collect()))
@@ -92,17 +105,23 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
             Key::And(keys) => keys,
             key => vec![key],
         };
-        let mut others = Vec::new();
+        let (mut others, mut saved) = (Vec::new(), false);
         for key in keys {
             match key {
+                // Once is enough, and last: it may be more than all the others.
+                Key::In(Set::Saved, _) => saved = true,
                 Key::In(set, uid) => ranges = both(&ranges, &self.resolve(&set, uid)?),
                 Key::Is(Filter::And(all)) if all.is_empty() => {}
                 key => others.push(key),
             }
         }
+        if saved {
+            ranges = both(&ranges, &self.resolve(&Set::Saved, true)?);
+        }
         let mut plan = Plan {
             view,
             saved: &self.saved,
+            found: None,
             room: MAX_RANGES,
         };
         let filter = Filter::And(plan.all(others)?);
@@ -142,9 +161,10 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
             let span = std::iter::once(start..start.saturating_add(SPAN));
             let mut here = both(&ranges, &span.collect::<Vec<_>>());
             let here = take(&mut here, SPAN);
-            ranges.retain(|r| r.end > start.saturating_add(SPAN));
+            let end = start.saturating_add(SPAN);
+            ranges.drain(..ranges.partition_point(|r| r.end <= end));
             if let Some(first) = ranges.first_mut() {
-                first.start = first.start.max(start.saturating_add(SPAN));
+                first.start = first.start.max(end);
             }
             let ends = here.first().zip(here.last());
             let Some((first, last)) = ends else { break };
@@ -160,6 +180,8 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
             let from = found.len();
             found.extend(answer.messages.iter().filter_map(|id| places.get(id)));
             found[from..].sort_unstable();
+            // A store may answer at once.
+            yield_now().await;
         }
         Ok((found, partial))
     }
@@ -172,34 +194,30 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
         by_commit: bool,
         places: Vec<usize>,
     ) -> Done<()> {
-        let entries = &self.view()?.entries;
-        let name = |at: &usize| if uid { entries[*at].uid } else { number(*at) };
-        let uids = |places: &[usize]| places.iter().map(|at| entries[*at].uid).collect();
-        let ends = || {
-            let mut ends = Vec::new();
-            let give = give.unwrap_or_default();
+        // What's left of the results when only the first or last one was asked for (RFC 9051
+        // section 6.4.4.1).
+        let mut ends = Vec::new();
+        let only_ends = give.filter(|g| (g.min || g.max) && !g.all && !g.count);
+        if let Some(give) = only_ends {
             ends.extend(places.first().filter(|_| give.min));
             ends.extend(places.last().filter(|_| give.max));
             ends.dedup();
-            ends
-        };
-        // What's left of the results when only the first or last one was asked for (RFC 9051
-        // section 6.4.4.1).
-        let only_ends = give.is_some_and(|g| (g.min || g.max) && !g.all && !g.count);
-        let given = if only_ends { ends() } else { places.clone() };
-        let saved = give.filter(|g| g.save).map(|_| uids(&given));
-        let numbers: Vec<u32> = places.iter().map(name).collect();
+        }
+        let given = if only_ends.is_some() { &ends } else { &places };
         let highest = if by_commit && !given.is_empty() {
-            Some(self.newest(&given).await?)
+            Some(self.newest(given).await?)
         } else {
             None
         };
-        if let Some(saved) = saved {
-            self.saved = saved;
+        // Borrowed by itself: the connection is written to meanwhile.
+        let entries: &[Entry] = self.view.as_ref().map_or(&[], |view| &view.entries);
+        let name = |at: &usize| if uid { entries[*at].uid } else { number(*at) };
+        if give.is_some_and(|g| g.save) {
+            self.saved = given.iter().map(|at| entries[*at].uid).collect();
         }
         if give.is_none() && !self.rev2 {
             self.conn.begin(format_args!("* SEARCH"));
-            for number in &numbers {
+            for number in places.iter().map(name) {
                 self.conn.put(format_args!(" {number}"));
                 self.conn.flush_some().await?;
             }
@@ -221,23 +239,23 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
         let kind = if uid { " UID" } else { "" };
         self.conn
             .put(format_args!("* ESEARCH (TAG \"{tag}\"){kind}"));
-        if let Some(first) = numbers.first().filter(|_| give.min) {
-            self.conn.put(format_args!(" MIN {first}"));
+        if let Some(first) = places.first().filter(|_| give.min) {
+            self.conn.put(format_args!(" MIN {}", name(first)));
         }
-        if let Some(last) = numbers.last().filter(|_| give.max) {
-            self.conn.put(format_args!(" MAX {last}"));
+        if let Some(last) = places.last().filter(|_| give.max) {
+            self.conn.put(format_args!(" MAX {}", name(last)));
         }
         if give.count {
-            self.conn.put(format_args!(" COUNT {}", numbers.len()));
+            self.conn.put(format_args!(" COUNT {}", places.len()));
         }
         if let Some(commit) = highest {
             self.conn.put(format_args!(" MODSEQ {commit}"));
         }
-        if give.all && !numbers.is_empty() {
-            let all = compact(numbers);
-            self.conn.put(format_args!(" ALL {all}"));
+        if give.all && !places.is_empty() {
+            put_set(self.conn, " ALL ", places.iter().map(name)).await?;
+        } else {
+            self.conn.put(format_args!("\r\n"));
         }
-        self.conn.put(format_args!("\r\n"));
         Ok(())
     }
 

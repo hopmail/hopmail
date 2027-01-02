@@ -388,7 +388,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'a, S> {
                 next = changed.next();
             }
         }
-        self.past(written.state).await
+        Ok(self.past(written.state).await?)
     }
 
     /// Tells what was asked of a message.

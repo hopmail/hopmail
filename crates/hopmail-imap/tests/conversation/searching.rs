@@ -170,6 +170,10 @@ async fn a_result_can_be_saved_and_used() {
         .await
         .says(["* SEARCH 2 6"]);
     client.say("SEARCH OR $ 1").await.says(["* SEARCH 1 2 4 6"]);
+    client
+        .say("SEARCH $ 2:5 $ OR $ 1 NOT (NOT $ NOT 3)")
+        .await
+        .says(["* SEARCH 2 4"]);
     // A message that goes leaves the result too.
     client.say("STORE 2 +FLAGS.SILENT (\\Deleted)").await.ok();
     client.say("EXPUNGE").await.ok();

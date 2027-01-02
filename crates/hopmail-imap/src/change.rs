@@ -55,6 +55,15 @@ impl Store<'_> {
     }
 }
 
+/// Where a message was before it was copied to a mailbox.
+#[derive(Clone, Copy)]
+enum Was {
+    /// Not in that mailbox.
+    Elsewhere,
+    /// In it already, but marked `\Deleted`.
+    Marked,
+}
+
 /// About how long an answer about `message` is.
 pub(crate) fn weight(message: &Message) -> usize {
     let keywords = message.keywords.iter().map(|k| k.as_str().len() + 8);
@@ -99,7 +108,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
         let mut ranges = self.resolve(store.set, store.uid)?;
         let more = store.flags.keywords.iter().map(|k| k.as_str().len() + 8);
         let more = more.sum();
-        let (mut missing, mut modified) = (false, Vec::new());
+        let (mut missing, mut refused, mut modified) = (false, None, Vec::new());
         loop {
             let places = take(&mut ranges, PAGE);
             if places.is_empty() {
@@ -133,24 +142,34 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
                     match answer {
                         Ok(Applied::Message(message)) => {
                             self.put_stored(at, before, &message, store.silent);
+                            self.conn.flush_some().await?;
                         }
+                        Ok(_) => {}
                         Err(Refusal::Changed) => {
                             let entry = self.view()?.entries[at];
                             modified.push(if store.uid { entry.uid } else { number(at) });
                         }
-                        _ => missing = true,
+                        Err(Refusal::NotFound) => missing = true,
+                        Err(refusal) => refused = refused.or(Some(refusal)),
                     }
                 }
                 self.past(written.state).await?;
-                self.conn.flush_some().await?;
             }
         }
+        let done = match refused {
+            Some(refusal) => refusal.into(),
+            None => finish(missing, store.uid),
+        };
         if modified.is_empty() {
-            return Ok(finish(missing, store.uid));
+            return Ok(done);
+        }
+        if refused.is_some() {
+            // There's one code at the end, and the client needs to know which weren't changed.
+            self.conn
+                .put(format_args!("* NO [{}] {}\r\n", done.code, done.text));
         }
         let code = format!("MODIFIED {}", compact(modified));
-        let status = if missing && !store.uid { "NO" } else { "OK" };
-        Ok(Reply::new(status, code, "Some were changed meanwhile"))
+        Ok(Reply::new(done.status, code, "Some were changed meanwhile"))
     }
 
     /// Tells what a message's flags are after the client changed them, as far as it wants to know.
@@ -190,9 +209,11 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
             return Ok(Reply::no("CANNOT", "They're in that mailbox already"));
         }
         let validity = to.uid_validity.0;
-        let (mut missing, mut old, mut new) = (false, Vec::new(), Vec::new());
+        let (mut missing, mut refused) = (false, None);
+        let (mut old, mut new) = (Vec::new(), Vec::new());
         // What to take back if not all can be copied: it's all or none (RFC 9051 section 6.4.7).
         let mut added = Vec::new();
+        let mut tries = 0;
         loop {
             let places = take(&mut ranges, BATCH);
             if places.is_empty() {
@@ -203,10 +224,9 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
                 let batch = self.batch(&self.ids(rest)?, 64).await;
                 let batch = match batch {
                     Ok(batch) => batch,
-                    Err(stop) => return Err(self.take_back(added, to.id, stop).await),
+                    Err(stop) => return Err(self.take_back(added, from, to.id, stop).await),
                 };
                 let (now, later) = rest.split_at(batch.len());
-                rest = later;
                 let before = added.len();
                 let mut here = Vec::with_capacity(now.len());
                 let mut changes = Vec::with_capacity(now.len());
@@ -215,13 +235,22 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
                         missing = true;
                         continue;
                     };
-                    if !take_out && !message.places.contains_key(&to.id) {
-                        added.push(message.id);
+                    match message.places.get(&to.id) {
+                        None => added.push((message.id, Was::Elsewhere)),
+                        Some(place) if place.deleted => added.push((message.id, Was::Marked)),
+                        Some(_) => {}
                     }
                     changes.push(into(message.id, to.id, take_out.then_some(from)));
                     here.push(self.view()?.entries[*at].uid);
                 }
+                if missing && !uid && !take_out {
+                    // Seen before any of this batch is copied.
+                    added.truncate(before);
+                    let gone = finish(missing, uid).into();
+                    return Err(self.take_back(added, from, to.id, gone).await);
+                }
                 if changes.is_empty() {
+                    rest = later;
                     continue;
                 }
                 let on_refusal = if take_out {
@@ -231,9 +260,15 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
                 };
                 let written = match self.write(changes, on_refusal).await {
                     Ok(written) => written,
-                    Err(error) => return Err(self.take_back(added, to.id, error.into()).await),
+                    Err(error) => {
+                        if take_out {
+                            // Whatever came of it, each message is in one of the two.
+                            added.clear();
+                        }
+                        return Err(self.take_back(added, from, to.id, error.into()).await);
+                    }
                 };
-                let mut refused = None;
+                let mut gone = false;
                 for (uid, answer) in here.into_iter().zip(written.answers) {
                     match answer {
                         Ok(Applied::Message(message)) => {
@@ -243,26 +278,35 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
                             }
                         }
                         Ok(_) | Err(Refusal::Abandoned) => {}
-                        Err(refusal) => refused = Some(refusal),
-                    }
-                }
-                if let Some(refusal) = refused {
-                    if !take_out {
-                        // None of this batch was copied.
-                        added.truncate(before);
-                        return Err(self.take_back(added, to.id, refusal.into()).await);
-                    }
-                    missing = true;
-                    if refusal == Refusal::NoSuchMailbox {
-                        self.put_moved(validity, &mut old, &mut new);
-                        return Err(refusal.into());
+                        Err(Refusal::NotFound) => gone = true,
+                        Err(refusal) => refused = refused.or(Some(refusal)),
                     }
                 }
                 if take_out {
+                    added.clear();
+                    missing |= gone;
                     // Before they're said to be gone (RFC 6851 section 4.3).
                     self.put_moved(validity, &mut old, &mut new);
+                    if refused == Some(Refusal::NoSuchMailbox) {
+                        // Nor will there be one for the rest.
+                        return Err(Refusal::NoSuchMailbox.into());
+                    }
+                } else if gone || refused.is_some() {
+                    // None of this batch was copied.
+                    added.truncate(before);
+                    tries += 1;
+                    if refused.is_none() && tries < TRIES {
+                        // Looked at again, it's among the missing.
+                        continue;
+                    }
+                    let why = refused.map_or_else(|| finish(true, false), Reply::from);
+                    return Err(self.take_back(added, from, to.id, why.into()).await);
                 }
+                rest = later;
             }
+        }
+        if let Some(refusal) = refused {
+            return Err(refusal.into());
         }
         let done = finish(missing, uid);
         if old.is_empty() || done.status != "OK" {
@@ -286,20 +330,78 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
         }
     }
 
-    /// Takes copies out again, and gives why.
-    async fn take_back(&self, added: Vec<MessageId>, to: MailboxId, why: Stop) -> Stop {
-        for ids in added.chunks(BATCH) {
-            let changes = ids.iter().map(|id| MailChange::TakeOut {
-                message: *id,
-                mailbox: to,
-                unchanged_since: None,
-            });
-            if let Err(error) = self.write(changes.collect(), OnRefusal::MakeTheRest).await {
-                tracing::warn!(kind = hopmail_core::telemetry::kind::DELIVERY, %error, "copies couldn't be taken back");
-                break;
+    /// Makes the mailbox `to` what it was before messages were copied there, and gives why.
+    async fn take_back(
+        &self,
+        mut added: Vec<(MessageId, Was)>,
+        from: MailboxId,
+        to: MailboxId,
+        why: Stop,
+    ) -> Stop {
+        for _ in 0..TRIES {
+            if added.is_empty() {
+                return why;
+            }
+            match self.take_back_once(&added, from, to).await {
+                Ok(again) => added = again,
+                // The store's error was logged.
+                Err(_) => break,
             }
         }
+        if !added.is_empty() {
+            tracing::warn!(
+                kind = hopmail_core::telemetry::kind::DELIVERY,
+                "copies couldn't be taken back"
+            );
+        }
         why
+    }
+
+    /// Gives those that someone else changed meanwhile.
+    async fn take_back_once(
+        &self,
+        added: &[(MessageId, Was)],
+        from: MailboxId,
+        to: MailboxId,
+    ) -> Done<Vec<(MessageId, Was)>> {
+        let (mut rest, mut again) = (added, Vec::new());
+        while !rest.is_empty() {
+            let next = &rest[..rest.len().min(BATCH)];
+            let ids: Vec<_> = next.iter().map(|(id, _)| *id).collect();
+            let batch = self.batch(&ids, 0).await?;
+            let (now, later) = rest.split_at(batch.len());
+            rest = later;
+            let (mut here, mut changes) = (Vec::new(), Vec::new());
+            for (added, message) in now.iter().zip(batch) {
+                // One that's no longer where it came from has its only place here, maybe.
+                let both = |m: &Message| [from, to].iter().all(|at| m.places.contains_key(at));
+                let Some(message) = message.filter(both) else {
+                    continue;
+                };
+                here.push(*added);
+                changes.push(match added.1 {
+                    Was::Elsewhere => MailChange::TakeOut {
+                        message: message.id,
+                        mailbox: to,
+                        unchanged_since: Some(message.modified),
+                    },
+                    Was::Marked => {
+                        let mut update = MessageUpdate::new(message.id);
+                        update.unchanged_since = Some(message.modified);
+                        update.deleted = Some((to, true));
+                        MailChange::UpdateMessage(update)
+                    }
+                });
+            }
+            if changes.is_empty() {
+                continue;
+            }
+            let written = self.write(changes, OnRefusal::MakeTheRest).await?;
+            let answers = here.into_iter().zip(written.answers);
+            let changed = answers.filter(|(_, answer)| *answer == Err(Refusal::Changed));
+            again.extend(changed.map(|(added, _)| added));
+        }
+        Ok(again)
     }
 
     /// Moves everything in one mailbox to another.
@@ -317,7 +419,12 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
                 let there = there.filter(|m| m.places.contains_key(&from));
                 let changes: Vec<_> = there.map(|m| into(m.id, to, Some(from))).collect();
                 if !changes.is_empty() {
-                    self.write(changes, OnRefusal::MakeTheRest).await?;
+                    let written = self.write(changes, OnRefusal::MakeTheRest).await?;
+                    let refused = written.answers.into_iter().filter_map(Result::err);
+                    // One that's gone needn't be moved.
+                    if let Some(refusal) = refused.into_iter().find(|r| *r != Refusal::NotFound) {
+                        return Err(refusal.into());
+                    }
                 }
             }
             if !page.more {
@@ -362,7 +469,8 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
                     match answer {
                         Ok(_) => any = true,
                         Err(Refusal::Changed) => again.push(id),
-                        Err(_) => {}
+                        Err(Refusal::NotFound) => {}
+                        Err(refusal) => return Err(refusal.into()),
                     }
                 }
             }
@@ -379,7 +487,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
         // What the client doesn't know of yet may be marked too.
         self.refresh(true).await?;
         let any = self.remove(set).await;
-        self.refresh(true).await?;
+        self.refresh_after(true).await?;
         if any? && self.condstore {
             let code = format!("HIGHESTMODSEQ {}", self.highest());
             return Ok(Reply::new("OK", code, "Done"));
@@ -443,7 +551,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Signed<'_, S> {
                 _ => {}
             }
         }
-        self.refresh(true).await?;
+        self.refresh_after(true).await?;
         let Some(uid) = uid else {
             return Ok(Reply::ok("Added"));
         };

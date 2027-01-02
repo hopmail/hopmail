@@ -2,9 +2,9 @@
 
 use std::sync::atomic::Ordering;
 
-use hopmail_model::{MailChange, Role};
+use hopmail_model::{Contents, MailChange, MailboxId, MessageId, Refusal, Role};
 
-use crate::harness::{Office, office, office_with};
+use crate::harness::{Office, Step, office, office_with};
 
 async fn bytes_in(office: &Office, role: Role) -> Vec<Vec<u8>> {
     let mailbox = office.desk.role(role).await;
@@ -296,6 +296,170 @@ async fn a_copy_that_fails_leaves_nothing_behind() {
         .say("STATUS Archive (MESSAGES)")
         .await
         .has("MESSAGES 1");
+}
+
+fn take_out(message: MessageId, mailbox: MailboxId) -> MailChange {
+    MailChange::TakeOut {
+        message,
+        mailbox,
+        unchanged_since: None,
+    }
+}
+
+/// How many messages are in a mailbox, and how many of them are marked `\Deleted`.
+async fn counts(office: &Office, mailbox: MailboxId) -> (usize, usize) {
+    let listed = office.desk.mail().list(mailbox, None, 1000).await.unwrap();
+    let marked = listed.messages.iter().filter(|m| m.deleted);
+    (listed.messages.len(), marked.count())
+}
+
+/// RFC 9051 section 6.4.7, when one of them has gone and the client doesn't know.
+#[tokio::test]
+async fn a_copy_of_something_that_is_gone_copies_nothing() {
+    let office = office().await;
+    let (inbox, archive) = (
+        office.desk.role(Role::Inbox).await,
+        office.desk.role(Role::Archive).await,
+    );
+    let ids = office.deliver_many(4).await;
+    let mut client = office.ada().await;
+    client.say("SELECT INBOX").await.ok();
+    office.desk.change(take_out(ids[1], inbox)).await.unwrap();
+    let answer = client.say("COPY 1:3 Archive").await;
+    answer.ends("NO [EXPUNGEISSUED]").has("* 2 EXPUNGE");
+    assert_eq!(counts(&office, archive).await, (0, 0));
+    // By UID, that's how it's meant to be.
+    client
+        .say("UID COPY 1:3 Archive")
+        .await
+        .ends("OK [COPYUID 2 1,3 1:2]");
+    // Gone between looking and writing.
+    office.how.plan([Step::After(take_out(ids[3], inbox))]);
+    client
+        .say("COPY 1:3 Trash")
+        .await
+        .ends("NO [EXPUNGEISSUED]");
+    assert_eq!(
+        counts(&office, office.desk.role(Role::Trash).await).await.0,
+        0
+    );
+}
+
+/// Taking copies back takes nothing from a message that has no other place by then.
+#[tokio::test]
+async fn taking_copies_back_loses_no_message() {
+    let office = office().await;
+    let (inbox, archive) = (
+        office.desk.role(Role::Inbox).await,
+        office.desk.role(Role::Archive).await,
+    );
+    let ids = office.add_heavy(70).await;
+    let mut client = office.ada().await;
+    // One was there and was marked.
+    client.say("SELECT INBOX").await.ok();
+    client.say("COPY 3 Archive").await.ok();
+    client.say("SELECT Archive").await.ok();
+    client.say("STORE 1 +FLAGS.SILENT (\\Deleted)").await.ok();
+    client.say("SELECT INBOX").await.ok();
+    office.how.plan([
+        // The first are copied and the rest aren't. Just before the copies are taken out, someone
+        // takes one of those messages out of the inbox.
+        Step::Nothing,
+        Step::Refuse(Refusal::OverLimit),
+        Step::After(take_out(ids[1], inbox)),
+    ]);
+    client.say("COPY 1:* Archive").await.ends("NO [LIMIT]");
+    assert_eq!(counts(&office, archive).await, (2, 1));
+    let places = office.desk.message(ids[1]).await.places;
+    assert!(places.keys().eq([&archive]));
+}
+
+/// A change that's refused isn't said to be made.
+#[tokio::test]
+async fn a_refusal_is_told_with_its_code() {
+    let office = office().await;
+    office.deliver_many(4).await;
+    let mut client = office.ada().await;
+    client.say("SELECT INBOX").await.ok();
+    for uid in ["", "UID "] {
+        office.how.plan([Step::Refuse(Refusal::OverLimit)]);
+        let answer = client.say(&format!("{uid}STORE 1:2 +FLAGS (a)")).await;
+        answer.ends("NO [LIMIT]").has("* 2 FETCH").lacks("* 1 ");
+    }
+    client.say("STORE 3 +FLAGS.SILENT (\\Seen)").await.ok();
+    office.how.plan([Step::Refuse(Refusal::OverLimit)]);
+    client
+        .say("STORE 1:3 (UNCHANGEDSINCE 1) +FLAGS (b)")
+        .await
+        .ends("NO [MODIFIED 2:3]")
+        .has("* NO [LIMIT]");
+    office.how.plan([Step::Refuse(Refusal::OverLimit)]);
+    client
+        .say("UID MOVE 1:2 Archive")
+        .await
+        .ends("NO [LIMIT]")
+        .has("* OK [COPYUID 2 2 1]")
+        .has("* 2 EXPUNGE");
+    office
+        .how
+        .plan([Step::Nothing, Step::Refuse(Refusal::OverLimit)]);
+    client.say("RENAME INBOX Old").await.ends("NO [LIMIT]");
+    client
+        .say("STATUS INBOX (MESSAGES)")
+        .await
+        .has("(MESSAGES 1)");
+}
+
+#[tokio::test]
+async fn a_move_ends_when_its_target_goes() {
+    let office = office().await;
+    office.add_heavy(70).await;
+    let mut client = office.ada().await;
+    client.say("SELECT INBOX").await.ok();
+    let gone = MailChange::RemoveMailbox {
+        mailbox: office.desk.role(Role::Archive).await,
+        contents: Contents::TakeOut,
+        unchanged_since: None,
+    };
+    office.how.plan([Step::Nothing, Step::After(gone)]);
+    let answer = client.say("MOVE 1:* Archive").await;
+    answer.ends("NO [TRYCREATE]").has("* OK [COPYUID 2 1:");
+    // What wasn't moved is where it was.
+    let moved = answer.with("EXPUNGE").len();
+    let left = counts(&office, office.desk.role(Role::Inbox).await).await.0;
+    assert!(moved > 0 && left > 0, "{moved} {left}");
+    assert_eq!(moved + left, 70);
+}
+
+/// What was done is said to be done, even if the store then can't say what else is new.
+#[tokio::test]
+async fn a_store_that_goes_away_after_a_write_does_not_hide_it() {
+    let office = office().await;
+    let ids = office.deliver_many(3).await;
+    let mut client = office.ada().await;
+    client.say("SELECT INBOX").await.ok();
+    for (command, end) in [
+        ("APPEND INBOX {3+}\r\nA:b", "OK [APPENDUID 1 4]"),
+        ("COPY 1 Archive", "OK [COPYUID 2 1 1]"),
+        ("STORE 1 +FLAGS (\\Seen)", "OK"),
+        ("FETCH 2 BODY[]", "OK"),
+        ("CREATE New", "OK"),
+    ] {
+        // Something else to tell of.
+        office.desk.mark(ids[2], &["$seen", "$flagged"]).await;
+        office.how.plan([Step::Mute]);
+        client.say(command).await.ends(end);
+        client.say("NOOP").await.ends("NO [UNAVAILABLE]");
+        office.how.mute.store(false, Ordering::Relaxed);
+        office.desk.mark(ids[2], &[]).await;
+        client.say("NOOP").await.ok();
+    }
+    client.say("FETCH 4 UID").await.says(["* 4 FETCH (UID 4)"]);
+    // New messages that couldn't be listed are told of later.
+    office.deliver("late").await;
+    office.how.unlisted.store(1, Ordering::Relaxed);
+    client.say("NOOP").await.ends("NO [UNAVAILABLE]");
+    client.say("NOOP").await.says(["* 5 EXISTS"]).ok();
 }
 
 #[tokio::test]

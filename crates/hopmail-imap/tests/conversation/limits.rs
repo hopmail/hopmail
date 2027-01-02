@@ -194,17 +194,7 @@ async fn a_mailbox_with_too_many_messages_is_not_opened() {
 #[tokio::test]
 async fn a_write_stays_small_enough_to_be_answered() {
     let office = office().await;
-    let inbox = office.desk.role(Role::Inbox).await;
-    let object = office.desk.upload(b"A: b\r\n\r\n".to_vec()).await;
-    let keywords: std::collections::BTreeSet<_> = (0..250)
-        .map(|n| format!("{n:0>250}").parse().unwrap())
-        .collect();
-    let new = |_| {
-        let mut new = hopmail_model::NewMessage::new(object, inbox);
-        new.keywords.clone_from(&keywords);
-        MailChange::AddMessage(new)
-    };
-    office.desk.write((0..100).map(new).collect()).await;
+    office.add_heavy(100).await;
     let mut client = office.ada().await;
     client.say("SELECT INBOX").await.ok();
     client.say("STORE 1:* +FLAGS.SILENT (\\Seen)").await.ok();
