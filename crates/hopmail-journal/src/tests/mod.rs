@@ -3,6 +3,7 @@
 mod crash;
 mod damage;
 mod files;
+mod inside;
 mod sim;
 
 use std::collections::BTreeMap;
