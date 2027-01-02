@@ -266,6 +266,8 @@ async fn gives_the_text_to_search() {
             TextField::Body,
             TextField::Body,
             TextField::Body,
+            TextField::Body,
+            TextField::Body,
         ]
     );
     let to = text(&parsed, TextField::To)[0];
@@ -276,6 +278,11 @@ async fn gives_the_text_to_search() {
     let names = text(&parsed, TextField::FileName);
     assert_eq!(names[0].words, ["resume", "2024", "pdf"]);
     let bodies = text(&parsed, TextField::Body);
+    // A forwarded message is found by its subject and sender, as part of the body.
+    assert_eq!(bodies[0].text, "Inside\ncy@example.org");
+    assert_eq!(bodies[0].words, ["inside", "cy", "example", "org"]);
+    assert_eq!(bodies[1].text, "Plain inside");
+    let bodies = &bodies[2..];
     assert_eq!(bodies[0].words, ["hello", "ada", "rose", "at", "four"]);
     // HTML is only ever text, without its style sheets (ACC.9).
     assert_eq!(bodies[1].words, ["hello", "ada", "rose"]);
@@ -720,6 +727,21 @@ async fn limits_the_size_of_a_header() {
     assert_eq!(parsed.summary.subject.as_deref(), Some("x"));
     assert_eq!(parsed.summary.preview, "body");
     assert_eq!(parsed.root.unwrap().headers.len(), 1);
+}
+
+#[tokio::test]
+async fn limits_the_size_of_a_raw_value() {
+    let read = async |size: usize| {
+        let raw = "x".repeat(size - 1) + "y";
+        let reader = MessageReader::new();
+        let value = reader.header(HeaderForm::Text, raw.as_bytes().into());
+        let HeaderValue::Text(text) = value.await else {
+            panic!("not text");
+        };
+        (text.len(), text.ends_with('y'))
+    };
+    assert_eq!(read(MAX_HEADER).await, (MAX_HEADER, true));
+    assert_eq!(read(MAX_HEADER + 1).await, (MAX_HEADER, false));
 }
 
 #[tokio::test]

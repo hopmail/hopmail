@@ -2,10 +2,16 @@
 //! [`Partly`](hopmail_model::Outcome::Partly) with [`Limit`](hopmail_model::Problem::Limit), unless
 //! it says otherwise here.
 
-/// Bytes in a message. Of a larger one only the header is read.
+/// Bytes in a message. Of a larger one only the header is read, and the whole of it is given as one
+/// attachment.
+///
+/// Also bytes in a body to decode. A longer one is cut there and reported as an
+/// [encoding problem](hopmail_model::Decoded::encoding_problem).
 pub const MAX_MESSAGE: usize = 128 << 20;
 
 /// Bytes in one header section, of the message or of a part. Fields that end past it are left out.
+///
+/// A field's raw value given by itself is cut there, which isn't reported.
 pub const MAX_HEADER: usize = 512 << 10;
 
 /// Header fields, in all parts together.

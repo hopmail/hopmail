@@ -46,6 +46,7 @@ pub(crate) fn read(parser: &MessageParser, message: &[u8], max: usize) -> Parsed
         body_of: HashMap::new(),
         ids: HashMap::new(),
         file_names: Vec::new(),
+        inner_headers: Vec::new(),
     };
     let root = reader.root(parsed.root_part(), None);
     let mut summary = reader.summary(parsed.root());
@@ -95,6 +96,8 @@ struct Reader<'m> {
     body_of: HashMap<mail_parser::PartId, usize>,
     ids: HashMap<mail_parser::PartId, PartId>,
     file_names: Vec<String>,
+    /// What the headers of messages inside the message say, each as one text.
+    inner_headers: Vec<String>,
 }
 
 impl Reader<'_> {
@@ -145,6 +148,10 @@ impl Reader<'_> {
         ];
         let names = std::mem::take(&mut self.file_names);
         texts.extend(names.into_iter().map(|name| (TextField::FileName, name)));
+        // To IMAP and JMAP what's inside is the body: a forwarded message is found by its sender,
+        // but isn't from them.
+        let inner = std::mem::take(&mut self.inner_headers);
+        texts.extend(inner.into_iter().map(|text| (TextField::Body, text)));
         texts
             .into_iter()
             .filter_map(|(field, text)| self.search_text(field, text))
@@ -189,11 +196,10 @@ impl Reader<'_> {
         let content_id = content_id.and_then(|h| fields::ids(h.value(), h.raw_value()).0.pop());
 
         let inside = if let Some(nested) = part.nested() {
+            let summary = self.summary(nested);
+            self.inner_headers.push(header_lines(&summary));
             let root = self.root(nested.root_part(), Some(&id));
-            PartBody::Message(Box::new(Nested {
-                summary: self.summary(nested),
-                root,
-            }))
+            PartBody::Message(Box::new(Nested { summary, root }))
         } else if is_multipart(&part) {
             let below = |n: usize| match id.0.as_str() {
                 "" => PartId(n.to_string()),
@@ -295,6 +301,7 @@ impl Reader<'_> {
             bcc: people(HeaderName::Bcc),
             subject: headers.value(HeaderName::Subject).map(fields::text),
             sent: headers.value(HeaderName::Date).and_then(fields::date),
+            // Too large to look into, it's one thing to save, as `lists` has it.
             has_attachment: !self.fits || message.attachments().any(|part| is_attachment(&part)),
             // Only a list shows it, and no list has messages that are inside others.
             preview: String::new(),
@@ -452,6 +459,15 @@ fn thread_keys(summary: &Summary) -> ThreadKeys {
     }
 }
 
+/// The subject and people of a message inside another, as text to search.
+fn header_lines(summary: &Summary) -> String {
+    let people = [&summary.from, &summary.to, &summary.cc, &summary.bcc];
+    let mut lines = vec![summary.subject.clone().unwrap_or_default()];
+    lines.extend(people.map(|groups| written(groups)));
+    lines.retain(|line| !line.is_empty());
+    lines.join("\n")
+}
+
 /// Addresses as text to search.
 fn written(groups: &[AddressGroup]) -> String {
     let mut all = Vec::new();
@@ -532,6 +548,7 @@ mod tests {
         assert_eq!(large.summary.subject.as_deref(), Some("Hi"));
         assert_eq!(large.facts.hopmail_id.as_deref(), Some("7"));
         assert_eq!(large.attachments, [PartId("1".into())]);
+        assert!(large.summary.has_attachment && !fits.summary.has_attachment);
         let root = large.root.unwrap();
         assert_eq!(root.body.start + root.body.len, message.len() as u64);
         assert_eq!(root.inside, PartBody::Leaf);

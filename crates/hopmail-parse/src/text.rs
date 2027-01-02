@@ -5,12 +5,10 @@ use std::borrow::Cow;
 use hopmail_model::{Decoded, Encoding, Part, Plaintext};
 use mail_parser::{Charset, html_to_text};
 
-use crate::limits::MAX_MESSAGE;
-
-/// Decodes `body` as `part` says it's encoded. What's past [`MAX_MESSAGE`] is left out, and called
-/// a problem.
-pub(crate) fn decode(part: &Part, body: &[u8]) -> Decoded {
-    let within = &body[..body.len().min(MAX_MESSAGE)];
+/// Decodes `body` as `part` says it's encoded. What's past `max` bytes of it is left out, and
+/// called an encoding problem: the model has no other way to say that this isn't all.
+pub(crate) fn decode(part: &Part, body: &[u8], max: usize) -> Decoded {
+    let within = &body[..body.len().min(max)];
     let (bytes, broken) = transfer(&part.encoding).decode_checked(within);
     let unknown = matches!(part.encoding, Encoding::Other(_));
     let (content, charset_problem) = if part.media_type == "text" {
@@ -94,4 +92,32 @@ pub(crate) fn readable(
         cut.to_owned()
     };
     (readable, cut.len(), whole)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The real limit would take a body too large for a quick test.
+    #[test]
+    fn cuts_a_body_that_is_too_large() {
+        let part = |encoding| Part {
+            media_type: "application".into(),
+            encoding,
+            ..Part::default()
+        };
+        for (encoding, body, all, max, cut) in [
+            (Encoding::Binary, "abcd", "abcd", 3, "abc"),
+            (Encoding::Base64, "YWJjZGVm", "abcdef", 4, "abc"),
+        ] {
+            let part = part(encoding);
+            let whole = decode(&part, body.as_bytes(), body.len());
+            assert_eq!(&*whole.content, all.as_bytes());
+            assert!(!whole.encoding_problem);
+
+            let short = decode(&part, body.as_bytes(), max);
+            assert_eq!(&*short.content, cut.as_bytes());
+            assert!(short.encoding_problem);
+        }
+    }
 }

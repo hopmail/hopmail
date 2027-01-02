@@ -61,7 +61,7 @@ impl Parser for MessageReader {
     }
 
     async fn decode(&self, part: &Part, body: Plaintext) -> Decoded {
-        text::decode(part, &body)
+        text::decode(part, &body, limits::MAX_MESSAGE)
     }
 
     async fn header(&self, form: HeaderForm, raw: Plaintext) -> HeaderValue {
