@@ -1,7 +1,7 @@
 # hopmail-relay: the public side. Install hopmail-drain beside your mail server.
 
 image:
-  repository: ghcr.io/justin13888/hopmail-relay
+  repository: ghcr.io/hopmail/hopmail-relay
   # Defaults to the chart's appVersion.
   tag: ""
   # Set to pin the exact image, e.g. sha256:…; takes precedence over the tag.

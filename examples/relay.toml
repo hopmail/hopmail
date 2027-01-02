@@ -40,6 +40,7 @@ recipients = ["/etc/hopmail/keys/drain.pub", "/etc/hopmail/keys/recovery.pub"]
 [relay.auth]
 resolver = "system"
 enforce_dmarc_reject = true
+enforce_single_from_domain = true
 
 [[relay.class]]
 name = "duck"

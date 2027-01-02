@@ -366,6 +366,14 @@ async fn the_drain_keeps_it_while_downstream_defers() {
     w.stop.send(true).unwrap();
 }
 
+/// Waits until a drain that was told to stop has let go of its database.
+async fn drain_stopped(w: &World) {
+    wait_until("the drain stopped", || {
+        Custody::open(&w.p("drain-data")).is_ok()
+    })
+    .await;
+}
+
 /// Sealed files in the drain's custody.
 fn custody(w: &World) -> usize {
     std::fs::read_dir(w.p("drain-data/custody"))
@@ -606,8 +614,96 @@ async fn only_a_message_deferred_on_its_own_counts_as_refused() {
         caught.ends_with(&format!("{body}\r\n")),
         "unchanged: {caught}"
     );
-    assert_eq!(deliveries(&metrics, "fallback"), 1);
+    // The sink has it a moment before the drain counts it.
+    wait_until("the fallback is counted", || {
+        deliveries(&metrics, "fallback") == 1
+    })
+    .await;
     w.stop.send(true).unwrap();
+}
+
+/// No message waits for ever: not in a mailbox that gets no other mail, nor in a full one. Time in
+/// which the server took no session at all doesn't bring that nearer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_deferred_for_too_long_goes_to_the_fallback_without_other_mail() {
+    let limit = std::time::Duration::from_secs(4);
+    for (target, body, code) in [
+        (
+            "busy@mail.internal",
+            "Subject: alone\r\n\r\nbody",
+            "451 4.2.1",
+        ),
+        ("a@mail.internal", "Refuse: large\r\n\r\nbody", "452 4.2.2"),
+    ] {
+        let mut w = World::new().await;
+        retarget(&w, &[target]).await;
+        let _spool = w.start_relay(w.relay("")).await;
+        let mut d = w.drain("drain-link.key");
+        d.deliver.fallback = Some("fallback@mail.internal".into());
+        d.deferred_limit = hopmail_core::units::Span(limit);
+        let (_, metrics) = w.start_drain(d);
+
+        // Longer than the limit, and it doesn't count.
+        *w.sink_reply.lock().unwrap() = "closed";
+        send(w.smtp, "shop@example.org", body).await;
+        tokio::time::sleep(limit + std::time::Duration::from_secs(1)).await;
+        assert_eq!(custody(&w), 1);
+
+        *w.sink_reply.lock().unwrap() = "250 2.0.0 delivered";
+        let began = std::time::Instant::now();
+        let (to, caught) = tokio::time::timeout(std::time::Duration::from_secs(60), w.delivered())
+            .await
+            .expect("it reaches the fallback mailbox by itself");
+        assert!(began.elapsed() >= limit, "{:?}", began.elapsed());
+        assert_eq!(to, "fallback@mail.internal");
+        assert!(
+            caught.contains(&format!("X-Hopmail-Fallback: refused; code={code}")),
+            "{caught}"
+        );
+        wait_until("custody is empty", || custody(&w) == 0).await;
+        assert_eq!(deliveries(&metrics, "fallback"), 1);
+        w.stop.send(true).unwrap();
+    }
+}
+
+/// The time adds up across restarts, none of which lasts as long as the limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restarts_dont_start_the_deferral_limit_again() {
+    let limit = Duration::from_secs(6);
+    let mut w = World::new().await;
+    retarget(&w, &["busy@mail.internal"]).await;
+    let spool = w.start_relay(w.relay("")).await;
+    let relay_stop = std::mem::replace(&mut w.stop, watch::channel(false).0);
+    let drain = |w: &World| {
+        let mut d = w.drain("drain-link.key");
+        d.deliver.fallback = Some("fallback@mail.internal".into());
+        d.deferred_limit = hopmail_core::units::Span(limit);
+        w.start_drain(d).0
+    };
+    let mut running = drain(&w);
+    send(w.smtp, "shop@example.org", "Subject: kept\r\n\r\nbody").await;
+    wait_until("the relay's spool is empty", || spool.usage().messages == 0).await;
+    let (mut counted, mut starts) = (0, 1);
+    let began = std::time::Instant::now();
+    let caught = loop {
+        assert!(began.elapsed() < Duration::from_secs(60), "it never ends");
+        if let Ok(got) = tokio::time::timeout(limit / 3, w.delivered()).await {
+            break got;
+        }
+        let row = running.all().unwrap().pop().expect("still held").1;
+        assert!(row.deferred_ms >= counted, "{row:?} after {counted}");
+        counted = row.deferred_ms;
+        w.stop.send(true).unwrap();
+        drop(running);
+        w.stop = watch::channel(false).0;
+        drain_stopped(&w).await;
+        running = drain(&w);
+        starts += 1;
+    };
+    assert_eq!(caught.0, "fallback@mail.internal");
+    assert!(starts >= 3 && counted > 0, "{starts} starts, {counted} ms");
+    w.stop.send(true).unwrap();
+    relay_stop.send(true).unwrap();
 }
 
 /// A mailbox that takes nothing keeps its mail waiting, whatever other mailboxes take.
@@ -703,6 +799,386 @@ async fn a_fallback_that_is_the_inbox_itself_gets_the_other_forms() {
     assert!(msg.contains("filename=\"message.eml\""), "{msg}");
     wait_until("custody is empty", || custody(&w) == 0).await;
     assert_eq!(deliveries(&metrics, "fallback"), 1);
+    w.stop.send(true).unwrap();
+}
+
+/// While downstream can't be reached no attempt counts, across a restart too, and all that waited
+/// arrives once, soon after it is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mail_held_while_downstream_was_away_follows_its_return() {
+    let mut w = World::new().await;
+    let spool = w.start_relay(w.relay("")).await;
+    let relay_stop = std::mem::replace(&mut w.stop, watch::channel(false).0);
+    w.sink = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let (first, _) = w.start_drain(w.drain("drain-link.key"));
+    for n in 0..6 {
+        send(
+            w.smtp,
+            "shop@example.org",
+            &format!("Subject: held {n}\r\n\r\nbody"),
+        )
+        .await;
+    }
+    wait_until("the relay's spool is empty", || spool.usage().messages == 0).await;
+    // Long enough for the old wait to have doubled to several seconds.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    w.stop.send(true).unwrap();
+    drop(first);
+    w.stop = watch::channel(false).0;
+    drain_stopped(&w).await;
+    let (custody, _) = w.start_drain(w.drain("drain-link.key"));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    // The one in hand has its attempt recorded until there's no answer.
+    let rows = custody.all().unwrap();
+    let first = |e: &hopmail_drain::custody::Entry| e.attempts <= 1 && e.deferrals == 0;
+    assert!(
+        rows.len() == 6 && rows.iter().all(|(_, e)| first(e)),
+        "{rows:?}"
+    );
+
+    let (tx, mut delivered) = mpsc::unbounded_channel();
+    let listener = TcpListener::bind(w.sink).await.unwrap();
+    tokio::spawn(lmtp_sink(listener, Arc::clone(&w.sink_reply), tx));
+    let mut subjects = std::collections::BTreeSet::new();
+    for _ in 0..6 {
+        let (_, msg) = tokio::time::timeout(Duration::from_secs(15), delivered.recv())
+            .await
+            .expect("soon after it is back")
+            .unwrap();
+        subjects.insert(
+            msg.lines()
+                .find(|l| l.starts_with("Subject:"))
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    assert_eq!(subjects.len(), 6);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(delivered.try_recv().is_err(), "each arrives once");
+    w.stop.send(true).unwrap();
+    relay_stop.send(true).unwrap();
+}
+
+/// An outage between two `4xx` answers to a message brings it no nearer to `deferred_limit`, though
+/// it waited out its own backoff all the while and never asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_outage_after_the_first_deferral_doesnt_count() {
+    let mut w = World::new().await;
+    let _spool = w.start_relay(w.relay("")).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    w.sink = listener.local_addr().unwrap();
+    *w.sink_reply.lock().unwrap() = "450 4.0.0 try later";
+    let (tx, _delivered) = mpsc::unbounded_channel();
+    let sink = tokio::spawn(lmtp_sink(listener, Arc::clone(&w.sink_reply), tx.clone()));
+    let (custody, _) = w.start_drain(w.drain("drain-link.key"));
+    send(w.smtp, "shop@example.org", "Subject: early\r\n\r\nbody").await;
+    wait_until("it's in custody", || !custody.all().unwrap().is_empty()).await;
+    let id = custody.all().unwrap()[0].0.clone();
+    let early = || {
+        let rows = custody.all().unwrap();
+        rows.into_iter().find(|(i, _)| *i == id).unwrap().1
+    };
+    // The next attempt is 4.8 s off.
+    wait_until("it's deferred five times", || early().deferrals == 5).await;
+    let before = early().deferred_ms;
+    sink.abort();
+    let _ = sink.await;
+    // Finds downstream away, and asks for all from then on.
+    send(w.smtp, "shop@example.org", "Subject: asks\r\n\r\nbody").await;
+    wait_until("the outage is noticed", || {
+        custody.all().unwrap().iter().any(|(_, e)| e.unreached)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let listener = TcpListener::bind(w.sink).await.unwrap();
+    tokio::spawn(lmtp_sink(listener, Arc::clone(&w.sink_reply), tx));
+    wait_until("it's deferred again", || early().deferrals == 6).await;
+    let counted = early().deferred_ms - before;
+    assert!(counted < 3_000, "{counted} ms of a wait of 4800");
+    w.stop.send(true).unwrap();
+}
+
+/// A connection that's never greeted holds up no mail while others are answered, and isn't tried
+/// again at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_connection_without_a_greeting_holds_up_no_mail() {
+    let mut w = World::new().await;
+    let _spool = w.start_relay(w.relay("")).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    w.sink = listener.local_addr().unwrap();
+    let mut d = w.drain("drain-link.key");
+    d.retry_interval = hopmail_core::units::Span(Duration::from_secs(60));
+    d.deliver.timeout = hopmail_core::units::Span(Duration::from_secs(3));
+    let (custody, _) = w.start_drain(d);
+    send(w.smtp, "shop@example.org", "Subject: hangs\r\n\r\nbody").await;
+    let _hangs = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let (tx, mut delivered) = mpsc::unbounded_channel();
+    tokio::spawn(lmtp_sink(listener, Arc::clone(&w.sink_reply), tx));
+    send(w.smtp, "shop@example.org", "Subject: second\r\n\r\nbody").await;
+    let (_, second) = tokio::time::timeout(Duration::from_secs(10), delivered.recv())
+        .await
+        .expect("the server answers others")
+        .unwrap();
+    assert!(second.contains("Subject: second"), "{second}");
+    wait_until("the first gives up", || {
+        custody.all().unwrap().iter().any(|(_, e)| e.unreached)
+    })
+    .await;
+    send(w.smtp, "shop@example.org", "Subject: third\r\n\r\nbody").await;
+    let (_, third) = tokio::time::timeout(Duration::from_secs(10), delivered.recv())
+        .await
+        .expect("long before retry_interval")
+        .unwrap();
+    assert!(third.contains("Subject: third"), "not the first: {third}");
+    w.stop.send(true).unwrap();
+}
+
+/// Runs the test `name` again in a process of its own, where it can step the clock without the other
+/// tests seeing it. True in that process.
+fn in_its_own_process(name: &str) -> bool {
+    const VAR: &str = "HOPMAIL_TEST_ALONE";
+    if std::env::var_os(VAR).is_some() {
+        return true;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--nocapture"])
+        .env(VAR, "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    false
+}
+
+/// The wall clock steps back during an outage, and while a deferral waits: neither lasts longer for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clock_that_steps_back_holds_up_no_mail() {
+    const HOUR_MS: i64 = 3_600_000;
+    if !in_its_own_process("a_clock_that_steps_back_holds_up_no_mail") {
+        return;
+    }
+    let mut w = World::new().await;
+    let _spool = w.start_relay(w.relay("")).await;
+    w.sink = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let (custody, _) = w.start_drain(w.drain("drain-link.key"));
+    send(w.smtp, "shop@example.org", "Subject: held\r\n\r\nbody").await;
+    wait_until("it's held", || {
+        custody.all().unwrap().iter().any(|(_, e)| e.unreached)
+    })
+    .await;
+    hopmail_core::crash::step_clock(-HOUR_MS);
+    let (tx, mut delivered) = mpsc::unbounded_channel();
+    let listener = TcpListener::bind(w.sink).await.unwrap();
+    tokio::spawn(lmtp_sink(listener, Arc::clone(&w.sink_reply), tx));
+    for n in 0..5 {
+        let fresh = format!("Subject: fresh {n}\r\n\r\nbody");
+        send(w.smtp, "shop@example.org", &fresh).await;
+    }
+    for n in 0..6 {
+        tokio::time::timeout(Duration::from_secs(5), delivered.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{n} of 6 after an outage"));
+    }
+
+    *w.sink_reply.lock().unwrap() = "450 4.0.0 try later";
+    send(w.smtp, "shop@example.org", "Subject: deferred\r\n\r\nbody").await;
+    wait_until("it's deferred", || {
+        custody.all().unwrap().iter().any(|(_, e)| e.deferrals > 0)
+    })
+    .await;
+    hopmail_core::crash::step_clock(-2 * HOUR_MS);
+    *w.sink_reply.lock().unwrap() = "250 2.0.0 delivered";
+    tokio::time::timeout(Duration::from_secs(5), delivered.recv())
+        .await
+        .expect("after a deferral");
+    w.stop.send(true).unwrap();
+}
+
+/// Mail the mailbox took before the clock stepped back is no sign that it takes other mail now: that
+/// would send a deferred message to the fallback mailbox too early.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mail_taken_before_the_clock_stepped_back_counts_for_nothing() {
+    if !in_its_own_process("mail_taken_before_the_clock_stepped_back_counts_for_nothing") {
+        return;
+    }
+    let mut w = World::new().await;
+    let _spool = w.start_relay(w.relay("")).await;
+    let mut d = w.drain("drain-link.key");
+    d.deliver.fallback = Some("fallback@mail.internal".into());
+    let (custody, _) = w.start_drain(d);
+    send(w.smtp, "shop@example.org", "Subject: taken\r\n\r\nbody").await;
+    w.delivered().await;
+    wait_until("the drain noted it", || custody.all().unwrap().is_empty()).await;
+    hopmail_core::crash::step_clock(-3_600_000);
+    send(w.smtp, "shop@example.org", "Refuse: soon\r\n\r\nbody").await;
+    wait_until("it's deferred a few times", || {
+        custody.all().unwrap().iter().any(|(_, e)| e.deferrals >= 4)
+    })
+    .await;
+    let row = custody.all().unwrap().pop().unwrap().1;
+    assert!(row.alone_ms.is_empty(), "{row:?}");
+    // Mail it takes after the step does count.
+    send(w.smtp, "shop@example.org", "Subject: taken\r\n\r\nbody").await;
+    w.delivered().await;
+    wait_until("that counts", || {
+        custody
+            .all()
+            .unwrap()
+            .iter()
+            .any(|(_, e)| !e.alone_ms.is_empty())
+    })
+    .await;
+    w.stop.send(true).unwrap();
+}
+
+/// A held message is due whenever downstream is asked, but not once its own attempt has begun: if the
+/// drain ends in it, that message waits longer at each start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_message_that_ends_the_drain_waits_at_the_next_start() {
+    let mut w = World::new().await;
+    let _spool = w.start_relay(w.relay("")).await;
+    w.sink = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let mut d = w.drain("drain-link.key");
+    d.retry_interval = hopmail_core::units::Span(Duration::from_secs(5));
+    d.deliver.timeout = hopmail_core::units::Span(Duration::from_secs(60));
+    let (custody, _) = w.start_drain(d);
+    send(w.smtp, "shop@example.org", "Subject: held\r\n\r\nbody").await;
+    wait_until("it's held", || {
+        custody.all().unwrap().iter().any(|(_, e)| e.unreached)
+    })
+    .await;
+    // Takes the connection and says nothing, so the attempt goes on.
+    let listener = TcpListener::bind(w.sink).await.unwrap();
+    let _session = tokio::time::timeout(Duration::from_secs(20), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    // What a drain that starts now would read.
+    let row = custody.all().unwrap().pop().unwrap().1;
+    assert!(!row.unreached && row.attempts == 1, "{row:?}");
+    assert!(row.next_attempt > row.last_attempt, "{row:?}");
+    w.stop.send(true).unwrap();
+}
+
+/// A listener that closes every connection before it greets, and how many it had.
+async fn no_greeting() -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicU32>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let count = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while listener.accept().await.is_ok() {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    (addr, seen)
+}
+
+/// However many wait, downstream is asked once every `retry_interval` while it's away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_message_asks_for_all_while_downstream_is_away() {
+    let mut w = World::new().await;
+    let spool = w.start_relay(w.relay("")).await;
+    let (sink, asked) = no_greeting().await;
+    w.sink = sink;
+    let mut d = w.drain("drain-link.key");
+    d.retry_interval = hopmail_core::units::Span(Duration::from_secs(1));
+    let (custody, _) = w.start_drain(d);
+    for n in 0..8 {
+        let held = format!("Subject: held {n}\r\n\r\nbody");
+        send(w.smtp, "shop@example.org", &held).await;
+    }
+    wait_until("all are in custody", || spool.usage().messages == 0).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let before = asked.load(std::sync::atomic::Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let n = asked.load(std::sync::atomic::Ordering::Relaxed) - before;
+    assert!((1..=5).contains(&n), "asked {n} times in 4 intervals");
+    assert_eq!(custody.all().unwrap().len(), 8);
+    w.stop.send(true).unwrap();
+}
+
+/// Once one recipient's delivery found downstream away, the others of that message aren't tried.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_recipient_asks_for_all_while_downstream_is_away() {
+    let mut w = World::new().await;
+    let inboxes = ["a@mail.internal", "b@mail.internal", "c@mail.internal"];
+    retarget(&w, &inboxes).await;
+    let _spool = w.start_relay(w.relay("")).await;
+    let (sink, asked) = no_greeting().await;
+    w.sink = sink;
+    let mut d = w.drain("drain-link.key");
+    d.retry_interval = hopmail_core::units::Span(Duration::from_secs(30));
+    let (custody, _) = w.start_drain(d);
+    send(w.smtp, "shop@example.org", "Subject: x\r\n\r\nbody").await;
+    wait_until("it's held", || {
+        custody.all().unwrap().iter().any(|(_, e)| e.unreached)
+    })
+    .await;
+    assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 1);
+    w.stop.send(true).unwrap();
+}
+
+/// A message the drain can't open never asks downstream, so it doesn't take the turn of one that does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mail_that_cant_be_opened_doesnt_ask_for_the_rest() {
+    let mut w = World::new().await;
+    let _spool = w.start_relay(w.relay("")).await;
+    w.sink = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let mut d = w.drain("drain-link.key");
+    d.retry_interval = hopmail_core::units::Span(Duration::from_secs(5));
+    let (custody, _) = w.start_drain(d);
+    send(w.smtp, "shop@example.org", "Subject: held\r\n\r\nbody").await;
+    wait_until("it's held", || {
+        custody.all().unwrap().iter().any(|(_, e)| e.unreached)
+    })
+    .await;
+    for _ in 0..10 {
+        let id = hopmail_core::id::MessageId::new().to_string();
+        custody.receive(&id, None, b"not sealed").await.unwrap();
+    }
+    let (tx, mut delivered) = mpsc::unbounded_channel();
+    let listener = TcpListener::bind(w.sink).await.unwrap();
+    tokio::spawn(lmtp_sink(listener, Arc::clone(&w.sink_reply), tx));
+    tokio::time::timeout(Duration::from_secs(25), delivered.recv())
+        .await
+        .expect("within a few intervals, not one for each");
+    wait_until("only those stay", || custody.all().unwrap().len() == 10).await;
+    w.stop.send(true).unwrap();
+}
+
+/// A connection lost after the greeting may be the message's doing, so its wait doubles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connection_lost_after_the_greeting_counts() {
+    let mut w = World::new().await;
+    let _spool = w.start_relay(w.relay("")).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    w.sink = listener.local_addr().unwrap();
+    let sessions = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let seen = Arc::clone(&sessions);
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = listener.accept().await.unwrap();
+            seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut s, b"220 sink LMTP\r\n").await;
+        }
+    });
+    let (custody, _) = w.start_drain(w.drain("drain-link.key"));
+    send(w.smtp, "shop@example.org", "Subject: x\r\n\r\nbody").await;
+    // Waits of 300, 600, 1200 and 2400 ms.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let n = sessions.load(std::sync::atomic::Ordering::Relaxed);
+    assert!((3..=5).contains(&n), "{n} sessions");
+    // An attempt is recorded before it connects.
+    let attempts = custody.all().unwrap()[0].1.attempts;
+    assert!((n..=n + 1).contains(&attempts), "{attempts} attempts");
     w.stop.send(true).unwrap();
 }
 

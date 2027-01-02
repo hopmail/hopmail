@@ -42,7 +42,20 @@ On disk outside the seal: a random id, the size, the arrival time to the minute,
 | RCPT | Directory, class, state, alias limits; `max_recipients`; repeated unknown recipients slow, then cut off the source | `250`, `450`, `452`, `550`, `421` |
 | DATA | Line endings: a bare CR or LF is refused and the session closed, against SMTP smuggling. Size; SPF, DKIM, DMARC, ARC; forwarder authentication; spool limits | `250`, `451`, `452`, `550`, `552` |
 
-Every DMARC failure under `p=reject` is refused (`auth.enforce_dmarc_reject`), which is stricter than [the policy it will follow](../mail/inbound.md#why-preject-often-means-junk). Every other result travels inside the seal and arrives in `Authentication-Results`: SPF, DKIM, DMARC, ARC, `iprev` (forward-confirmed reverse DNS), and whether the EHLO name resolves to the client. Replies never say why an address was refused, so its state can't be probed. No content scoring, Sieve or blocklists here: that belongs to the server that can read the mail.
+Every DMARC failure under `p=reject` is refused (`auth.enforce_dmarc_reject`), which is stricter than [the policy it will follow](../mail/inbound.md#why-preject-often-means-junk). `auth.enforce_single_from_domain` adds [a check of From](#the-from-check). Every other result travels inside the seal and arrives in `Authentication-Results`: SPF, DKIM, DMARC, ARC, `iprev` (forward-confirmed reverse DNS), and whether the EHLO name resolves to the client. Replies never say why an address was refused, so its state can't be probed. No content scoring, Sieve or blocklists here: that belongs to the server that can read the mail.
+
+## The From check
+
+Every From line before the body counts, and From must name exactly one valid author domain ([RFC 9989](../../references/mail-auth/rfc9989.txt)). Otherwise the message gets `550`, as does a From that mail programs could read differently.
+
+| From | |
+| --- | --- |
+| Several authors of one domain; a bounce with no address | Accepted |
+| An address in the name of a real one, as mailing lists write it: `joe@a.example <list@b.example>` | Accepted; DMARC checks `b.example` |
+| Careless forms where every `@` is directly followed by the same domain: `<a@b.example> <a@b.example>` | Accepted |
+| A control character, two addresses run together, or something that looks like an address listed beside a real one | Refused |
+| `Name <a@b.example> [mailto:a@b.example]` | Refused, though honest: DMARC would check the wrong domain |
+| Bare addresses with only a blank between them | Refused, though honest |
 
 ## Limits
 

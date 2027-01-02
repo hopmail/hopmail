@@ -26,7 +26,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
  && cp target/release/hopmail-relay target/release/hopmail-drain /
 
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS base
-LABEL org.opencontainers.image.source="https://github.com/justin13888/hopmail" \
+LABEL org.opencontainers.image.source="https://github.com/hopmail/hopmail" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0"
 USER 65532:65532
 WORKDIR /var/lib/hopmail

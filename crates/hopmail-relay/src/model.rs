@@ -16,6 +16,7 @@ pub fn now_ms() -> Millis {
             .map_or(0, |d| d.as_millis()),
     )
     .unwrap_or(i64::MAX)
+    .saturating_add(hopmail_core::crash::clock_step_ms())
 }
 
 /// RFC 3339 for a [`Millis`] timestamp, UTC, second precision.

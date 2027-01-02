@@ -43,8 +43,9 @@ Give the drain its own listener, reachable by nothing else: LMTP for hopmail-ser
 | `seal_recipients` | unset | The relay's `seal.recipients`, keys or files. Stored fields are sealed again to these when the relay's change; unset, the drain refuses |
 | `concurrency` | `4` | Deliveries at once, and offers taken at once. Shared by new mail and retries; from 2 up, retries always leave one free |
 | `max_message_size` | `25MiB` | Set it to the relay's. Larger is rejected, and memory is sized from it |
-| `retry_interval` | `1m` | After downstream defers, doubling per attempt up to an hour. Refused or unopenable messages: hourly |
+| `retry_interval` | `1m` | After downstream defers, doubling per attempt up to an hour. While it can't be reached at all, one message asks at this interval, no attempt counts, and all that waited go out once it answers. Refused or unopenable messages: hourly |
 | `deferred_max` | `1d` | [With a fallback](#fallback) |
+| `deferred_limit` | `5d` | [With a fallback](#fallback). Versions before 0.1.0-alpha.7 don't know this setting and won't start with it: remove it before going back to one |
 | `deferred_room` | `256MiB` | [With a fallback](#fallback) |
 | `refused_max` | unset | [With a fallback](#fallback) |
 | `junk_header` | `X-Spam-Flag: YES` | Added for `disabled` aliases |
@@ -77,6 +78,7 @@ Give the drain its own listener, reachable by nothing else: LMTP for hopmail-ser
 | --- | --- | --- |
 | `deliver.fallback` | Takes any `5xx`, a full mailbox or content filter included. Tries in turn: as it came, with `X-Hopmail-Fallback: refused; code=…` (codes only); from the empty sender with `X-Hopmail-Original-From`; as `message.eml` attached to a plain message | |
 | `deferred_max` | One message deferred this long counts as refused | Time in which that mailbox took no other mail, so an outage never does; full mailbox or server (`452`, `x.2.2`, `x.3.1`) |
+| `deferred_limit` | One message answered `4xx` for this long in all counts as refused, whatever the reason and whatever other mail the server takes. So none waits for ever because its mailbox gets no other mail, or is full | Time in which the server couldn't be reached, except up to an hour if the drain is restarted meanwhile |
 | `deferred_room` | Once messages the server itself deferred 3 times or more exceed this together, the next deferral of one counts as refused, whatever the reason. A full fallback mailbox counts as a deferral too | A server that's down. One answering every delivery `4xx` for long can reach it |
 | `refused_max` | Caps mail that server **and** fallback refuse in every form. The next one is deleted, once the fallback mailbox has taken a notice with sender, recipients, time and size (without addresses, if it refuses them). While it takes none, nothing is deleted | Any reply that wasn't `5xx`, or that said full (`x.2.2`, `x.3.1`, or `552` alone) |
 

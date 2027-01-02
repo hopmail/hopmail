@@ -1162,11 +1162,14 @@ impl Store {
         Ok(out)
     }
 
-    /// Leases up to `n` messages that aren't leased (or whose lease expired), oldest first.
+    /// Leases up to `n` messages that aren't leased (or whose lease expired), oldest first. A lease
+    /// that runs past `latest` has expired too, unless its message is `in_hand`: none is given for
+    /// that long, so the clock stepped back since.
     pub fn lease(
         &self,
         n: usize,
-        now: Millis,
+        (now, latest): (Millis, Millis),
+        in_hand: &std::collections::HashSet<MessageId>,
         ttl_ms: i64,
         mut new_id: impl FnMut() -> String,
     ) -> Result<Vec<(MessageId, Queued)>> {
@@ -1184,7 +1187,10 @@ impl Store {
                 let Some(q) = t.get(k)?.and_then(|v| dec::<Queued>(v.value()).ok()) else {
                     continue;
                 };
-                if q.lease.as_ref().is_none_or(|l| l.expires_at <= now) {
+                let id = MessageId::from_bytes(k.to_be_bytes());
+                if q.lease.as_ref().is_none_or(|l| {
+                    l.expires_at <= now || l.expires_at > latest && !in_hand.contains(&id)
+                }) {
                     candidates.push((k, q));
                 }
             }
@@ -1591,9 +1597,10 @@ mod tests {
             };
             s.insert_queued(*id, &q).unwrap();
         }
+        let none = std::collections::HashSet::new();
         let mut n = 0;
         let got = s
-            .lease(2, 1_000, 500, || {
+            .lease(2, (1_000, 9_000), &none, 500, || {
                 n += 1;
                 format!("l{n}")
             })
@@ -1601,11 +1608,40 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].0, ids[0]);
         // Only the unleased one is offered while the leases live.
-        assert_eq!(s.lease(5, 1_200, 500, || "x".into()).unwrap().len(), 1);
+        assert_eq!(
+            s.lease(5, (1_200, 9_000), &none, 500, || "x".into())
+                .unwrap()
+                .len(),
+            1
+        );
         // Deferring holds one back past the other's expiry.
         assert!(s.defer(ids[1], 5_000).unwrap());
-        assert_eq!(s.lease(5, 1_600, 500, || "y".into()).unwrap().len(), 1);
-        assert_eq!(s.lease(5, 5_000, 500, || "z".into()).unwrap().len(), 3);
+        assert_eq!(
+            s.lease(5, (1_600, 9_000), &none, 500, || "y".into())
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            s.lease(5, (5_000, 9_000), &none, 500, || "z".into())
+                .unwrap()
+                .len(),
+            3
+        );
+        // They run to 5500. The clock steps back to where none could: all but one in hand are free.
+        let busy = std::collections::HashSet::from([ids[2]]);
+        assert_eq!(
+            s.lease(5, (4_000, 5_500), &none, 500, || "a".into())
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(
+            s.lease(5, (4_000, 5_000), &busy, 500, || "b".into())
+                .unwrap()
+                .len(),
+            2
+        );
         assert!(s.release(ids[0]).unwrap());
         assert!(s.remove_queued(ids[0]).unwrap().is_some());
         assert_eq!(s.all_queued().unwrap().len(), 2);

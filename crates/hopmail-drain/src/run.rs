@@ -129,6 +129,7 @@ pub async fn run(
         let limits = crate::worker::Limits {
             refused_max: cfg.refused_max.map(hopmail_core::units::ByteSize::bytes),
             deferred_room: cfg.deferred_room.bytes(),
+            deferred_limit: cfg.deferred_limit.get(),
             deferred_max: cfg
                 .deliver
                 .fallback

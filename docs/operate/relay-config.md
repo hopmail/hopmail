@@ -25,6 +25,7 @@
 | `seal.none` | `false` | Store plaintext instead |
 | `auth.resolver` | `system` | DNS for SPF, DKIM, DMARC, ARC: `system`, `cloudflare`, `google`, `quad9` |
 | `auth.enforce_dmarc_reject` | `true` | `550` for DMARC `fail` under `p=reject` |
+| `auth.enforce_single_from_domain` | `true` | `550` for a From without exactly one valid author domain, or that mail programs could read differently ([the check](relay.md#the-from-check)). Off, someone can pass DMARC as one domain and show another. Versions before 0.1.0-alpha.7 don't know this setting: remove it before going back to one |
 
 ## `[relay.limits]`
 
