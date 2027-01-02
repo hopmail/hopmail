@@ -19,9 +19,9 @@ use hopmail_reader::{
     Error, Fault, Finding, Key, KeyText, Place, Purpose, Report, extract, open, verify,
 };
 use writer::{
-    ALICE, ALICE_KEY, ALICE_NEXT, CARD, EVENT, File, Head, INBOX, LONG, LOST, PLAIN, RECOVERY,
-    ROOT, Tree, UPLOAD, base, checkpoint, id, load, mailbox, object_path, put, repetitive, save,
-    volume, written,
+    ALICE, ALICE_KEY, ALICE_NEXT, CARD, EVENT, FORMAT, File, Head, INBOX, LONG, LOST, PLAIN,
+    RECOVERY, ROOT, Tree, UPLOAD, base, checkpoint, id, load, mailbox, object_path, put,
+    repetitive, save, volume, written,
 };
 
 fn fixtures() -> PathBuf {
@@ -270,6 +270,55 @@ fn either_copy_of_everything_is_enough() {
     }
 }
 
+/// Where a file's bytes are words that count, not a comment.
+fn counts(file: &[u8]) -> Vec<usize> {
+    let mut at = 0;
+    let mut out = Vec::new();
+    for line in file.split_inclusive(|b| *b == b'\n') {
+        if !line.starts_with(b"#") {
+            out.extend(at..at + line.len());
+        }
+        at += line.len();
+    }
+    out
+}
+
+/// Only what it says in its comments can change unseen: it has no checksum.
+#[test]
+fn a_format_that_is_not_known_is_damage() {
+    let with = |text: &[u8]| {
+        let mut tree = volume().0;
+        tree.insert("FORMAT".to_owned(), text.to_vec());
+        let (out, report) = read(&tree);
+        // Each file says its own version, so they're read all the same.
+        assert_eq!(bodies(out), expected());
+        for report in [
+            &report,
+            &check(&tree, Some(&recovery())),
+            &check(&tree, None),
+        ] {
+            assert!(report.damages().any(|f| f.place == "FORMAT"), "{text:?}");
+        }
+        report
+    };
+    says(&with(b""), "doesn't say `hopmail-volume 1`");
+    says(&with(b"hopmail-volume 1\ncontainer 1\n"), "`schema 1`");
+    let newer = with(b"hopmail-volume 9\ncontainer 1\nschema 1\n");
+    says(&newer, "says `hopmail-volume 9`");
+    says(&with(&[FORMAT, b"index 1\n"].concat()), "says `index 1`");
+    says(&with(b"\xff"), "isn't text");
+    says(&with(&b"#".repeat(1 << 17)), "larger");
+    for at in counts(FORMAT) {
+        let mut text = FORMAT.to_vec();
+        text[at] ^= 0x10;
+        with(&text);
+    }
+
+    let mut tree = volume().0;
+    tree.remove("FORMAT");
+    says(&check(&tree, Some(&recovery())), "FORMAT: is missing");
+}
+
 /// And where there are two copies, the other one makes up for it.
 #[test]
 fn a_flipped_byte_is_reported_wherever_it_is() {
@@ -278,6 +327,7 @@ fn a_flipped_byte_is_reported_wherever_it_is() {
         // Nothing vouches for an open segment but its key.
         !path.ends_with("3.seg") && !path.contains(&hex::encode([0; 16]))
     };
+    // It has a test of its own: nothing vouches for its comments.
     for (path, file) in tree.iter().filter(|(path, _)| *path != "FORMAT") {
         let at = [5, 9, 11, 13, 20, 40, 80, 97, file.len() / 2, file.len() - 1];
         for at in at {

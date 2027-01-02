@@ -313,6 +313,17 @@ async fn either_copy_of_everything_is_enough() {
 async fn a_flipped_byte_in_any_file_is_found() {
     let volume = Volume::write(true).await;
     let whole = load(&volume.path());
+    // `lock` is empty. In `FORMAT`, nothing vouches for the comments, so only the rest is tried.
+    let format = &whole["FORMAT"];
+    let comments = format.iter().rposition(|b| *b == b'#').unwrap();
+    let lines = format[comments..].iter().position(|b| *b == b'\n').unwrap();
+    for at in comments + lines + 1..format.len() {
+        let mut tree = whole.clone();
+        // Not 1, which makes other white space of a line's end, and that says the same.
+        tree.get_mut("FORMAT").unwrap()[at] ^= 0x10;
+        let report = volume.whole(&tree, "FORMAT");
+        assert!(report.damages().any(|f| f.place == "FORMAT"), "at {at}");
+    }
     for (path, file) in whole
         .iter()
         .filter(|(p, _)| !["FORMAT", "lock"].contains(&p.as_str()))

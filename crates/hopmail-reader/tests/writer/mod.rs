@@ -331,6 +331,7 @@ pub fn put(tree: &mut Tree, account: &Id, name: &str, file: &[u8]) {
     }
 }
 
+pub const FORMAT: &[u8] = b"# What's here\nhopmail-volume 1\ncontainer 1\nschema 1\n";
 pub const PLAIN: &[u8] = b"From: bob@example.org\r\nSubject: Hello\r\n\r\nPlain.\r\n";
 /// Long enough for what follows it not to shrink more than a body may.
 pub const LONG: &[u8] = b"From: carol@example.org\r\nSubject: Long\r\n\r\n\
@@ -378,7 +379,7 @@ pub fn base(at: u64, chain: &Hash) -> Tree {
             tree.insert(name, file.seal());
         }
     }
-    tree.insert("FORMAT".to_owned(), b"container 1\n".to_vec());
+    tree.insert("FORMAT".to_owned(), FORMAT.to_vec());
     let head = Head {
         account: SERVER,
         key: SERVER_KEY,

@@ -16,6 +16,10 @@ use crate::records::{self, Mailbox, Message, Spare};
 use crate::report::Report;
 use crate::{Error, Hash, Id, SERVER, trailers};
 
+/// What `FORMAT` has to say, and all that it may (`docs/storage/backup.md`).
+const FORMATS: [&str; 3] = ["hopmail-volume 1", "container 1", "schema 1"];
+/// Far more than `FORMAT` has with its comments.
+const MAX_FORMAT: u64 = 1 << 16;
 /// How much of a file is read at once where all of it isn't needed at once.
 const PIECE: usize = 1 << 16;
 
@@ -151,7 +155,11 @@ impl Files {
 
     /// The whole of a container that should be there.
     pub fn read(&self, path: &str, report: &mut Report) -> Option<Vec<u8>> {
-        let file = self.stored(path, MAX_FILE, report)?;
+        self.read_up_to(path, MAX_FILE, report)
+    }
+
+    fn read_up_to(&self, path: &str, max: u64, report: &mut Report) -> Option<Vec<u8>> {
+        let file = self.stored(path, max, report)?;
         match file.at(0, usize::try_from(file.len).unwrap_or(usize::MAX)) {
             Ok(bytes) => Some(bytes),
             Err(e) => {
@@ -275,8 +283,31 @@ impl Files {
                 _ => report.note(name, "isn't a volume's file"),
             }
         }
-        if !self.root.join("FORMAT").exists() {
-            report.damage("FORMAT", "is missing");
+        self.format(report);
+    }
+
+    /// Whether `FORMAT` says the versions that this reader knows. Every file says its own again, so
+    /// they're read all the same.
+    fn format(&self, report: &mut Report) {
+        let Some(bytes) = self.read_up_to("FORMAT", MAX_FORMAT, report) else {
+            return;
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            report.damage("FORMAT", "isn't text");
+            return;
+        };
+        let lines = text.lines().map(str::trim);
+        let lines: Vec<&str> = lines
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .collect();
+        for line in lines.iter().filter(|line| !FORMATS.contains(line)) {
+            let line: String = line.chars().take(80).collect();
+            let line = line.escape_debug();
+            let what = format!("says `{line}`, which this reader doesn't know");
+            report.damage("FORMAT", what);
+        }
+        for known in FORMATS.iter().filter(|known| !lines.contains(known)) {
+            report.damage("FORMAT", format!("doesn't say `{known}`"));
         }
     }
 }

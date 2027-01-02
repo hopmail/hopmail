@@ -29,8 +29,8 @@ flowchart LR
 The volume says what it is:
 
 ```
-FORMAT              plain text: `#` comments, then a name and a version a line:
-                    hopmail-volume 1, container 1, schema 1
+FORMAT              plain text: `#` comments, then a name, a space and a version a line:
+                    hopmail-volume 1, container 1, schema 1. All three, and no other
 SPEC/               the storage pages as shipped, and every standard they cite
 recovery{,.2}       root key, sealed to the recovery key
 keyring{,.2}        account keys, sealed to the root key
@@ -42,6 +42,8 @@ accounts/<account id>/        the server's own is all zeros
   journal.2/                  the second copy
 index/              delete freely
 ```
+
+A server that finds another line in `FORMAT`, or misses one, doesn't open the volume (UPG.5). Nothing vouches for the file itself. Every other file says its own version, so a reader can go on, and says what's wrong.
 
 With the recovery key, those pages, and any AES, HKDF, CBOR and zstd library, every message, event and contact can be extracted. A standalone reader, sharing no code with the server, does exactly that in every release's tests.
 
