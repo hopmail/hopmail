@@ -23,6 +23,28 @@ use crate::role::{FrontSettings, Role};
 use crate::tls::{Accepted, PeerCertificate, Tls, is_post_quantum};
 use crate::wire::Stream;
 
+/// How long a client may leave what it was sent unacknowledged, so that one that vanished doesn't
+/// hold its place, or one of its account's sessions, for as long as a protocol lets it be quiet.
+/// It's what IMAP allows for taking an answer, so a slow client isn't cut off any sooner.
+const GONE: Duration = Duration::from_mins(5);
+/// How long nothing may come before its system is asked whether it's still there. A living one
+/// answers without the client, which may go on saying nothing. Rarely, since it wakes a phone.
+const ASK: Duration = Duration::from_mins(4);
+/// How often it's asked again, until it's [`GONE`].
+const ASK_AGAIN: Duration = Duration::from_secs(30);
+
+/// Has the kernel end the connection once its other side is gone.
+fn notice_when_gone(stream: &tokio::net::TcpStream) -> std::io::Result<()> {
+    use rustix::net::sockopt;
+    sockopt::set_tcp_keepidle(stream, ASK)?;
+    sockopt::set_tcp_keepintvl(stream, ASK_AGAIN)?;
+    // It counts for the questions too, instead of how many there were.
+    let gone = u32::try_from(GONE.as_millis()).unwrap_or(u32::MAX);
+    sockopt::set_tcp_user_timeout(stream, gone)?;
+    sockopt::set_socket_keepalive(stream, true)?;
+    Ok(())
+}
+
 /// A connection inside TLS, as a protocol gets it.
 pub struct Connection {
     /// What the client says and hears.
@@ -147,6 +169,7 @@ impl Accept for TcpListener {
     async fn next(&mut self) -> std::io::Result<Self::Stream> {
         let (stream, _): (_, SocketAddr) = self.accept().await?;
         stream.set_nodelay(true)?;
+        notice_when_gone(&stream)?;
         Ok(stream)
     }
 }
@@ -448,6 +471,20 @@ mod tests {
             let n = stream.read(&mut heard).await.unwrap_or(0);
             String::from_utf8_lossy(&heard[..n]).into_owned()
         }
+    }
+
+    #[tokio::test]
+    async fn the_kernel_is_told_to_notice_a_client_that_vanished() {
+        use rustix::net::sockopt;
+        let mut listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let (client, taken) = tokio::join!(tokio::net::TcpStream::connect(at), listener.next());
+        let (_client, taken) = (client.unwrap(), taken.unwrap());
+        assert!(sockopt::socket_keepalive(&taken).unwrap());
+        assert_eq!(sockopt::tcp_keepidle(&taken).unwrap(), ASK);
+        assert_eq!(sockopt::tcp_keepintvl(&taken).unwrap(), ASK_AGAIN);
+        let gone = sockopt::tcp_user_timeout(&taken).unwrap();
+        assert_eq!(u128::from(gone), GONE.as_millis());
     }
 
     /// INB.20, NET.4.
