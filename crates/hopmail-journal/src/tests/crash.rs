@@ -252,22 +252,30 @@ fn a_process_killed_at_any_step_loses_nothing_acknowledged() {
 
 #[test]
 fn a_crash_while_opening_after_a_crash_loses_nothing_either() {
-    let keys = keys();
-    for step in (0..steps(&keys)).step_by(3) {
+    const THREADS: usize = 4;
+    let keys = &keys();
+    let steps = steps(keys);
+    let crash_twice = |step| {
         for second in 0.. {
             let (disk, mut story) = (disk(), Story::default());
             disk.crash_at(step);
-            run(&disk, &keys, &script(), &mut story);
+            run(&disk, keys, &script(), &mut story);
             disk.restart();
             disk.crash_at(second);
-            if resume(&disk, &keys, &mut story).is_ok() {
+            if resume(&disk, keys, &mut story).is_ok() {
                 break;
             }
             assert!(disk.crashed());
             disk.power_cycle(LEFT[second % LEFT.len()]);
-            check(&disk, &keys, story, false);
+            check(&disk, keys, story, false);
         }
-    }
+    };
+    // Every step: each leaves something else behind.
+    std::thread::scope(|scope| {
+        for first in 0..THREADS {
+            scope.spawn(move || (first..steps).step_by(THREADS).for_each(crash_twice));
+        }
+    });
 }
 
 #[test]

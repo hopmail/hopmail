@@ -214,6 +214,9 @@ impl Source<'_> {
 
     /// Makes both copies the same, and durable.
     pub fn repair(&self, recovered: &Recovered) -> Result<()> {
+        // A process killed right after naming a file in the first copy may not have synced the name.
+        // The second copy must never have what the first could still lose.
+        self.disk.sync_dir(&self.dirs[0])?;
         for dir in self.dirs {
             for name in self.disk.list(dir)? {
                 if hopmail_container::is_temporary(&name) {
