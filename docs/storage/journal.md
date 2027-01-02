@@ -56,7 +56,7 @@ The tail here is its frame and the trailer after it. Everything else is damage. 
 
 A commit whose write failed may be whole in the first copy. The next segment then starts with the same number, and settles that it never happened. That can undo one commit, the last of a segment without a tail.
 
-A segment that isn't the newest can show a failed write too, as nothing makes its copies the same before the next one starts (JRN.3). So the table holds for it, with one difference: its last commit may only be missing from the second copy if the next segment undoes it. If the next segment or a checkpoint counts that commit, it was acknowledged or made good, so it was in both copies, and a second copy without it is damaged.
+A segment that isn't the newest can show a failed write too, as nothing makes its copies the same before the next one starts (JRN.3). So the table holds for it, with two differences. It's in both copies even without commits, since one that couldn't be made in both is made again under its number. And its last commit may only be missing from the second copy if the next segment undoes it. If the next segment or a checkpoint counts that commit, it was acknowledged or made good, so it was in both copies, and a second copy without it is damaged.
 
 What's missing from the end of both copies can't be seen here. The position the server's journal holds shows it (JRN.11).
 
