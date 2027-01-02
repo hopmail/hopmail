@@ -84,7 +84,8 @@ async fn an_object_stays_while_any_message_needs_it() {
     assert!(!must());
 }
 
-/// With no more left than the journals need, nothing new is taken, and what's there can still be removed to make room.
+/// With no more left than the journals need, nothing new is taken, and what's there can still be
+/// removed to make room.
 #[tokio::test]
 async fn a_full_volume_takes_no_mail_but_lets_it_go() {
     let bench = Bench::new().await;
