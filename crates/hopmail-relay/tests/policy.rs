@@ -23,7 +23,7 @@ struct Queue {
     /// `shop@example.org`'s alias id.
     shop_id: String,
     _stop: watch::Sender<bool>,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 /// `limits` is a `[relay.limits]` section, or empty; the banner delay is off unless it sets one.
@@ -127,7 +127,7 @@ require = {{ spf_domain = "fwd.example" }}
         metrics,
         shop_id,
         _stop: stop_tx,
-        _dir: dir,
+        dir,
     }
 }
 
@@ -270,17 +270,44 @@ async fn command<S: AsyncBufRead + AsyncWrite + Unpin>(s: &mut S, line: &str) ->
     read_reply(s).await
 }
 
-#[tokio::test]
-async fn a_starttls_session_is_counted_under_its_version_and_group() {
-    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let cert = fixtures.join("smtp-cert.pem");
-    let tls = format!(
-        "[relay.tls]\ncert = \"{}\"\nkey = \"{}\"\nrequire = true\n[relay.limits]",
-        cert.display(),
-        fixtures.join("smtp-key.pem").display(),
-    );
-    let q = start(&tls, Offline::default()).await;
+fn fixture(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
 
+/// A config section that offers STARTTLS, and needs it if `require`.
+fn with_tls(require: bool) -> String {
+    format!(
+        "[relay.tls]\ncert = \"{}\"\nkey = \"{}\"\nrequire = {require}\n[relay.limits]",
+        fixture("smtp-cert.pem").display(),
+        fixture("smtp-key.pem").display(),
+    )
+}
+
+/// The TLS handshake on `s`, after the reply to STARTTLS.
+async fn handshake(
+    s: TcpStream,
+    version: &'static rustls::SupportedProtocolVersion,
+) -> tokio_rustls::client::TlsStream<TcpStream> {
+    let mut roots = rustls::RootCertStore::empty();
+    for c in hopmail_core::tls::load_certs(&fixture("smtp-cert.pem")).unwrap() {
+        roots.add(c).unwrap();
+    }
+    let config = rustls::ClientConfig::builder_with_provider(hopmail_core::tls::provider())
+        .with_protocol_versions(&[version])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = rustls::pki_types::ServerName::try_from("mx.example.org").unwrap();
+    tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(name, s)
+        .await
+        .unwrap()
+}
+
+/// A fresh session as far as the reply to STARTTLS.
+async fn before_tls(q: &Queue) -> TcpStream {
     let mut s = BufReader::new(TcpStream::connect(("127.0.0.1", q.port)).await.unwrap());
     assert!(read_reply(&mut s).await.starts_with("220"));
     assert!(
@@ -290,21 +317,20 @@ async fn a_starttls_session_is_counted_under_its_version_and_group() {
     );
     assert!(command(&mut s, "STARTTLS").await.starts_with("220"));
     assert_eq!(s.buffer(), b"");
+    s.into_inner()
+}
 
-    let mut roots = rustls::RootCertStore::empty();
-    for c in hopmail_core::tls::load_certs(&cert).unwrap() {
-        roots.add(c).unwrap();
-    }
-    let config = rustls::ClientConfig::builder_with_provider(hopmail_core::tls::provider())
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let name = rustls::pki_types::ServerName::try_from("mx.example.org").unwrap();
-    let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
-        .connect(name, s.into_inner())
-        .await
-        .unwrap();
+async fn starttls(
+    q: &Queue,
+    version: &'static rustls::SupportedProtocolVersion,
+) -> tokio_rustls::client::TlsStream<TcpStream> {
+    handshake(before_tls(q).await, version).await
+}
+
+#[tokio::test]
+async fn a_starttls_session_is_counted_under_its_version_and_group() {
+    let q = start(&with_tls(true), Offline::default()).await;
+    let tls = starttls(&q, &rustls::version::TLS13).await;
     let (_, conn) = tls.get_ref();
     assert_eq!(
         conn.protocol_version(),
@@ -598,6 +624,60 @@ async fn handoff_needs_the_class_sender() {
     assert_eq!(refused[0]["dkim_pass"], "other.example");
 }
 
+/// INB.2: when DNS fails where its answer decides, the sender is asked to come back.
+#[tokio::test]
+async fn inb_02_a_handoff_dns_cannot_decide_is_deferred() {
+    let unsure = |domain: &str| Spf {
+        result: "temperror",
+        domain: domain.into(),
+        clause: "spf=temperror".into(),
+        raw: None,
+    };
+    for (to, verify) in [
+        (
+            "duck@example.org",
+            Offline {
+                dkim_unsure: vec!["duck.com".into()],
+                ..Offline::default()
+            },
+        ),
+        (
+            "duck@example.org",
+            Offline {
+                spf: Some(unsure("duck.com")),
+                ..Offline::default()
+            },
+        ),
+        (
+            "fwd@example.org",
+            Offline {
+                spf: Some(unsure("fwd.example")),
+                ..Offline::default()
+            },
+        ),
+    ] {
+        let q = start("", verify).await;
+        let mut c = Client::connect(&q).await;
+        let r = c.send("a@shop.test", to, MSG).await;
+        assert!(r.starts_with("451 4.4.3"), "{to}: {r}");
+        assert_eq!(q.spool.usage().messages, 0);
+    }
+}
+
+/// INB.11: a message whose checks take too long is neither accepted nor refused for good.
+#[tokio::test]
+async fn inb_11_checks_that_run_out_of_time_defer_the_message() {
+    let verify = Offline {
+        out_of_time: true,
+        ..Offline::default()
+    };
+    let q = start("", verify).await;
+    let mut c = Client::connect(&q).await;
+    let r = c.send("a@shop.test", "shop@example.org", MSG).await;
+    assert!(r.starts_with("451 4.4.3"), "{r}");
+    assert_eq!(q.spool.usage().messages, 0);
+}
+
 /// A forwarder qualifies on its MAIL FROM domain's SPF even when its HELO name's SPF fails.
 #[cfg(feature = "fuzzing")]
 #[tokio::test]
@@ -701,7 +781,9 @@ async fn a_forged_author_is_refused_in_a_session() {
             let r = c
                 .send(sender, "shop@example.org", message(&from).as_bytes())
                 .await;
-            assert!(r.starts_with("550 5.7.1"), "{from:?} from {sender:?}: {r}");
+            // Some of these aren't even header fields, which is found first.
+            let refused = ["550 5.7.1", "550 5.6.0"].iter().any(|c| r.starts_with(c));
+            assert!(refused, "{from:?} from {sender:?}: {r}");
         }
     }
     assert_eq!(q.spool.usage().messages, 0);
@@ -738,6 +820,559 @@ async fn a_from_line_nobody_judged_is_refused() {
         ("reason", "from_lines".to_owned()),
     ];
     assert_eq!(q.metrics.refusals.get(&labels).map_or(0, |c| c.get()), 1);
+}
+
+impl Client {
+    /// What the relay still says before it closes, or panics if it stays open.
+    async fn rest(&mut self) -> String {
+        let mut out = String::new();
+        loop {
+            let line = self.r.read_line(&mut out);
+            match tokio::time::timeout(Duration::from_secs(5), line).await {
+                Ok(Ok(n)) if n > 0 => {}
+                // A reset is a close too.
+                Ok(_) => return out,
+                Err(late) => panic!("still open after {out}: {late}"),
+            }
+        }
+    }
+
+    /// MAIL and RCPT to `shop@example.org`.
+    async fn envelope(&mut self) {
+        assert!(self.cmd("MAIL FROM:<a@shop.test>").await.starts_with("250"));
+        let r = self.cmd("RCPT TO:<shop@example.org>").await;
+        assert!(r.starts_with("250"), "{r}");
+    }
+}
+
+#[tokio::test]
+async fn connection_bare_cr_or_lf_in_a_command_closes() {
+    for raw in [
+        "NOOP\nNOOP\r\n",
+        "NOOP\rNOOP\r\n",
+        "NO\rOP\r\n",
+        "NOOP\r\r\n",
+    ] {
+        let q = start("", Offline::default()).await;
+        let mut c = Client::connect(&q).await;
+        c.w.write_all(raw.as_bytes()).await.unwrap();
+        let r = c.rest().await;
+        assert!(r.starts_with("500 5.5.2"), "{raw:?}: {r}");
+        assert_eq!(r.lines().count(), 1, "{raw:?}: {r}");
+    }
+    // In pieces, a CRLF is still one.
+    let q = start("", Offline::default()).await;
+    let mut c = Client::connect(&q).await;
+    for piece in ["NO", "OP\r", "\n"] {
+        c.w.write_all(piece.as_bytes()).await.unwrap();
+        c.w.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(c.reply().await.starts_with("250"));
+}
+
+/// A command that is too long is one refusal, however it is cut up, and its end is looked at too.
+#[tokio::test]
+async fn connection_an_overlong_command_is_one_refusal() {
+    let long = format!("NOOP {}", "x".repeat(5000));
+    for (end, bare) in [("NOOP\r\n", false), ("\nNOOP\r\n", true)] {
+        let q = start("", Offline::default()).await;
+        let mut c = Client::connect(&q).await;
+        for piece in [&long[..3000], &long[3000..], end] {
+            c.w.write_all(piece.as_bytes()).await.unwrap();
+            c.w.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let r = c.reply().await;
+        assert!(r.starts_with("500"), "{r}");
+        if bare {
+            let r = c.rest().await;
+            assert!(r.starts_with("500 5.5.2 Bare"), "{r}");
+            assert_eq!(r.lines().count(), 1, "{r}");
+        } else {
+            let r = c.cmd("RSET").await;
+            assert!(r.starts_with("250"), "{r}");
+            assert!(
+                c.cmd("QUIT").await.starts_with("221"),
+                "no reply was left over"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn connection_bare_cr_or_lf_in_a_chunk_closes() {
+    let q = start("", Offline::default()).await;
+    let mut c = Client::connect(&q).await;
+    c.envelope().await;
+    c.w.write_all(b"BDAT 16 LAST\r\nFrom: a\r\n\r\nh\ni\r\nNOOP\r\n")
+        .await
+        .unwrap();
+    let r = c.rest().await;
+    assert!(r.starts_with("550 5.6.0"), "{r}");
+    assert_eq!(r.lines().count(), 1, "{r}");
+    assert_eq!(q.spool.usage().messages, 0);
+}
+
+#[tokio::test]
+async fn connection_data_after_starttls_closes() {
+    let q = start(&with_tls(false), Offline::default()).await;
+    let mut c = Client::connect(&q).await;
+    c.w.write_all(b"STARTTLS\r\nEHLO x.test\r\n").await.unwrap();
+    let r = c.rest().await;
+    assert!(r.starts_with("554 5.5.1"), "{r}");
+    assert_eq!(r.lines().count(), 1, "{r}");
+}
+
+/// RFC 3207, 4.2, and RFC 5321, 4.1.4: both start over, a message in progress included.
+#[tokio::test]
+async fn connection_starttls_and_ehlo_start_over() {
+    const PART: &str = "From: part@shop.test\r\n";
+    let whole = String::from_utf8(MSG.to_vec()).unwrap();
+    for tls in [false, true] {
+        let q = start(&with_tls(false), Offline::default()).await;
+        let mut c = Client::connect(&q).await;
+        c.envelope().await;
+        let r = c
+            .cmd(&format!("BDAT {}\r\n{}", PART.len(), PART.trim_end()))
+            .await;
+        assert!(r.starts_with("250"), "{r}");
+        let bdat = format!("BDAT {} LAST\r\n{whole}", whole.len());
+        if tls {
+            assert!(c.cmd("STARTTLS").await.starts_with("220"));
+            let s = c.r.into_inner().reunite(c.w).unwrap();
+            let mut s = BufReader::new(handshake(s, &rustls::version::TLS13).await);
+            for line in [
+                "EHLO client.test",
+                "MAIL FROM:<a@shop.test>",
+                "RCPT TO:<shop@example.org>",
+            ] {
+                let r = command(&mut s, line).await;
+                assert!(r.starts_with("250"), "{line}: {r}");
+            }
+            s.write_all(bdat.as_bytes()).await.unwrap();
+            assert!(read_reply(&mut s).await.starts_with("250"));
+        } else {
+            assert!(c.cmd("EHLO client.test").await.starts_with("250"));
+            c.envelope().await;
+            c.w.write_all(bdat.as_bytes()).await.unwrap();
+            assert!(c.reply().await.starts_with("250"));
+        }
+        assert_eq!(&*spooled(&q).message, MSG, "tls: {tls}");
+    }
+}
+
+#[tokio::test]
+async fn connection_mixing_bdat_and_data_closes() {
+    let q = start("", Offline::default()).await;
+    let mut c = Client::connect(&q).await;
+    c.envelope().await;
+    assert!(c.cmd("BDAT 5\r\nFro").await.starts_with("250"));
+    c.w.write_all(b"DATA\r\nNOOP\r\n").await.unwrap();
+    let r = c.rest().await;
+    assert!(r.starts_with("503 5.5.1"), "{r}");
+    assert_eq!(r.lines().count(), 1, "{r}");
+    assert_eq!(q.spool.usage().messages, 0);
+}
+
+#[tokio::test]
+async fn connection_without_tls_is_refused() {
+    let q = start(&with_tls(true), Offline::default()).await;
+    let mut c = Client::connect(&q).await;
+    let r = c.cmd("MAIL FROM:<a@shop.test>").await;
+    assert!(r.starts_with("530 5.7.0"), "{r}");
+}
+
+#[tokio::test]
+async fn connection_below_tls_1_2_is_refused() {
+    use tokio::io::AsyncReadExt as _;
+    let q = start(&with_tls(true), Offline::default()).await;
+    let mut s = before_tls(&q).await;
+    // A TLS 1.1 ClientHello: version, random, no session, one suite, no compression, and the
+    // signature algorithms, without which rustls looks no further.
+    let mut hello = vec![3, 2];
+    hello.extend([7; 32]);
+    hello.extend([0, 0, 2, 0xc0, 0x13, 1, 0]);
+    hello.extend([0, 10, 0, 13, 0, 6, 0, 4, 4, 3, 4, 1]);
+    let mut record = vec![22, 3, 1, 0, 57, 1, 0, 0, 53];
+    record.extend(hello);
+    s.write_all(&record).await.unwrap();
+    let mut alert = Vec::new();
+    let _ = s.read_to_end(&mut alert).await;
+    assert_eq!(alert.first(), Some(&21), "an alert: {alert:?}");
+    assert_eq!(alert.last(), Some(&70), "protocol_version: {alert:?}");
+}
+
+#[tokio::test]
+async fn connection_tls_1_2_is_accepted_and_counted() {
+    let q = start(&with_tls(true), Offline::default()).await;
+    let mut s = BufReader::new(starttls(&q, &rustls::version::TLS12).await);
+    assert!(command(&mut s, "EHLO client.test").await.starts_with("250"));
+    let r = command(&mut s, "MAIL FROM:<a@shop.test>").await;
+    assert!(r.starts_with("250"), "{r}");
+    let (_, conn) = s.get_ref().get_ref();
+    let group = format!("{:?}", conn.negotiated_key_exchange_group().unwrap().name());
+    let labels = vec![("tls", "1.2".to_owned()), ("group", group)];
+    assert_eq!(q.metrics.sessions.get(&labels).map_or(0, |c| c.get()), 1);
+}
+
+#[tokio::test]
+async fn connection_auth_is_refused() {
+    let q = start("", Offline::default()).await;
+    let mut c = Client::connect(&q).await;
+    for line in [
+        "AUTH PLAIN AGEAYg==",
+        "AUTH LOGIN",
+        "AUTH",
+        "AUTH WHAT ever",
+    ] {
+        let r = c.cmd(line).await;
+        assert!(r.starts_with("502 5.5.1"), "{line}: {r}");
+    }
+    assert!(c.cmd("NOOP").await.starts_with("250"), "one reply to each");
+}
+
+/// What EHLO lists, and what it leaves out.
+#[tokio::test]
+async fn envelope_extensions_offered() {
+    let q = start(&with_tls(false), Offline::default()).await;
+    let mut c = Client::connect(&q).await;
+    let r = c.cmd("EHLO client.test").await;
+    let offered: Vec<&str> = r.lines().skip(1).map(|l| &l[4..]).collect();
+    assert_eq!(
+        offered,
+        [
+            "SIZE 26214400",
+            "PIPELINING",
+            "8BITMIME",
+            "SMTPUTF8",
+            "ENHANCEDSTATUSCODES",
+            "CHUNKING",
+            "LIMITS RCPTMAX=50",
+            "STARTTLS",
+        ]
+    );
+    for good in ["SIZE=100", "BODY=8BITMIME", "body=7bit size=9", "SMTPUTF8"] {
+        let r = c.cmd(&format!("MAIL FROM:<a@shop.test> {good}")).await;
+        assert!(r.starts_with("250"), "{good}: {r}");
+        assert!(c.cmd("RSET").await.starts_with("250"));
+    }
+    let r = c.cmd("VRFY shop").await;
+    assert!(r.starts_with("252"), "it confirms nothing: {r}");
+}
+
+/// INB.5: each parameter of an extension that isn't offered, and one nobody knows.
+#[tokio::test]
+async fn inb_05_parameters_not_offered_are_refused() {
+    let q = start("", Offline::default()).await;
+    let mut c = Client::connect(&q).await;
+    for bad in [
+        "BODY=BINARYMIME",
+        "REQUIRETLS",
+        "RET=FULL",
+        "ENVID=x",
+        "AUTH=<>",
+        "MT-PRIORITY=0",
+        "BY=9;R",
+        "HOLDFOR=9",
+        "SIZE=9 SOLICIT=x",
+        "WHAT=ever",
+        "WHAT",
+    ] {
+        let r = c.cmd(&format!("MAIL FROM:<a@shop.test> {bad}")).await;
+        assert!(r.starts_with("555 5.5.4"), "{bad}: {r}");
+    }
+    assert!(c.cmd("MAIL FROM:<a@shop.test>").await.starts_with("250"));
+    for bad in ["NOTIFY=NEVER", "ORCPT=rfc822;a@b.test", "WHAT=ever"] {
+        let r = c.cmd(&format!("RCPT TO:<shop@example.org> {bad}")).await;
+        assert!(r.starts_with("555 5.5.4"), "{bad}: {r}");
+    }
+    let r = c.cmd("RCPT TO:<shop@example.org>").await;
+    assert!(r.starts_with("250"), "{r}");
+}
+
+#[tokio::test]
+async fn envelope_postmaster_always_exists() {
+    let q = start("", Offline::default()).await;
+    let mut c = Client::connect(&q).await;
+    assert!(c.cmd("MAIL FROM:<>").await.starts_with("250"));
+    for to in [
+        "postmaster",
+        "Postmaster",
+        "postmaster@example.org",
+        "POSTMASTER@mx.example.org",
+    ] {
+        let r = c.cmd(&format!("RCPT TO:<{to}>")).await;
+        assert!(r.starts_with("250"), "{to}: {r}");
+    }
+    let r = c.cmd("RCPT TO:<>").await;
+    assert!(r.starts_with("550 5.1.1"), "nobody: {r}");
+}
+
+/// INB.4: an unknown recipient and a deleted or foreign one get the same reply.
+#[tokio::test]
+async fn envelope_unknown_recipients_get_one_reply() {
+    let q = start("", Offline::default()).await;
+    let mut c = Client::connect(&q).await;
+    assert!(c.cmd("MAIL FROM:<a@shop.test>").await.starts_with("250"));
+    let first = c.cmd("RCPT TO:<nobody@example.org>").await;
+    assert!(first.starts_with("550 5.1.1"), "{first}");
+    assert_eq!(c.cmd("RCPT TO:<x@elsewhere.test>").await, first);
+}
+
+#[tokio::test]
+async fn envelope_null_mx_sender_is_refused() {
+    for (answer, reply) in [
+        (Ok(true), "550 5.7.27"),
+        // INB.2: DNS trouble isn't the sender's fault.
+        (Err("SERVFAIL".to_owned()), "451 4.4.3"),
+        (Ok(false), "250"),
+    ] {
+        let verify = Offline {
+            takes_no_mail: Some(answer),
+            ..Offline::default()
+        };
+        let q = start("", verify).await;
+        let mut c = Client::connect(&q).await;
+        let r = c.cmd("MAIL FROM:<a@shop.test>").await;
+        assert!(r.starts_with(reply), "{r}");
+        c.cmd("RSET").await;
+        let r = c.cmd("MAIL FROM:<>").await;
+        assert!(r.starts_with("250"), "a bounce names no domain: {r}");
+    }
+}
+
+#[tokio::test]
+async fn envelope_over_the_size_limit_is_refused() {
+    let q = start(
+        "[relay.limits]\nmax_message_size = \"64KiB\"",
+        Offline::default(),
+    )
+    .await;
+    let mut c = Client::connect(&q).await;
+    let r = c.cmd("MAIL FROM:<a@shop.test> SIZE=65537").await;
+    assert!(r.starts_with("552 5.3.4"), "declared: {r}");
+    let raw = format!("From: a@shop.test\r\n\r\n{}", "hello\r\n".repeat(10_000));
+    let r = c
+        .send("a@shop.test", "shop@example.org", raw.as_bytes())
+        .await;
+    assert!(r.starts_with("552 5.3.4"), "sent: {r}");
+    assert_eq!(q.spool.usage().messages, 0);
+}
+
+#[tokio::test]
+async fn envelope_over_the_recipient_limit_is_refused() {
+    let q = start("[relay.limits]\nmax_recipients = 1", Offline::default()).await;
+    let mut c = Client::connect(&q).await;
+    assert!(
+        c.cmd("EHLO client.test")
+            .await
+            .contains("LIMITS RCPTMAX=1\r\n")
+    );
+    c.envelope().await;
+    let r = c.cmd("RCPT TO:<postmaster@example.org>").await;
+    assert!(r.starts_with("452 4.5.3"), "{r}");
+}
+
+#[tokio::test]
+async fn envelope_over_the_source_limit_is_refused() {
+    let limits = "[relay.limits]\nper_source = { connections = 1, rate = \"1000/min\" }";
+    let q = start(limits, Offline::default()).await;
+    // The harness's own probe may still be open.
+    let _first = loop {
+        let s = TcpStream::connect(("127.0.0.1", q.port)).await.unwrap();
+        let mut s = BufReader::new(s);
+        if read_reply(&mut s).await.starts_with("220") {
+            break s;
+        }
+    };
+    let mut second = BufReader::new(TcpStream::connect(("127.0.0.1", q.port)).await.unwrap());
+    let r = read_reply(&mut second).await;
+    assert!(r.starts_with("421 4.7.0"), "{r}");
+}
+
+#[tokio::test]
+async fn envelope_empty_sender_is_accepted() {
+    let q = start("", Offline::default()).await;
+    let mut c = Client::connect(&q).await;
+    let r = c.send("", "shop@example.org", MSG).await;
+    assert!(r.starts_with("250"), "{r}");
+    assert_eq!(spooled(&q).meta.mail_from, "");
+}
+
+/// The mark travels inside the seal, with the address as it was written.
+#[tokio::test]
+async fn envelope_internationalized_mail_stays_marked() {
+    for (from, params, marked) in [
+        ("j\u{fc}rgen@b\u{fc}cher.test", " SMTPUTF8", true),
+        ("j\u{fc}rgen@b\u{fc}cher.test", "", true),
+        ("a@shop.test", " SMTPUTF8", true),
+        ("a@shop.test", "", false),
+    ] {
+        let q = start("", Offline::default()).await;
+        let mut c = Client::connect(&q).await;
+        let r = c.cmd(&format!("MAIL FROM:<{from}>{params}")).await;
+        assert!(r.starts_with("250"), "{r}");
+        assert!(c.cmd("RCPT TO:<shop@example.org>").await.starts_with("250"));
+        assert!(c.cmd("DATA").await.starts_with("354"));
+        c.w.write_all(MSG).await.unwrap();
+        c.w.write_all(b"\r\n.\r\n").await.unwrap();
+        assert!(c.reply().await.starts_with("250"));
+        let meta = spooled(&q).meta;
+        assert_eq!(meta.mail_from, from);
+        let results = &meta.authentication_results;
+        assert_eq!(
+            results.contains("SMTPUTF8"),
+            marked,
+            "{from}{params}: {results}"
+        );
+    }
+}
+
+/// The one message in the spool, opened: what the drain would get.
+fn spooled(q: &Queue) -> hopmail_core::seal::Opened {
+    let files: Vec<_> = walk(q.dir.path())
+        .into_iter()
+        .filter(|p| p.components().any(|c| c.as_os_str() == "spool"))
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    let frame = hopmail_core::secret::SecretVec::from_vec(std::fs::read(&files[0]).unwrap());
+    hopmail_core::seal::parse_frame(&frame).unwrap()
+}
+
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .flat_map(|p| if p.is_dir() { walk(&p) } else { vec![p] })
+        .collect()
+}
+
+/// INB.12: results that name our host are gone, ours are beside the message for the drain to put on
+/// top, and every other byte is as it came, in one piece or many.
+#[tokio::test]
+async fn inb_12_forged_results_are_removed_and_nothing_else_changes() {
+    const BEFORE: &str = "Received: a\r\nAuthentication-Results: other.example; spf=pass\r\n";
+    const FORGED: &str = "Authentication-Results: mx.example.org;\r\n\tdkim=pass header.d=x.example\r\n\
+        authentication-results : (c) \"MX.example.org\" 1; dmarc=pass\r\n";
+    const AFTER: &str = "From:  a@shop.test \r\nX-Odd:\t\u{fc}  \r\n fold\r\n\r\n\
+        Authentication-Results: mx.example.org; in=body\r\n\r\n..\r\nhello \t\r\n";
+    for pieces in [1, 7, 4096] {
+        let q = start("", Offline::default()).await;
+        let mut c = Client::connect(&q).await;
+        assert!(c.cmd("MAIL FROM:<a@shop.test>").await.starts_with("250"));
+        assert!(c.cmd("RCPT TO:<shop@example.org>").await.starts_with("250"));
+        let message = format!("{BEFORE}{FORGED}{AFTER}");
+        let size = message.len().div_ceil(pieces);
+        let chunks: Vec<&[u8]> = message.as_bytes().chunks(size).collect();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let last = if i + 1 == chunks.len() { " LAST" } else { "" };
+            let line = format!("BDAT {}{last}\r\n", chunk.len());
+            c.w.write_all(line.as_bytes()).await.unwrap();
+            c.w.write_all(chunk).await.unwrap();
+            let r = c.reply().await;
+            assert!(r.starts_with("250"), "{r}");
+        }
+        let opened = spooled(&q);
+        assert_eq!(
+            String::from_utf8_lossy(&opened.message),
+            format!("{BEFORE}{AFTER}")
+        );
+        let ours = &opened.meta.authentication_results;
+        assert!(ours.starts_with("offline ("), "{ours}");
+    }
+}
+
+/// A message that may not be: sent whole, each is refused with this reply, and nothing is kept.
+#[tokio::test]
+async fn message_that_programs_read_differently_is_refused() {
+    let received = |n: usize| {
+        let fields = "Received: from a by b\r\n".repeat(n);
+        format!("{fields}From: a@shop.test\r\n\r\nhi")
+    };
+    for (raw, reply) in [
+        (
+            "From: a@shop.test\r\nSubject: a\0b\r\n\r\nhi".to_owned(),
+            "550 5.6.0",
+        ),
+        ("From: a@shop.test\r\n\r\nh\0i".to_owned(), "550 5.6.0"),
+        ("hello\r\n\r\nFrom: a@shop.test".to_owned(), "550 5.6.0"),
+        ("\r\nFrom: a@shop.test\r\n\r\nhi".to_owned(), "550 5.6.0"),
+        (
+            "From: a@shop.test\r\nhello\r\nTo: b\r\n\r\nhi".to_owned(),
+            "550 5.6.0",
+        ),
+        (" From: a@shop.test\r\n\r\nhi".to_owned(), "550 5.6.0"),
+        (received(101), "554 5.4.6"),
+        (received(100), "250"),
+    ] {
+        let q = start("", Offline::default()).await;
+        let mut c = Client::connect(&q).await;
+        let r = c
+            .send("a@shop.test", "shop@example.org", raw.as_bytes())
+            .await;
+        assert!(r.starts_with(reply), "{raw:.60?}: {r}");
+        let kept = u64::from(reply == "250");
+        assert_eq!(q.spool.usage().messages, kept, "{raw:.60?}");
+        // The session goes on.
+        assert!(c.cmd("NOOP").await.starts_with("250"));
+    }
+}
+
+/// Broken, but often genuine: taken unchanged, and written down for filters and people (INB.3).
+#[tokio::test]
+async fn message_that_is_odd_is_recorded_and_unchanged() {
+    const WHOLE: &str = "From: a@shop.test\r\nDate: x\r\nMessage-ID: <x>\r\n";
+    let line = |n: usize| format!("{WHOLE}\r\n{}\r\nhi", "x".repeat(n));
+    for (params, raw, odd) in [
+        ("", format!("{WHOLE}\r\nhi"), ""),
+        (
+            "",
+            "From: a@shop.test\r\n\r\nhi".to_owned(),
+            " (no Date, no Message-ID)",
+        ),
+        (
+            "",
+            format!("{WHOLE}Subject: a\r\nsubject: b\r\n\r\nhi"),
+            " (Subject repeated)",
+        ),
+        ("", line(998), ""),
+        ("", line(999), " (line over 998 bytes)"),
+        (
+            "",
+            format!("{WHOLE}X: \u{fc}\r\n\r\nhi"),
+            " (8-bit header without SMTPUTF8)",
+        ),
+        (
+            " SMTPUTF8",
+            format!("{WHOLE}X: \u{fc}\r\n\r\n\u{fc}"),
+            " (SMTPUTF8)",
+        ),
+        // Unknown fields, odd MIME and any character set are nothing to note.
+        (
+            "",
+            format!(
+                "{WHOLE}X-What: ?\r\nContent-Type: text/plain; charset=klingon; boundary\r\n\r\n\u{fc}"
+            ),
+            "",
+        ),
+    ] {
+        let q = start("", Offline::default()).await;
+        let mut c = Client::connect(&q).await;
+        let r = c.cmd(&format!("MAIL FROM:<a@shop.test>{params}")).await;
+        assert!(r.starts_with("250"), "{r}");
+        assert!(c.cmd("RCPT TO:<shop@example.org>").await.starts_with("250"));
+        assert!(c.cmd("DATA").await.starts_with("354"));
+        c.w.write_all(format!("{raw}\r\n.\r\n").as_bytes())
+            .await
+            .unwrap();
+        let r = c.reply().await;
+        assert!(r.starts_with("250"), "{raw:.90?}: {r}");
+        let opened = spooled(&q);
+        assert_eq!(&*opened.message, format!("{raw}\r\n").as_bytes());
+        let got = &opened.meta.authentication_results;
+        assert_eq!(*got, format!("offline{odd}; spf=none"), "{raw:.90?}");
+    }
 }
 
 #[tokio::test]

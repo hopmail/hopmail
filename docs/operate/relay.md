@@ -37,16 +37,23 @@ On disk outside the seal: a random id, the size, the arrival time to the minute,
 | Stage | Checks | Results |
 | --- | --- | --- |
 | Connect | PROXY header, from `proxy_protocol.trusted` only; `max_concurrency`; `per_source` sessions and rate (an IPv4 address or IPv6 /64); talking before the greeting, which waits `banner_delay` | accept, `421`, `554` |
-| EHLO | Syntax; STARTTLS offered when `tls` is set | continue |
-| MAIL | TLS required unless `tls.exempt`; declared size against `max_message_size` and the spool | `530`, `552`, `452` |
-| RCPT | Directory, class, state, alias limits; `max_recipients`; repeated unknown recipients slow, then cut off the source | `250`, `450`, `452`, `550`, `421` |
-| DATA | Line endings: a bare CR or LF is refused and the session closed, against SMTP smuggling. Size; SPF, DKIM, DMARC, ARC; forwarder authentication; spool limits | `250`, `451`, `452`, `550`, `552` |
+| Any command | A bare CR or LF, or data behind STARTTLS, also ends the session. AUTH; parameters of extensions that aren't offered | `500`, `554`, `502`, `555` |
+| EHLO | Syntax. Starts over, as STARTTLS does, a message in progress included | continue |
+| MAIL | TLS 1.2 or later, unless `tls.exempt`; declared size against `max_message_size` and the spool; a sender domain with a null MX | `530`, `552`, `452`, `550`, `451` |
+| RCPT | Directory, class, state, alias limits; `max_recipients`; repeated unknown recipients slow, then cut off the source. `postmaster` always exists, with or without a domain | `250`, `450`, `452`, `550`, `421` |
+| DATA, BDAT | Line endings: a bare CR or LF is refused and the session closed, against SMTP smuggling, as is DATA after BDAT. Size; NUL bytes; a header line that is neither a field nor a continuation; more than 100 `Received`; SPF, DKIM, DMARC, ARC; forwarder authentication; spool limits | `250`, `451`, `452`, `503`, `550`, `552`, `554` |
 
-Every DMARC failure under `p=reject` is refused (`auth.enforce_dmarc_reject`), which is stricter than [the policy it will follow](../mail/inbound.md#why-preject-often-means-junk). `auth.enforce_single_from_domain` adds [a check of From](#the-from-check). Every other result travels inside the seal and arrives in `Authentication-Results`: SPF, DKIM, DMARC, ARC, `iprev` (forward-confirmed reverse DNS), and whether the EHLO name resolves to the client. Replies never say why an address was refused, so its state can't be probed. No content scoring, Sieve or blocklists here: that belongs to the server that can read the mail.
+The rules are those of [Inbound mail](../mail/inbound.md), whose ids and tables name the tests. EHLO offers `SIZE`, `PIPELINING`, `8BITMIME`, `SMTPUTF8`, `ENHANCEDSTATUSCODES`, `CHUNKING`, `LIMITS` (`RCPTMAX`, from `max_recipients`) and, with `tls` set, `STARTTLS`. `VRFY` gets `252` and confirms nothing.
+
+**What counts.** DKIM as INB.10 says; a signature that verifies but doesn't count reads `dkim=policy`, with the reason, and one that counts with an RSA key under 2048 bits reads `dkim=pass` with the key's size. SPF may take 10 lookups, 2 of them empty, and 20 seconds. After a third empty one nothing more is looked up and the result is `permerror`; only an `exists` with no other lookup needed behind it counts as matched instead, since its answer isn't known. The first 10 signature fields from the top are checked, usable or not, and all checks of a message may take a minute (INB.11). When time runs out, or DNS fails for the sender domain's MX or the domain a handoff class needs, the reply is `451`.
+
+**What is refused on results.** Every DMARC failure under `p=reject` (`auth.enforce_dmarc_reject`), which is stricter than [the policy it will follow](../mail/inbound.md#why-preject-often-means-junk), and what fails [the check of From](#the-from-check) (`auth.enforce_single_from_domain`). Replies never say why an address was refused, so its state can't be probed. No content scoring, Sieve or blocklists here: that belongs to the server that can read the mail.
+
+**What is recorded.** Every other result travels inside the seal and arrives in `Authentication-Results`: SPF, DKIM, DMARC, ARC, `iprev` (forward-confirmed reverse DNS). A comment beside our name holds the rest: whether the EHLO name resolves to the client, a missing `Date` or `Message-ID`, repeated fields, a line over 998 bytes, raw 8-bit headers without `SMTPUTF8`, and `SMTPUTF8` for internationalized mail. `Authentication-Results` that name our host are removed on arrival; no other byte changes (INB.12).
 
 ## The From check
 
-Every From line before the body counts, and From must name exactly one valid author domain ([RFC 9989](../../references/mail-auth/rfc9989.txt)). Otherwise the message gets `550`, as does a From that mail programs could read differently.
+There must be exactly one From field, and it must name exactly one valid author domain ([RFC 9989](../../references/mail-auth/rfc9989.txt)). Otherwise the message gets `550`, as does a From that mail programs could read differently.
 
 | From | |
 | --- | --- |
