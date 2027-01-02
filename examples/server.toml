@@ -1,4 +1,5 @@
 # The server (`hopmail-server`). Every key is described in docs/operate/configuration.md.
+# To try it on one machine first: docs/operate/deploy.md, "Try it".
 
 [log]
 level = "info"
