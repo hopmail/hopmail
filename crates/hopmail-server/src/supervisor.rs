@@ -461,6 +461,11 @@ impl Supervisor {
             self.spare = None;
         }
         if member.dismissed {
+            if !exit.clean {
+                self.metrics.count(kind::PANIC);
+                let (role, how) = (member.role, &exit.how);
+                tracing::warn!(kind = kind::PANIC, %role, how, "a process didn't stop cleanly");
+            }
             return;
         }
         let why = match member.failed {

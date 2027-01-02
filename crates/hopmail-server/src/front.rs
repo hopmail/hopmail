@@ -105,7 +105,7 @@ fn imap(parts: &Parts) -> Imap {
 impl Protocol for Lmtp {
     async fn serve(&self, connection: Connection) {
         // One without a name that's known doesn't get this far.
-        let names = connection.peer.map(|peer| peer.names).unwrap_or_default();
+        let names = connection.peer.map_or_else(Vec::new, |peer| peer.names);
         Self::serve(self, connection.stream, &names, connection.stop).await;
     }
 }

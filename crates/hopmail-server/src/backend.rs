@@ -13,6 +13,12 @@ pub async fn store(
     settings: &StoreSettings,
     parsers: Arc<dyn Parsers>,
 ) -> Result<VolumeStore, String> {
+    if !settings.volume.is_dir() {
+        let volume = settings.volume.display();
+        return Err(format!(
+            "there's no volume at {volume}: mount it, or make one with `hopmail-server init`"
+        ));
+    }
     let settings = hopmail_store::Settings::new(&settings.volume, &settings.root_key);
     let opened = VolumeStore::open(settings, parsers).await;
     opened.map_err(|e| e.to_string())

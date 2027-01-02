@@ -291,9 +291,13 @@ async fn run_parse(max_message: u64, channel: &Arc<Channel>) -> Result<(), Strin
                 let reader = channel::stream(reader).map_err(|e| e.to_string())?;
                 // For one account, and then never again.
                 let parser = crate::backend::parser();
-                return parsers::serve(reader, parser, max_message)
-                    .await
-                    .map_err(|e| e.to_string());
+                let reading = parsers::serve(reader, parser, max_message);
+                // Whoever it reads for may keep it a while, but it's told to stop only once nobody
+                // needs it.
+                return tokio::select! {
+                    read = reading => read.map_err(|e| e.to_string()),
+                    told = next(channel) => told.map(drop),
+                };
             }
             Some(_) => {}
         }
