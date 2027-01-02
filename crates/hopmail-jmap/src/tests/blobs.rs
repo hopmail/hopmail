@@ -193,6 +193,10 @@ async fn answers_hold_only_so_much() {
     let all = setup.calls(json!([get, get])).await;
     assert_eq!(response(&all, 0).0, "Blob/get");
     assert_eq!(response(&all, 1).1["type"], "requestTooLarge");
+    // Both ways to write it count.
+    let properties = ["data:asText", "data:asBase64"];
+    let args = json!({"ids": [id], "properties": properties});
+    assert_eq!(setup.fails("Blob/get", args).await, "requestTooLarge");
 }
 
 /// RFC 9404 section 4.3.

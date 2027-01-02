@@ -421,6 +421,60 @@ async fn emails_share_what_an_answer_may_hold() {
     assert_eq!(response(&all, 1).1["type"], "requestTooLarge");
 }
 
+/// A little of a request or a message can be a lot of an answer: a property's name is given with
+/// every email, a header field can have many people in it, and a message many parts.
+#[tokio::test]
+async fn whatever_is_shown_of_an_email_is_counted() {
+    const MOST: usize = 100_000;
+    let setup = Setup::with(|limits| limits.answer_size = MOST).await;
+    let people = format!("To: {}", vec!["a@x"; 1500].join(", "));
+    let ids = format!("References: {}", vec!["<1@x>"; 900].join(" "));
+    let small = "--b\r\n\r\nx\r\n".repeat(100);
+    let parts = message(
+        &[&people, &ids, "Content-Type: multipart/mixed; boundary=b"],
+        &format!("{small}--b--"),
+    );
+    let (mut emails, mut blobs) = (Vec::new(), Vec::new());
+    for n in 0..20 {
+        let mut bytes = format!("X-N: {n}\r\n").into_bytes();
+        bytes.extend(&parts);
+        blobs.push(setup.desk.upload(bytes.clone()).await.to_string());
+        emails.push(setup.put(bytes).await);
+    }
+    let long = format!("header:{}", "x".repeat(20_000));
+    for more in [
+        json!({"properties": [long]}),
+        json!({"properties": ["to"]}),
+        json!({"properties": ["references"]}),
+        json!({"properties": ["header:To:asAddresses"]}),
+        json!({"properties": ["header:To:asGroupedAddresses:all"]}),
+        json!({"properties": ["headers"]}),
+        json!({"properties": ["bodyStructure"]}),
+        json!({"properties": ["textBody"]}),
+        json!({"properties": ["bodyValues"], "fetchAllBodyValues": true}),
+        json!({"properties": ["bodyStructure"], "bodyProperties": ["subParts", "headers", long]}),
+    ] {
+        for (method, name, of) in [
+            ("Email/get", "ids", &emails),
+            ("Email/parse", "blobIds", &blobs),
+        ] {
+            let mut args = more.clone();
+            args[name] = json!(of);
+            let (answered, all) = setup.answer(method, args).await;
+            assert_eq!(
+                (answered.as_str(), &all["type"]),
+                ("error", &json!("requestTooLarge"))
+            );
+        }
+    }
+    // What fits is counted once: twice would be too much.
+    let args = json!({"ids": emails[..1], "properties": ["to"]});
+    let one = setup.call("Email/get", args).await;
+    let Value::Object(one) = one else { panic!() };
+    let size = crate::json::weight_of(&one);
+    assert!((MOST / 2..MOST).contains(&size), "{size}");
+}
+
 /// RFC 8621 section 4.9.
 #[tokio::test]
 async fn a_blob_is_read_as_a_message() {

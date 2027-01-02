@@ -17,20 +17,22 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Value, serde_json::Error> {
     Ok(value)
 }
 
+/// What any value weighs, besides what's in it.
+pub(crate) const OVERHEAD: usize = 8;
+
 /// About how many bytes `value` takes, without writing it.
 pub(crate) fn weight(value: &Value) -> usize {
-    const ONE: usize = 8;
     match value {
-        Value::String(s) => ONE + s.len(),
-        Value::Array(all) => all.iter().map(weight).sum::<usize>() + ONE,
+        Value::String(s) => OVERHEAD + s.len(),
+        Value::Array(all) => all.iter().map(weight).sum::<usize>() + OVERHEAD,
         Value::Object(map) => weight_of(map),
-        _ => ONE,
+        _ => OVERHEAD,
     }
 }
 
 /// [`weight`] of an object.
 pub(crate) fn weight_of(map: &Map<String, Value>) -> usize {
-    map.iter().map(|(k, v)| k.len() + weight(v)).sum::<usize>() + 8
+    map.iter().map(|(k, v)| k.len() + weight(v)).sum::<usize>() + OVERHEAD
 }
 
 struct Strict;

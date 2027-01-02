@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use hopmail_model::{AccountId, Mail, Parser, Session, State};
 use serde_json::{Map, Value, json};
 
-use crate::json::{weight, weight_of};
+use crate::json::{OVERHEAD, weight, weight_of};
 use crate::table::{DataTypes, Table};
 use crate::{Args, Failure, Limits};
 
@@ -165,9 +165,32 @@ impl<'a> Call<'a> {
                 self.room = left;
                 Ok(())
             }
-            None => Err(Failure::new("requestTooLarge")
-                .because("the answers to this request would be too large together")),
+            None => Err(no_room()),
         }
+    }
+
+    /// Puts a property in `shown`, and takes what it weighs from what the answers may hold.
+    pub(crate) fn show(
+        &mut self,
+        shown: &mut Map<String, Value>,
+        name: impl Into<String>,
+        value: Value,
+    ) -> Result<(), Failure> {
+        self.spend(weight(&value))?;
+        self.show_counted(shown, name, value)
+    }
+
+    /// The same for a value that was counted while it was made.
+    pub(crate) fn show_counted(
+        &mut self,
+        shown: &mut Map<String, Value>,
+        name: impl Into<String>,
+        value: Value,
+    ) -> Result<(), Failure> {
+        let name = name.into();
+        self.spend(name.len() + OVERHEAD)?;
+        shown.insert(name, value);
+        Ok(())
     }
 
     /// The data types of the capabilities the request uses.
@@ -186,7 +209,9 @@ impl<'a> Call<'a> {
     ) -> Result<Map<String, Value>, Failure> {
         let method = self.table.method(name, (!implied).then_some(&self.using));
         let method = method.ok_or_else(|| Failure::new("unknownMethod"))?;
-        self.spend(1)?;
+        if self.room == 0 {
+            return Err(no_room());
+        }
         let args = self.resolve(args, done)?;
         method(self, Args::new(args)).await
     }
@@ -200,12 +225,15 @@ impl<'a> Call<'a> {
         for (name, args, id) in request.calls {
             let mut calls = vec![(name, args, false)];
             while let Some((name, args, implied)) = calls.pop() {
+                let before = self.room;
                 let answer = self.one(&name, args, implied, &done).await;
                 let (name, answer) = match answer {
                     Ok(answer) => (name, answer),
                     Err(failure) => ("error".to_owned(), failure.to_json()),
                 };
-                self.room = self.room.saturating_sub(weight_of(&answer));
+                // A method may have counted some of it, or all, while it made it.
+                let left = before.saturating_sub(weight_of(&answer));
+                self.room = self.room.min(left);
                 done.push(Response {
                     name,
                     answer: Value::Object(answer),
@@ -248,6 +276,11 @@ impl<'a> Call<'a> {
         }
         Ok(all)
     }
+}
+
+fn no_room() -> Failure {
+    Failure::new("requestTooLarge")
+        .because("the answers to this request would be too large together")
 }
 
 struct Response {

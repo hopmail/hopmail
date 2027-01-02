@@ -16,6 +16,7 @@ use super::{mailboxes_of, visible};
 use crate::args::required;
 use crate::blob::{BlobId, contents};
 use crate::core::{Get, answer, at_most, no_property};
+use crate::json::weight;
 use crate::table::Answer;
 use crate::{Args, Call, Failure};
 
@@ -235,20 +236,26 @@ fn cut(value: &mut String, most: usize, html: bool) -> bool {
 }
 
 impl Email<'_> {
+    /// Everything that's shown is counted as it's made: one email can have any number of header
+    /// fields, people and parts, and a client can ask for each under a long name.
     async fn show(&self, call: &mut Call<'_>, view: &View) -> Result<Value, Failure> {
         let mut shown = Map::new();
         for property in &view.email {
-            let (name, value) = match property {
+            match property {
                 Property::Header(name, header) => {
                     let root = self.read.and_then(|(parsed, _)| parsed.root.as_ref());
-                    (name.as_str(), self.header(call, root, header).await?)
+                    let value = self.header(call, root, header).await?;
+                    call.show_counted(&mut shown, name, value)?;
                 }
-                Property::Known(name) => match self.quick(name) {
-                    Some(value) => (*name, value),
-                    None => (*name, self.body(call, view, name).await?),
-                },
-            };
-            shown.insert(name.to_owned(), value);
+                Property::Known(name) => {
+                    if let Some(value) = self.quick(name) {
+                        call.show(&mut shown, *name, value)?;
+                    } else {
+                        let value = self.body(call, view, name).await?;
+                        call.show_counted(&mut shown, *name, value)?;
+                    }
+                }
+            }
         }
         Ok(shown.into())
     }
@@ -336,7 +343,7 @@ impl Email<'_> {
                     Property::Known(name) => *name,
                     Property::Header(name, header) => {
                         let value = self.header(call, Some(part), header).await?;
-                        shown.insert(name.clone(), value);
+                        call.show_counted(&mut shown, name, value)?;
                         continue;
                     }
                 };
@@ -358,22 +365,28 @@ impl Email<'_> {
                     "cid" => json!(part.content_id),
                     "language" => unless_empty(&part.language, |all| json!(all)),
                     "location" => json!(part.location),
-                    "headers" => match self.read {
-                        Some((_, message)) => headers(call, message, &part.headers)?,
-                        None => Value::Null,
-                    },
-                    _ => match &part.inside {
-                        PartBody::Multipart(parts) => {
+                    "headers" => {
+                        let value = match self.read {
+                            Some((_, message)) => headers(call, message, &part.headers)?,
+                            None => Value::Null,
+                        };
+                        call.show_counted(&mut shown, name, value)?;
+                        continue;
+                    }
+                    _ => {
+                        let mut inside = Value::Null;
+                        if let PartBody::Multipart(parts) = &part.inside {
                             let mut shown = Vec::new();
                             for part in parts {
                                 shown.push(self.part(call, view, part).await?);
                             }
-                            shown.into()
+                            inside = shown.into();
                         }
-                        _ => Value::Null,
-                    },
+                        call.show_counted(&mut shown, name, inside)?;
+                        continue;
+                    }
                 };
-                shown.insert(name.to_owned(), value);
+                call.show(&mut shown, name, value)?;
             }
             Ok(shown.into())
         }
@@ -404,8 +417,12 @@ impl Email<'_> {
                 fields.drain(..fields.len().saturating_sub(1));
             }
             for field in fields {
-                call.spend(usize::try_from(field.value.len).unwrap_or(usize::MAX))?;
-                values.push(field_value(call, message, field, wanted.form).await);
+                let raw = usize::try_from(field.value.len).unwrap_or(usize::MAX);
+                // It has to be read, however little is in it.
+                call.spend(raw)?;
+                let value = field_value(call, message, field, wanted.form).await;
+                call.spend(weight(&value).saturating_sub(raw))?;
+                values.push(value);
             }
         }
         Ok(if wanted.all {
@@ -435,14 +452,13 @@ impl Email<'_> {
             let text = String::from_utf8_lossy(&decoded.content);
             let mut value = text.replace("\r\n", "\n");
             let truncated = cut(&mut value, view.most, part.subtype == "html");
-            call.spend(value.len())?;
             let problem = decoded.encoding_problem || decoded.charset_problem;
             let value = json!({
                 "value": value,
                 "isEncodingProblem": problem,
                 "isTruncated": truncated,
             });
-            shown.insert(part.id.to_string(), value);
+            call.show(&mut shown, part.id.to_string(), value)?;
         }
         Ok(shown.into())
     }
@@ -462,10 +478,13 @@ async fn field_value(call: &Call<'_>, message: &Plaintext, field: &Header, form:
 }
 
 fn headers(call: &mut Call<'_>, message: &Plaintext, all: &[Header]) -> Result<Value, Failure> {
-    let size = all.iter().map(|h| h.field.len).sum::<u64>();
-    call.spend(usize::try_from(size).unwrap_or(usize::MAX))?;
-    let one = |h: &Header| json!({"name": h.name, "value": raw(message, h.value)});
-    Ok(all.iter().map(one).collect())
+    let mut shown = Vec::with_capacity(all.len());
+    for header in all {
+        let value = json!({"name": header.name, "value": raw(message, header.value)});
+        call.spend(weight(&value))?;
+        shown.push(value);
+    }
+    Ok(shown.into())
 }
 
 /// What the store has of each message. An answer that's too large is asked for in halves.

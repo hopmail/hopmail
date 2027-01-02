@@ -31,7 +31,7 @@ pub struct Limits {
     pub results: usize,
     /// Ids a page of changes has.
     pub changes: usize,
-    /// Bytes the answers to one request have, about. Past them, no other method is called.
+    /// Bytes the answers to one request have, about. A call that would go past them fails.
     pub answer_size: usize,
     /// Event sources at once.
     pub event_sources: usize,

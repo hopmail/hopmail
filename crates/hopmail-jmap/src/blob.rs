@@ -13,6 +13,7 @@ use sha2::{Digest as _, Sha256, Sha512};
 
 use crate::args::required;
 use crate::core::{Get, answer, at_most, no_property, or_null};
+use crate::json::weight_of;
 use crate::table::{Answer, DataTypes, Table};
 use crate::{Args, Call, Capability, Failure, Limits};
 
@@ -417,6 +418,8 @@ async fn get(call: &mut Call<'_>, mut args: Args) -> Answer {
                 continue;
             };
             wanted.show(&bytes, size, &mut shown);
+            let most = usize::try_from(most).unwrap_or(usize::MAX);
+            call.spend(weight_of(&shown).saturating_sub(most))?;
         }
         list.push(Value::Object(shown));
     }

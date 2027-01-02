@@ -166,7 +166,8 @@ async fn references_cannot_multiply_without_end() {
     }
     let all = setup.calls(json!(calls)).await;
     assert!(all.to_string().len() < 300_000);
-    assert_eq!(response(&all, 29).1["type"], "requestTooLarge");
+    let mut errors = (0..30).map(|n| &response(&all, n).1["type"]);
+    assert!(errors.any(|kind| kind == "requestTooLarge"));
 }
 
 #[tokio::test]
