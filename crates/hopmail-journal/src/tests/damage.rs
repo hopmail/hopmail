@@ -2,9 +2,12 @@
 //! neither is never passed over.
 
 use proptest::prelude::*;
+use rustix::io::Errno;
 
 use super::*;
-use crate::{Error, What};
+use crate::checkpoint::{self, Stand};
+use crate::format::Base;
+use crate::{Error, Position, What};
 
 /// A journal of three closed segments and an open one, and the contents after each commit.
 struct Made {
@@ -449,6 +452,125 @@ fn a_key_epoch_never_goes_down() {
         go_on(&disk, &erased, TERM),
         Err(Error::Container(hopmail_container::Error::OtherKey))
     ));
+}
+
+/// Writes a checkpoint of nothing that says it replaces the first 39 segments.
+fn forge(disk: &Sim, keys: &Keyring, commit: u64, term: u64) {
+    let key = keys.current(ACCOUNT).unwrap();
+    let stand = Stand {
+        position: Position {
+            commit,
+            chain: [7; 32],
+        },
+        oldest: 1,
+        base: Base {
+            term,
+            epoch: key.epoch(),
+            next: 40,
+        },
+        time: 0,
+    };
+    checkpoint::write(disk, &place().copies(), ACCOUNT, key, &stand, &[]).unwrap();
+}
+
+#[test]
+fn a_checkpoint_from_an_older_term_or_key_replaces_nothing() {
+    let old = keys();
+    let mut new = old.clone();
+    new.add(ACCOUNT, 0).unwrap();
+    for checkpointed in [false, true] {
+        for (keys, term, what) in [
+            (&old, TERM, What::EpochWentBack),
+            (&new, TERM - 1, What::TermWentBack),
+        ] {
+            let made = made_with(new.clone(), checkpointed.then_some(COMMITS));
+            if checkpointed {
+                // Only the checkpoint before it is left to compare it with.
+                for copy in 0..2 {
+                    for name in ALL {
+                        made.disk.delete(&path(copy, name));
+                    }
+                }
+            }
+            forge(&made.disk, keys, 50, term);
+            // It may be all that's left of commits up to 50, so the journal isn't written to.
+            assert_eq!(made.assert_lost(COMMITS), [what; 2]);
+        }
+    }
+
+    // With nothing newer before it, it's as good as any.
+    let disk = disk();
+    create(&disk, &new).unwrap();
+    forge(&disk, &new, 50, TERM);
+    forge(&disk, &new, 60, TERM);
+    assert_eq!(open(&disk, &new).unwrap().1.position.commit, 60);
+}
+
+#[test]
+fn a_journal_that_went_on_past_such_a_checkpoint_opens_without_it() {
+    let made = made();
+    forge(&made.disk, &made.keys, 10, TERM - 1);
+    let (mut journal, opened, replayed) = open(&made.disk, &made.keys).unwrap();
+    let found: Vec<_> = opened.findings.iter().map(|f| f.what).collect();
+    assert_eq!(found, [What::TermWentBack; 2]);
+    assert_eq!(opened.position.commit, COMMITS);
+    assert_eq!(replayed.contents, made.states[12]);
+
+    journal
+        .checkpoint(9, 1, &whole(&replayed.contents))
+        .unwrap();
+    journal.commit(0, None, &[]).unwrap();
+    drop(journal);
+    let (journal, opened, _) = open(&made.disk, &made.keys).unwrap();
+    assert_eq!(opened.findings, []);
+    // What it says it replaced isn't to be deleted.
+    let replaced = journal.replaced().unwrap();
+    let names: Vec<_> = replaced.iter().map(|r| r.paths[0].clone()).collect();
+    let expected = ["1.seg", "2.seg", "3.seg", "10.ckp"].map(|name| path(0, name));
+    assert_eq!(names, expected);
+    assert!(replaced.iter().all(|r| r.since == 9));
+}
+
+#[test]
+fn a_file_the_drive_cannot_read_is_mended() {
+    for name in ["1.seg", "3.seg", "10.ckp"] {
+        for copy in 0..2 {
+            let checkpoint = name.ends_with("ckp").then_some(10);
+            let made = made_with(keys(), checkpoint);
+            made.disk.fail_reading(&path(copy, name), Errno::IO);
+            let (opened, _) = read(&made.disk, &made.keys).unwrap();
+            let found: Vec<_> = opened.findings.iter().map(|f| f.what).collect();
+            assert_eq!(found, [What::Damaged("the drive can't read it")]);
+            made.assert_mended(&[(copy, name)]);
+        }
+    }
+    // In neither copy.
+    let made = made();
+    for copy in 0..2 {
+        made.disk.fail_reading(&path(copy, "2.seg"), Errno::IO);
+    }
+    made.assert_lost(4);
+}
+
+#[test]
+fn a_file_that_cannot_be_read_for_another_reason_stops_the_opening() {
+    for name in ["1.seg", "3.seg", "10.ckp"] {
+        for copy in 0..2 {
+            for error in [Errno::ACCESS, Errno::MFILE] {
+                // The first segment is one the checkpoint replaced, which is looked at too.
+                let made = made_with(keys(), Some(10));
+                // Something to repair, if it got that far.
+                made.change(1 - copy, "3.seg", |b| b.truncate(500));
+                let before = (made.disk.files(), made.disk.steps());
+                made.disk.fail_reading(&path(copy, name), error);
+                let Err(Error::Io(e)) = open(&made.disk, &made.keys) else {
+                    panic!("{name} opened");
+                };
+                assert_eq!(e.raw_os_error(), Some(error.raw_os_error()));
+                assert!(before == (made.disk.files(), made.disk.steps()), "{name}");
+            }
+        }
+    }
 }
 
 proptest! {

@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::fs::{DirBuilder, File, OpenOptions};
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::Path;
 
@@ -15,7 +15,8 @@ use crate::error::Result;
 
 pub(crate) trait Disk: Send + Sync {
     fn list(&self, dir: &Path) -> io::Result<Vec<OsString>>;
-    fn read(&self, path: &Path) -> io::Result<Vec<u8>>;
+    /// The first `most` bytes of a file, or all if it has fewer.
+    fn read(&self, path: &Path, most: u64) -> io::Result<Vec<u8>>;
     fn create_dir(&self, dir: &Path) -> io::Result<()>;
     fn sync_dir(&self, dir: &Path) -> io::Result<()>;
     /// A new, empty file to write to.
@@ -27,6 +28,9 @@ pub(crate) trait Disk: Send + Sync {
     /// Writes a whole container, durably.
     fn seal(&self, path: &Path, about: &About, body: &[u8], key: &Key) -> Result<()>;
 }
+
+/// As many bytes as a file has.
+pub(crate) const WHOLE: u64 = u64::MAX;
 
 /// A file that only grows.
 pub(crate) trait Log: Send {
@@ -84,8 +88,12 @@ impl Disk for Filesystem {
             .collect()
     }
 
-    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-        std::fs::read(path)
+    fn read(&self, path: &Path, most: u64) -> io::Result<Vec<u8>> {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len().min(most);
+        let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or_default());
+        file.take(most).read_to_end(&mut bytes)?;
+        Ok(bytes)
     }
 
     fn create_dir(&self, dir: &Path) -> io::Result<()> {

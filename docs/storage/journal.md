@@ -44,14 +44,14 @@ A **checkpoint** is a container with purpose `7`. Its [body](schema.md#journal) 
 
 ## Torn or damaged
 
-The chain starts at the newest checkpoint that verifies, and each frame is taken from whichever copy it verifies in. As the first copy is always ahead, a crash can only leave this:
+The chain starts at the newest checkpoint that verifies, and each frame is taken from whichever copy it verifies in. A checkpoint with a lower term or key epoch than a file it replaced, if that's still there, is damage and passed over (KEY.9, UPG.2): it isn't newer, whatever its number says. As the first copy is always ahead, a crash can only leave this:
 
 | Copy | May differ from the chain by |
 | --- | --- |
 | First | Part of one commit, or of the tail, after the chain's end; the second then ends there |
 | Second | Lacking part or all of the chain's last commit or of the tail, or a segment without commits, or the newest checkpoint |
 
-Everything else is damage. Commits may be lost if the second copy goes on after the chain, if only the first does and the second doesn't reach the chain's end, or if a segment or checkpoint that can't be read comes after it.
+Everything else is damage. Commits may be lost if the second copy goes on after the chain, if only the first does and the second doesn't reach the chain's end, or if a segment or checkpoint that can't be read, or was passed over, comes after it.
 
 A commit whose write failed may be whole in the first copy. The next segment then starts with the same number, and settles that it never happened. That can undo one commit, the last of a segment without a tail.
 

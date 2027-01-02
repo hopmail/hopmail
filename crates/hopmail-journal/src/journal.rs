@@ -280,6 +280,10 @@ impl Journal {
                 stands.push(found.stand);
             }
         }
+        // One that opening once passed over, for its term or epoch, may claim segments written since.
+        if let Some(next) = stands.last().map(|newest| newest.base.next) {
+            stands.retain(|stand| stand.base.next <= next);
+        }
         let mut replaced = Vec::new();
         let mut add = |of: fn(&Names) -> &BTreeSet<u64>,
                        name: fn(u64) -> String,

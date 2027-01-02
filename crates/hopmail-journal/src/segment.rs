@@ -11,7 +11,8 @@ use crate::disk::{Disk, Existing, Log, Points, write_whole};
 use crate::error::{Error, Result};
 use crate::files::{Fault, MISSING, common, header, read_both, same_inside, segment_name};
 use crate::format::{
-    Commit, Head, decode_entry, decode_tail, encode_tail, finish, link, open_frame, seal_frame,
+    Commit, FRAME, Head, decode_entry, decode_tail, encode_tail, finish, link, open_frame,
+    seal_frame,
 };
 use crate::report::{Position, What};
 
@@ -40,6 +41,9 @@ pub(crate) const CLOSE: [[&str; 2]; 2] = [
     ["journal.close.1.written", "journal.close.1.synced"],
     ["journal.close.2.written", "journal.close.2.synced"],
 ];
+
+/// Bytes of a segment up to the end of its head, which fits in the smallest frame.
+pub(crate) const HEAD: u64 = (Header::LEN + FRAME) as u64;
 
 /// An open segment, to which commits are added.
 pub(crate) struct Segment {
@@ -137,15 +141,17 @@ pub(crate) struct Verdict {
     pub lost: bool,
 }
 
-/// Reads both copies of segment `number`, and takes each frame from either in which it verifies.
+/// Reads the first `most` bytes of both copies of segment `number`, and takes each frame from either
+/// in which it verifies.
 pub(crate) fn load(
     disk: &dyn Disk,
     dirs: &[PathBuf; 2],
     number: u64,
     account: Id,
     keys: &Keyring,
+    most: u64,
 ) -> Result<Loaded> {
-    let mut copies = read_both(disk, dirs, &segment_name(number))?;
+    let mut copies = read_both(disk, dirs, &segment_name(number), most)?;
     let headers = copies.each_ref().map(|copy| match copy {
         Ok(bytes) => header(bytes, Purpose::Journal, account, keys)
             .and_then(|(header, key)| Ok((header, key.epoch(), header.opener(key.as_ref())?))),

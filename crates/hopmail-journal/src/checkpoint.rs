@@ -7,7 +7,7 @@ use hopmail_container::{
 };
 use hopmail_core::crash;
 
-use crate::disk::{Disk, Existing, Points, write_whole};
+use crate::disk::{Disk, Existing, Points, WHOLE, write_whole};
 use crate::error::{Error, Result};
 use crate::files::{Fault, MISSING, checkpoint_name, header, read_both, same_inside};
 use crate::format::{Base, CheckpointBody, encode_checkpoint};
@@ -69,7 +69,7 @@ pub(crate) fn write(
     let first = dirs[0].join(&name);
     disk.seal(&first, &about, &body, key.as_ref())?;
     crash::point(FIRST);
-    let bytes = disk.read(&first)?;
+    let bytes = disk.read(&first, WHOLE)?;
     write_whole(disk, &dirs[1], &name, &bytes, Existing::Keep, &SECOND)?;
     Ok(())
 }
@@ -82,7 +82,7 @@ pub(crate) fn load(
     account: Id,
     keys: &Keyring,
 ) -> Result<Loaded> {
-    let copies = read_both(disk, dirs, &checkpoint_name(commit))?;
+    let copies = read_both(disk, dirs, &checkpoint_name(commit), WHOLE)?;
     let opened = copies.each_ref().map(|copy| match copy {
         Ok(bytes) => open(bytes, commit, account, keys),
         Err(why) => Err(Fault::Damage(why)),

@@ -9,7 +9,7 @@ use hopmail_core::secret::{SecretVec, Zeroizing};
 
 use crate::error::{Error, Result};
 use crate::record::{Record, uint};
-use crate::report::Position;
+use crate::report::{Position, What};
 
 /// The largest commit number (JRN.2).
 pub(crate) const MAX_COMMIT: u64 = i64::MAX as u64;
@@ -19,6 +19,8 @@ const PREFIX: usize = 4;
 const MAX_SEALED: usize = 16 << 20;
 /// A frame's plaintext is a multiple of this.
 const BLOCK: usize = 256;
+/// Bytes of the smallest frame.
+pub(crate) const FRAME: usize = PREFIX + BLOCK + TAG_LEN;
 /// Bytes of the CBOR's length.
 const LENGTH: usize = 4;
 /// Most CBOR in a frame.
@@ -286,6 +288,19 @@ pub(crate) struct Base {
     pub epoch: u64,
     /// The first segment that isn't part of it.
     pub next: u64,
+}
+
+impl Base {
+    /// What's wrong with a file that says this, if one before it has `term` and `epoch`.
+    pub fn after(&self, term: u64, epoch: u64) -> Option<What> {
+        if self.term < term {
+            Some(What::TermWentBack)
+        } else if self.epoch < epoch {
+            Some(What::EpochWentBack)
+        } else {
+            None
+        }
+    }
 }
 
 pub(crate) fn encode_checkpoint(base: Base, records: &[Record]) -> Result<SecretVec> {

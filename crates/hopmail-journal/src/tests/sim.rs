@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use hopmail_container::{About, Key};
+use rustix::io::Errno;
 
 use crate::disk::{Disk, Existing, Log};
 use crate::error::Result;
@@ -24,6 +25,8 @@ struct Inode {
     durable: usize,
     /// Whether a sync failed. Later ones succeed and write nothing, as on Linux.
     failed: bool,
+    /// What reading it fails with, if it does.
+    unreadable: Option<Errno>,
 }
 
 #[derive(Clone, Default)]
@@ -175,10 +178,17 @@ impl Sim {
         state.inodes.push(Inode {
             durable: bytes.len(),
             bytes,
-            failed: false,
+            ..Inode::default()
         });
         state.nodes.insert(path.into(), Node::File(inode));
         state.durable.insert(path.into(), Node::File(inode));
+    }
+
+    /// Makes reading a file fail from now on. One put in its place can be read.
+    pub fn fail_reading(&self, path: &Path, error: Errno) {
+        let mut state = self.state();
+        let inode = state.file(path).unwrap();
+        state.inodes[inode].unreadable = Some(error);
     }
 
     pub fn delete(&self, path: &Path) {
@@ -239,9 +249,14 @@ impl Disk for Sim {
         Ok(inside.map(|p| p.file_name().unwrap().into()).collect())
     }
 
-    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+    fn read(&self, path: &Path, most: u64) -> io::Result<Vec<u8>> {
         let state = self.state();
-        Ok(state.inodes[state.file(path)?].bytes.clone())
+        let inode = &state.inodes[state.file(path)?];
+        if let Some(error) = inode.unreadable {
+            return Err(error.into());
+        }
+        let most = usize::try_from(most).unwrap_or(usize::MAX);
+        Ok(inode.bytes[..inode.bytes.len().min(most)].to_vec())
     }
 
     fn create_dir(&self, dir: &Path) -> io::Result<()> {

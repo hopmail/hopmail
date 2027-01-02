@@ -46,9 +46,9 @@ pub enum What {
     Interrupted,
     /// Its bytes aren't those that were written.
     Damaged(&'static str),
-    /// Its writer's term is lower than that of a segment before it (UPG.2).
+    /// Its writer's term is lower than that of a file before it (UPG.2).
     TermWentBack,
-    /// Its key is from an earlier epoch than that of a segment before it (KEY.9).
+    /// Its key is from an earlier epoch than that of a file before it (KEY.9).
     EpochWentBack,
 }
 

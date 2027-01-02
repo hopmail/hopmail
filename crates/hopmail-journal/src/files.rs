@@ -111,13 +111,15 @@ impl From<io::Error> for Fault {
     }
 }
 
-/// Reads both copies of a file, the second first: what it has, the first had before it.
+/// Reads the first `most` bytes of both copies of a file, the second first: what it has, the first
+/// had before it.
 pub(crate) fn read_both(
     disk: &dyn Disk,
     dirs: &[PathBuf; 2],
     name: &str,
+    most: u64,
 ) -> Result<[std::result::Result<Vec<u8>, &'static str>; 2]> {
-    let read = |dir: &PathBuf| match disk.read(&dir.join(name)).map_err(Fault::from) {
+    let read = |dir: &PathBuf| match disk.read(&dir.join(name), most).map_err(Fault::from) {
         Ok(bytes) => Ok(Ok(bytes)),
         Err(Fault::Damage(why)) => Ok(Err(why)),
         Err(Fault::Other(e)) => Err(e),

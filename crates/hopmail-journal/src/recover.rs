@@ -5,7 +5,8 @@ use std::path::PathBuf;
 
 use hopmail_container::{Id, Keyring};
 
-use crate::disk::{Disk, Existing, Points, write_whole};
+use crate::checkpoint::Stand;
+use crate::disk::{Disk, Existing, Points, WHOLE, write_whole};
 use crate::error::{Error, Result};
 use crate::files::{Names, checkpoint_name, segment_name};
 use crate::format::{Base, Commit};
@@ -81,6 +82,14 @@ impl Findings<'_> {
 }
 
 impl Source<'_> {
+    fn segment(&self, number: u64, most: u64) -> Result<segment::Loaded> {
+        segment::load(self.disk, self.dirs, number, self.account, self.keys, most)
+    }
+
+    fn checkpoint(&self, commit: u64) -> Result<checkpoint::Loaded> {
+        checkpoint::load(self.disk, self.dirs, commit, self.account, self.keys)
+    }
+
     /// Reads the journal and passes on what it holds, as far as it verifies.
     pub fn recover(&self, live: bool, replay: &mut dyn FnMut(Replay)) -> Result<Recovered> {
         let names = Names::of_both(self.disk, self.dirs)?;
@@ -105,18 +114,23 @@ impl Source<'_> {
             next: 1,
         };
         for &commit in checkpoints.iter().rev() {
-            let found =
-                match checkpoint::load(self.disk, self.dirs, commit, self.account, self.keys)? {
-                    checkpoint::Loaded::Found(found) => found,
-                    checkpoint::Loaded::Unreadable(why) => {
-                        findings.add(
-                            &checkpoint_name(commit),
-                            why.map(|w| Some(What::Damaged(w))),
-                        );
-                        unsound.insert(commit);
-                        continue;
-                    }
-                };
+            let found = match self.checkpoint(commit)? {
+                checkpoint::Loaded::Found(found) => found,
+                checkpoint::Loaded::Unreadable(why) => {
+                    findings.add(
+                        &checkpoint_name(commit),
+                        why.map(|w| Some(What::Damaged(w))),
+                    );
+                    unsound.insert(commit);
+                    continue;
+                }
+            };
+            let wrong = self.went_back(&found.stand, &segments, &checkpoints)?;
+            if wrong.is_some() {
+                findings.add(&checkpoint_name(commit), [wrong; 2]);
+                unsound.insert(commit);
+                continue;
+            }
             findings.add(&checkpoint_name(commit), found.copies);
             if found.copies.iter().any(Option::is_some) {
                 repairs.push(Repair::Checkpoint(
@@ -137,8 +151,7 @@ impl Source<'_> {
         let mut hole = false;
         for &number in segments.range(base.next..) {
             let name = segment_name(number);
-            let found = match segment::load(self.disk, self.dirs, number, self.account, self.keys)?
-            {
+            let found = match self.segment(number, WHOLE)? {
                 segment::Loaded::Found(found) => found,
                 segment::Loaded::Unreadable(why) => {
                     findings.add(&name, why.map(|w| Some(What::Damaged(w))));
@@ -146,10 +159,13 @@ impl Source<'_> {
                     continue;
                 }
             };
-            let wrong = if found.head.term < base.term {
-                Some(What::TermWentBack)
-            } else if found.head.epoch < base.epoch {
-                Some(What::EpochWentBack)
+            let own = Base {
+                term: found.head.term,
+                epoch: found.head.epoch,
+                next: number,
+            };
+            let wrong = if let Some(wrong) = own.after(base.term, base.epoch) {
+                Some(wrong)
             } else if before.as_mut().map_or(at == found.head.before(), |b| {
                 b.ends_before(&found.head.before())
             }) {
@@ -212,6 +228,33 @@ impl Source<'_> {
         })
     }
 
+    /// What's wrong with a checkpoint, if a file it replaced is still there and has a higher term or
+    /// a newer key. One of those that can't be read says no more than one that was deleted.
+    fn went_back(
+        &self,
+        stand: &Stand,
+        segments: &BTreeSet<u64>,
+        checkpoints: &BTreeSet<u64>,
+    ) -> Result<Option<What>> {
+        for &number in segments.range(..stand.base.next) {
+            if let segment::Loaded::Found(found) = self.segment(number, segment::HEAD)?
+                && let Some(wrong) = stand.base.after(found.head.term, found.head.epoch)
+            {
+                return Ok(Some(wrong));
+            }
+        }
+        for &commit in checkpoints.range(..stand.position.commit) {
+            if let checkpoint::Loaded::Found(found) = self.checkpoint(commit)?
+                && let Some(wrong) = stand
+                    .base
+                    .after(found.stand.base.term, found.stand.base.epoch)
+            {
+                return Ok(Some(wrong));
+            }
+        }
+        Ok(None)
+    }
+
     /// Makes both copies the same, and durable.
     pub fn repair(&self, recovered: &Recovered) -> Result<()> {
         // A process killed right after naming a file in the first copy may not have synced the name.
@@ -227,17 +270,13 @@ impl Source<'_> {
         for repair in &recovered.repairs {
             match repair {
                 Repair::Checkpoint(commit, copies) => {
-                    let loaded =
-                        checkpoint::load(self.disk, self.dirs, *commit, self.account, self.keys)?;
-                    let checkpoint::Loaded::Found(found) = loaded else {
+                    let checkpoint::Loaded::Found(found) = self.checkpoint(*commit)? else {
                         return Err(CHANGED);
                     };
                     self.rewrite(&checkpoint_name(*commit), found.truth(), *copies)?;
                 }
                 Repair::Segment(number, end, copies) => {
-                    let loaded =
-                        segment::load(self.disk, self.dirs, *number, self.account, self.keys)?;
-                    let segment::Loaded::Found(mut found) = loaded else {
+                    let segment::Loaded::Found(mut found) = self.segment(*number, WHOLE)? else {
                         return Err(CHANGED);
                     };
                     if !found.ends_before(end) {
